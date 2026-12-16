@@ -18,3 +18,14 @@
 # Local route backups & legacy agent notes
 /Backups/
 /GEMINI.md
+
+# Machine-specific routes, editor settings and capture scratch files
+/openBVE UserData/
+/LegacyContent/
+/Railway/
+/preferences.json
+/.env
+/.env.local
+/*.csv
+/*.rw
+*.bak.*
