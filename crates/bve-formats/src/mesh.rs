@@ -11,10 +11,8 @@
 //! milestones.
 //!
 //! A [`Mesh`] is a list of [`SubMesh`] batches. Each submesh owns one material
-//! and a builder provenance record. The CSV/B3D parser splits a source
-//! `CreateMeshBuilder` section into material batches when colour commands
-//! change mid-section, preserving openBVE's "colour applies to already-created
-//! faces" semantics while keeping serialization simple and lossless.
+//! and a builder provenance record. The CSV/B3D parser retains the final
+//! material of each builder for all its faces, regardless of command order.
 
 use std::path::PathBuf;
 
@@ -49,8 +47,8 @@ pub struct BuilderProvenance {
     /// Zero-based index of the source `CreateMeshBuilder` / `[MeshBuilder]`
     /// section, or `0` for generated geometry.
     pub builder_index: usize,
-    /// Zero-based material batch within the source builder. One builder can
-    /// produce multiple submeshes when a colour command changes mid-section.
+    /// Zero-based material batch within the source builder. OBJ groups can
+    /// contain multiple material batches.
     pub material_index: usize,
     /// Source format.
     pub source_format: MeshSourceFormat,

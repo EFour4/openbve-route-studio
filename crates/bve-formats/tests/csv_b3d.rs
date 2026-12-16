@@ -240,7 +240,7 @@ fn defaults_are_white_opaque_and_zero_normals() -> TestResult {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn set_color_affects_only_existing_faces() -> TestResult {
+fn set_color_affects_all_builder_faces() -> TestResult {
     let mesh = must_parse(
         r#"CreateMeshBuilder
 AddVertex,0,0,0
@@ -252,55 +252,27 @@ SetColor,255,0,0
 AddFace,1,2,3
 "#,
     );
-    // The colour command retroactively colours material 0 and pushes a fresh
-    // default material, so the face after it is white and uses material index 1.
-    assert_eq!(mesh.submeshes.len(), 2);
-    let first = &mesh.submeshes[0];
-    assert_eq!(first.provenance.material_index, 0);
+    let first = only_submesh(&mesh);
     assert_eq!(first.material.color, [255, 0, 0, 255]);
-    assert_eq!(first.faces[0].indices, vec![0, 1, 2]);
-    assert_eq!(first.vertices.len(), 3);
-
-    let second = &mesh.submeshes[1];
-    assert_eq!(second.provenance.material_index, 1);
-    assert_eq!(second.provenance.builder_index, 0);
-    assert_eq!(second.material.color, [255, 255, 255, 255]);
-    assert_eq!(second.faces[0].indices, vec![0, 1, 2]);
-    assert_eq!(second.vertices.len(), 3);
-    assert_vec(
-        second.vertices[0].position,
-        DVec3::new(1.0, 0.0, 0.0),
-        "second batch v0",
-    );
-    assert_vec(
-        second.vertices[1].position,
-        DVec3::new(0.0, 1.0, 0.0),
-        "second batch v1",
-    );
-    assert_vec(
-        second.vertices[2].position,
-        DVec3::new(1.0, 1.0, 0.0),
-        "second batch v2",
-    );
-
+    assert_eq!(first.vertices.len(), 4);
+    assert_eq!(first.faces[0].indices, [0, 1, 2]);
+    assert_eq!(first.faces[1].indices, [1, 2, 3]);
     for submesh in &mesh.submeshes {
         assert_eq!(submesh.provenance.first_line, 1);
         assert_eq!(submesh.provenance.last_line, 8);
     }
 
-    // A colour command before any face only colours the initial (unused)
-    // material; the faces bind to the freshly appended default material.
     let mesh = must_parse(
         "CreateMeshBuilder\nSetColor,255,0,0\nAddVertex,0,0,0\nAddVertex,1,0,0\nAddVertex,0,1,0\nAddFace,0,1,2\n",
     );
     let submesh = only_submesh(&mesh);
-    assert_eq!(submesh.provenance.material_index, 1);
-    assert_eq!(submesh.material.color, [255, 255, 255, 255]);
+    assert_eq!(submesh.provenance.material_index, 0);
+    assert_eq!(submesh.material.color, [255, 0, 0, 255]);
     Ok(())
 }
 
 #[test]
-fn emissive_color_also_affects_only_existing_faces() -> TestResult {
+fn emissive_color_also_affects_all_builder_faces() -> TestResult {
     let mesh = must_parse(
         r#"CreateMeshBuilder
 AddVertex,0,0,0
@@ -308,16 +280,17 @@ AddVertex,1,0,0
 AddVertex,0,1,0
 AddVertex,1,1,0
 AddFace,0,1,2
+LoadTexture,day.png
+SetColor,50,60,70
 SetEmissiveColor,9,8,7
 AddFace,1,2,3
 "#,
     );
-    assert_eq!(mesh.submeshes.len(), 2);
-    assert_eq!(mesh.submeshes[0].provenance.material_index, 0);
-    assert_eq!(mesh.submeshes[0].material.emissive_color, [9, 8, 7]);
-    assert_eq!(mesh.submeshes[0].material.color, [255, 255, 255, 255]);
-    assert_eq!(mesh.submeshes[1].provenance.material_index, 1);
-    assert_eq!(mesh.submeshes[1].material.emissive_color, [0, 0, 0]);
+    let part = only_submesh(&mesh);
+    assert_eq!(part.material.daytime_texture.as_deref(), Some("day.png"));
+    assert_eq!(part.material.emissive_color, [9, 8, 7]);
+    assert_eq!(part.material.color, [50, 60, 70, 255]);
+    assert_eq!(part.faces.len(), 2);
     Ok(())
 }
 
@@ -342,8 +315,9 @@ AddVertex,0,1,0
 AddFace,0,1,2
 "#,
     );
-    assert_eq!(mesh.submeshes.len(), 3);
-    for submesh in &mesh.submeshes[..2] {
+    assert_eq!(mesh.submeshes.len(), 2);
+    {
+        let submesh = &mesh.submeshes[0];
         assert_eq!(submesh.material.daytime_texture.as_deref(), Some("all.png"));
         assert_eq!(
             submesh.material.nighttime_texture.as_deref(),
@@ -358,12 +332,8 @@ AddFace,0,1,2
         );
     }
     assert_eq!(mesh.submeshes[0].material.color, [10, 20, 30, 255]);
-    assert_eq!(mesh.submeshes[1].material.color, [255, 255, 255, 255]);
-    assert_eq!(mesh.submeshes[0].provenance.material_index, 0);
-    assert_eq!(mesh.submeshes[1].provenance.material_index, 1);
-
     // Material commands in builder 0 never leak into builder 1.
-    let later = &mesh.submeshes[2];
+    let later = &mesh.submeshes[1];
     assert_eq!(later.provenance.builder_index, 1);
     assert_eq!(later.material, Material::default());
     Ok(())
@@ -1522,7 +1492,7 @@ GenerateNormals
 }
 
 #[test]
-fn generate_normals_covers_all_material_batches() -> TestResult {
+fn generate_normals_covers_faces_across_color_commands() -> TestResult {
     let mesh = must_parse(
         r#"CreateMeshBuilder
 AddVertex,0,0,0
@@ -1537,28 +1507,14 @@ AddFace,0,4,5
 GenerateNormals
 "#,
     );
-    assert_eq!(mesh.submeshes.len(), 2);
-    // The first batch's four vertices are all unit and point +Z.
-    for vertex in &mesh.submeshes[0].vertices {
-        assert_unit(vertex.normal, "first batch normal");
-        assert_vec(
-            vertex.normal,
-            DVec3::new(0.0, 0.0, 1.0),
-            "first batch normal direction",
-        );
+    let part = only_submesh(&mesh);
+    assert_eq!(part.vertices.len(), 6);
+    assert_eq!(part.faces.len(), 2);
+    for vertex in &part.vertices {
+        assert_unit(vertex.normal, "merged normal");
+        assert_vec(vertex.normal, DVec3::Z, "shared builder normal");
     }
-    // The second batch's face uses builder vertices 0, 4, 5: vertex 0 is shared
-    // with the first face and receives both face contributions (both faces are
-    // in the XY plane facing +Z).
-    for vertex in &mesh.submeshes[1].vertices {
-        assert_unit(vertex.normal, "second batch normal");
-        assert_vec(
-            vertex.normal,
-            DVec3::new(0.0, 0.0, 1.0),
-            "second batch normal direction",
-        );
-    }
-    let shared = mesh.submeshes[1].vertices[0].normal;
+    let shared = part.vertices[0].normal;
     assert_vec(
         shared,
         DVec3::new(0.0, 0.0, 1.0),
@@ -2622,20 +2578,18 @@ BlendMode,Additive,2
     let path = directory.path().join("legacy.csv");
     std::fs::write(&path, text)?;
     let mesh = read_csv(&path)?;
-    assert_eq!(mesh.submeshes.len(), 2);
-
-    // Batch 0: one valid face, colour clamped from (300,-5,128,256) to
+    // Colour clamped to
     // (255,0,128,255), UV components defaulted, short face/transparent/blend
     // commands skipped, BlendMode applied to every current material.
-    let first = &mesh.submeshes[0];
+    let first = only_submesh(&mesh);
     assert_eq!(first.provenance.material_index, 0);
     assert_eq!(
         first.faces.len(),
-        1,
+        2,
         "out-of-range and short faces are skipped"
     );
     assert_eq!(first.faces[0].indices, vec![0, 1, 2]);
-    assert_eq!(first.vertices.len(), 3);
+    assert_eq!(first.vertices.len(), 4);
     assert_eq!(first.material.color, [255, 0, 128, 255]);
     assert_eq!(first.material.blend_mode, BlendMode::Additive);
     assert_eq!(first.material.glow_half_distance, 2);
@@ -2644,23 +2598,8 @@ BlendMode,Additive,2
     assert_eq!(first.vertices[1].uv, DVec2::new(140.0, 0.0));
     assert_eq!(first.vertices[2].uv, DVec2::new(0.5, 0.0));
 
-    // The empty SetColor did not append a material; the face after it bound to
-    // the default material created by the previous colour command.
-    let second = &mesh.submeshes[1];
-    assert_eq!(second.provenance.material_index, 1);
-    assert_eq!(second.material.color, [255, 255, 255, 255]);
-    assert_eq!(second.material.blend_mode, BlendMode::Additive);
-    assert_eq!(second.faces[0].indices, vec![0, 1, 2]);
-    assert_eq!(second.vertices.len(), 3);
-    assert_vec(
-        second.vertices[0].position,
-        DVec3::new(1.0, 0.0, 0.0),
-        "second batch v0",
-    );
-    assert_eq!(second.vertices[0].uv, DVec2::new(140.0, 0.0));
-    assert_eq!(second.vertices[1].uv, DVec2::new(0.5, 0.0));
-    assert_eq!(second.vertices[2].uv, DVec2::ZERO);
-
+    assert_eq!(first.faces[1].indices, [1, 2, 3]);
+    assert_eq!(first.vertices[3].uv, DVec2::ZERO);
     // Explicitly encoding-aware reads and extension dispatch use the fallback.
     let explicit = read_csv_with_encoding(&path, Some(TextEncoding::Utf8))?;
     assert_mesh_equiv(&mesh, &explicit, 1e-12);
@@ -2679,6 +2618,7 @@ AddVertex,-0.95.0,0,0
 AddVertex,1,2,3
 Face,0,1,2
 SetColor,"	100",100,100
+CreateMeshBuilder
 Cube,1,2
 "#;
     assert!(parse_csv(text, Path::new("numbers.csv")).is_err());
@@ -2716,10 +2656,9 @@ Cube,1,2
     );
     assert_eq!(first.provenance.material_index, 0);
 
-    // `Cube,1,2` is a short vector: z defaults to 0 and the cube is created
-    // under the default material appended by SetColor.
+    // Short vectors pad Z with zero in the next builder.
     let second = &mesh.submeshes[1];
-    assert_eq!(second.provenance.material_index, 1);
+    assert_eq!(second.provenance.material_index, 0);
     assert_eq!(second.vertices.len(), 8);
     assert_eq!(second.faces.len(), 6);
     assert_eq!(second.material.color, [255, 255, 255, 255]);

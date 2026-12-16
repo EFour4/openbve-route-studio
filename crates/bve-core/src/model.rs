@@ -115,6 +115,9 @@ pub struct RailCommand {
     pub y: Meters,
     /// Resolved rail structure index.
     pub rail_type: StructureId,
+    /// An explicit type starts a fresh rail cycle, even when the index repeats.
+    #[serde(default)]
+    pub resets_cycle: bool,
     /// Command action.
     pub action: RailAction,
 }
@@ -159,6 +162,41 @@ pub struct DikeCommand {
     pub action: WallAction,
 }
 
+/// A gap filler on one block.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CrackCommand {
+    /// Original command.
+    pub origin: CommandOrigin,
+    /// Effective position after include expansion.
+    pub track_pos: TrackPos,
+    /// Anchor rail.
+    pub rail1: RailIndex,
+    /// Opposite rail.
+    pub rail2: RailIndex,
+    /// Filler asset.
+    pub structure: StructureId,
+}
+
+/// A change of ground tile or cycle.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GroundCommand {
+    /// Original command.
+    pub origin: CommandOrigin,
+    /// Effective position after include expansion.
+    pub track_pos: TrackPos,
+    /// Cycle or ground structure.
+    pub structure: StructureId,
+}
+
+/// An explicit one-sided platform without an opposing rail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FormSide {
+    /// Left of the anchor rail.
+    Left,
+    /// Right of the anchor rail.
+    Right,
+}
+
 /// `Track.Form(RailIndex1; RailIndex2; RoofStructureIndex; FormStructureIndex)`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FormCommand {
@@ -168,7 +206,10 @@ pub struct FormCommand {
     pub track_pos: TrackPos,
     /// First (left) rail index.
     pub rail1: RailIndex,
-    /// Second (right) rail index.
+    /// Explicit L/R form. With no side, rail 0 in the second slot is a stub.
+    #[serde(default)]
+    pub side: Option<FormSide>,
+    /// Second rail index for a spanning form.
     pub rail2: RailIndex,
     /// Roof structure index.
     pub roof_structure: StructureId,
@@ -349,6 +390,52 @@ pub struct Station {
     pub timetable_index: Option<u32>,
 }
 
+/// Parameters active from Track.Pole until replacement or PoleEnd.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PoleSpec {
+    /// Pole table mode.
+    pub additional_rails: RailIndex,
+    /// Signed side or lateral offset multiplier.
+    pub location: f64,
+    /// Repetition distance.
+    pub interval: Meters,
+    /// Pole table entry.
+    pub structure: StructureId,
+}
+
+impl PoleSpec {
+    /// Whether to reflect the cantilever across the rail.
+    pub fn mirrored(self) -> bool {
+        self.additional_rails.0 == 0 && self.location > 0.0
+    }
+    /// Check the absolute block phase with rounding tolerance.
+    pub fn occurs_at(self, pos: TrackPos) -> bool {
+        self.phase_at(pos).is_some()
+    }
+
+    /// Signed interval residual used by the multi-track pole transform.
+    /// Work from the route's absolute origin, including after a PoleEnd.
+    #[must_use]
+    pub fn phase_at(self, pos: TrackPos) -> Option<f64> {
+        let phase = pos.0 / self.interval.0;
+        let residual = phase - (phase + 0.001).floor();
+        (residual.abs() <= 0.001).then_some(residual)
+    }
+}
+
+/// A pole run change. An empty spec ends the run on this rail.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PoleCommand {
+    /// Original CST command.
+    pub origin: CommandOrigin,
+    /// Run change position.
+    pub track_pos: TrackPos,
+    /// Affected track.
+    pub rail: RailIndex,
+    /// New run, or None to end it.
+    pub spec: Option<PoleSpec>,
+}
+
 /// All Track commands represented by the M1 semantic index.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum RouteCommandKind {
@@ -362,8 +449,14 @@ pub enum RouteCommandKind {
     Rail(RailCommand),
     /// Wall command.
     Wall(WallCommand),
+    /// Overhead line supports.
+    Pole(PoleCommand),
     /// Dike command.
     Dike(DikeCommand),
+    /// Track.Ground.
+    Ground(GroundCommand),
+    /// Track.Crack.
+    Crack(CrackCommand),
     /// Form command.
     Form(FormCommand),
     /// Free object placement.
@@ -402,10 +495,19 @@ impl RouteCommandKind {
                 WallAction::Set { .. } => "Track.Wall",
                 WallAction::End => "Track.WallEnd",
             },
+            Self::Pole(command) => {
+                if command.spec.is_some() {
+                    "Track.Pole"
+                } else {
+                    "Track.PoleEnd"
+                }
+            }
             Self::Dike(command) => match command.action {
                 WallAction::Set { .. } => "Track.Dike",
                 WallAction::End => "Track.DikeEnd",
             },
+            Self::Ground(_) => "Track.Ground",
+            Self::Crack(_) => "Track.Crack",
             Self::Form(_) => "Track.Form",
             Self::FreeObj(_) => "Track.FreeObj",
             Self::Beacon(_) => "Track.Beacon",
@@ -427,7 +529,10 @@ impl RouteCommandKind {
             Self::Height(command) => command.origin,
             Self::Rail(command) => command.origin,
             Self::Wall(command) => command.origin,
+            Self::Pole(command) => command.origin,
             Self::Dike(command) => command.origin,
+            Self::Ground(command) => command.origin,
+            Self::Crack(command) => command.origin,
             Self::Form(command) => command.origin,
             Self::FreeObj(command) => command.origin,
             Self::Beacon(command) => command.origin,
@@ -449,7 +554,10 @@ impl RouteCommandKind {
             Self::Height(command) => command.track_pos,
             Self::Rail(command) => command.track_pos,
             Self::Wall(command) => command.track_pos,
+            Self::Pole(command) => command.track_pos,
             Self::Dike(command) => command.track_pos,
+            Self::Ground(command) => command.track_pos,
+            Self::Crack(command) => command.track_pos,
             Self::Form(command) => command.track_pos,
             Self::FreeObj(command) => command.track_pos,
             Self::Beacon(command) => command.track_pos,

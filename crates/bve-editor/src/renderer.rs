@@ -2,7 +2,8 @@
 //!
 //! The renderer owns:
 //! * eight instanced mesh pipelines (opaque / alpha-cutout / alpha-blend /
-//!   additive × single/double-sided), sharing one WGSL shader;
+//!   additive × single/double-sided) and four depth-writing rail variants,
+//!   sharing one WGSL shader;
 //! * two camera-relative line pipelines (depth-tested grid and always-visible
 //!   full-route alignment / selection overlay);
 //! * an offscreen `Rgba8UnormSrgb` + `Depth32Float` target, suitable both for
@@ -36,7 +37,7 @@ use crate::procedural::{
     procedural_bounds, procedural_mesh, ProceduralMeshKind, ProceduralVisibility,
     RAIL_RIBBON_LENGTH,
 };
-use crate::scene::{EntityId, RouteScene, VisibilitySettings};
+use crate::scene::{EntityId, EntityKind, RouteScene, VisibilitySettings};
 
 /// Offscreen color target format used for both `egui` display and readback.
 pub const OFFSCREEN_COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
@@ -63,8 +64,10 @@ struct GlobalsUniform {
     view_proj: [[f32; 4]; 4],
     sun_dir: [f32; 4],
     sun_color: [f32; 4],
-    ambient_sky: [f32; 4],
-    ambient_ground: [f32; 4],
+    ambient: [f32; 4],
+    sky_right: [f32; 4],
+    sky_up: [f32; 4],
+    sky_forward: [f32; 4],
     params: [f32; 4],
     extra: [f32; 4],
 }
@@ -83,6 +86,7 @@ struct MaterialUniform {
 struct InstanceRaw {
     model: [[f32; 4]; 4],
     tint: [f32; 4],
+    uv_bias: [f32; 4],
 }
 
 impl InstanceRaw {
@@ -93,6 +97,7 @@ impl InstanceRaw {
         Self {
             model: relative.to_cols_array_2d(),
             tint,
+            uv_bias: [0.; 4],
         }
     }
 
@@ -114,12 +119,13 @@ const MESH_VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 3] = wgpu::vertex_attr_arr
     6 => Float32x3,
     7 => Float32x2
 ];
-const INSTANCE_ATTRIBUTES: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![
+const INSTANCE_ATTRIBUTES: [wgpu::VertexAttribute; 6] = wgpu::vertex_attr_array![
     0 => Float32x4,
     1 => Float32x4,
     2 => Float32x4,
     3 => Float32x4,
-    4 => Float32x4
+    4 => Float32x4,
+    8 => Float32x4
 ];
 const LINE_ATTRIBUTES: [wgpu::VertexAttribute; 2] = wgpu::vertex_attr_array![
     0 => Float32x3,
@@ -157,14 +163,16 @@ pub struct RenderSettings {
     pub draw_distance_m: f64,
     /// Clear color in linear-ish RGBA (rendered to an sRGB target).
     pub clear_color: [f32; 4],
-    /// Direction **towards** the sun in native openBVE LH coordinates.
-    pub sun_direction_lh: DVec3,
-    /// Directional sun color.
-    pub sun_color: [f32; 3],
-    /// Hemisphere ambient sky color (up-facing normals).
-    pub ambient_sky: [f32; 3],
-    /// Hemisphere ambient ground color (down-facing normals).
-    pub ambient_ground: [f32; 3],
+    /// Gamma-space light multiplier.
+    pub exposure: f32,
+    /// Ignore directional, ambient and emissive terms.
+    pub fullbright: bool,
+    /// Draw the selected cylinder or the daylight gradient.
+    pub sky: bool,
+    /// Use the daylight gradient even when a route sky is available.
+    pub gradient_only: bool,
+    /// Cyan Track 0 overlay.
+    pub alignment: bool,
 }
 
 impl Default for RenderSettings {
@@ -173,10 +181,11 @@ impl Default for RenderSettings {
             visibility: VisibilitySettings::default(),
             draw_distance_m: DEFAULT_DRAW_DISTANCE_M,
             clear_color: [0.035, 0.055, 0.090, 1.0],
-            sun_direction_lh: DVec3::new(-0.35, 0.80, 0.45),
-            sun_color: [0.95, 0.88, 0.76],
-            ambient_sky: [0.42, 0.47, 0.55],
-            ambient_ground: [0.16, 0.15, 0.13],
+            exposure: 1.,
+            fullbright: false,
+            sky: true,
+            gradient_only: false,
+            alignment: true,
         }
     }
 }
@@ -283,7 +292,7 @@ impl OffscreenTarget {
         &self.color_texture
     }
 
-    /// Color texture view used for `egui_wgpu::Renderer::register_native_texture`.
+    /// Linear sampling of an sRGB view is for render passes only.
     #[must_use]
     pub fn color_view(&self) -> &wgpu::TextureView {
         &self.color_view
@@ -320,6 +329,7 @@ struct GpuRange {
 }
 
 struct GpuPart {
+    uv_shift: [f64; 2],
     local: DMat4,
     submeshes: Vec<usize>,
 }
@@ -387,7 +397,20 @@ impl DynamicBuffer {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum DrawLayer {
+    Ground,
+    Filler,
+    Structure,
+    Rail(u8),
+    Object,
+    Procedural,
+}
+
+type Batches = BTreeMap<(usize, PipelineKey), Vec<InstanceRaw>>;
+
 struct DrawRecord {
+    rail: bool,
     mesh_id: usize,
     pipeline: PipelineKey,
     index_start: u32,
@@ -408,7 +431,8 @@ pub struct RouteRenderer {
     globals_layout: wgpu::BindGroupLayout,
     material_layout: wgpu::BindGroupLayout,
     texture_layout: wgpu::BindGroupLayout,
-    mesh_pipelines: HashMap<PipelineKey, wgpu::RenderPipeline>,
+    mesh_pipelines: HashMap<(PipelineKey, bool), wgpu::RenderPipeline>,
+    sky_pipeline: wgpu::RenderPipeline,
     line_depth_pipeline: wgpu::RenderPipeline,
     line_always_pipeline: wgpu::RenderPipeline,
     globals_buffer: wgpu::Buffer,
@@ -512,16 +536,28 @@ impl RouteRenderer {
         ] {
             for face in [FaceMode::Single, FaceMode::Double] {
                 let key = PipelineKey::new(class, face);
-                let pipeline = create_mesh_pipeline(device, &shader, &mesh_pipeline_layout, key);
-                mesh_pipelines.insert(key, pipeline);
+                for rail in [false, true] {
+                    if rail && key.is_translucent() {
+                        continue;
+                    }
+                    let pipeline =
+                        create_mesh_pipeline(device, &shader, &mesh_pipeline_layout, key, rail);
+                    mesh_pipelines.insert((key, rail), pipeline);
+                }
             }
         }
+        let sky_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("bve-sky-layout"),
+            bind_group_layouts: &[Some(&globals_layout), None, Some(&texture_layout)],
+            immediate_size: 0,
+        });
+        let sky_pipeline = create_sky_pipeline(device, &shader, &sky_layout);
         let line_depth_pipeline = create_line_pipeline(
             device,
             &shader,
             &line_pipeline_layout,
             "bve-line-depth",
-            wgpu::CompareFunction::LessEqual,
+            wgpu::CompareFunction::GreaterEqual,
         );
         let line_always_pipeline = create_line_pipeline(
             device,
@@ -609,6 +645,7 @@ impl RouteRenderer {
             material_layout,
             texture_layout,
             mesh_pipelines,
+            sky_pipeline,
             line_depth_pipeline,
             line_always_pipeline,
             globals_buffer,
@@ -721,7 +758,7 @@ impl RouteRenderer {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                 | wgpu::TextureUsages::COPY_SRC
                 | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
+            view_formats: &[wgpu::TextureFormat::Rgba8Unorm],
         });
         let color_view = color_texture.create_view(&wgpu::TextureViewDescriptor::default());
         let depth_texture = self.device.create_texture(&wgpu::TextureDescriptor {
@@ -837,6 +874,7 @@ impl RouteRenderer {
                 }
             }
             parts.push(GpuPart {
+                uv_shift: part.uv_shift,
                 local: part.local,
                 submeshes,
             });
@@ -996,9 +1034,11 @@ impl RouteRenderer {
             frustum_cull: true,
         };
         let cull_started = Instant::now();
-        let mut opaque: BTreeMap<(usize, PipelineKey), Vec<InstanceRaw>> = BTreeMap::new();
-        let mut alpha: BTreeMap<(usize, PipelineKey), Vec<InstanceRaw>> = BTreeMap::new();
-        let mut additive: BTreeMap<(usize, PipelineKey), Vec<InstanceRaw>> = BTreeMap::new();
+        // Preserve layer and rail order even with asynchronous mesh uploads.
+        // Within a rail asset, GPU mesh IDs follow builder order.
+        let mut opaque: BTreeMap<DrawLayer, Batches> = BTreeMap::new();
+        let mut alpha = Batches::new();
+        let mut additive = Batches::new();
 
         // --- Asset placements -------------------------------------------------
         for placement in &input.scene.placements {
@@ -1026,19 +1066,43 @@ impl RouteRenderer {
                 continue;
             };
             stats.visible_placements += 1;
+            let order = match entity.kind {
+                EntityKind::Ground => DrawLayer::Ground,
+                EntityKind::Dike | EntityKind::Crack => DrawLayer::Filler,
+                EntityKind::Wall | EntityKind::Form | EntityKind::Roof => DrawLayer::Structure,
+                EntityKind::Rail => DrawLayer::Rail(entity.rail),
+                _ => DrawLayer::Object,
+            };
+            let layer = opaque.entry(order).or_default();
             for part in &gpu_asset.parts {
                 if part.submeshes.is_empty() {
                     continue;
                 }
                 let base = placement.world * part.local;
-                let instance = InstanceRaw::from_world(base, input.pose.position, [1.0; 4]);
+                let mut instance = InstanceRaw::from_world(base, input.pose.position, [1.0; 4]);
+                instance.uv_bias[0] = part.uv_shift[0] as f32;
+                instance.uv_bias[1] = part.uv_shift[1] as f32;
+                // Push underlays away by a small relative amount, independent
+                // of the texture's opacity or colour key.
+                instance.uv_bias[2] = match order {
+                    DrawLayer::Ground => 96. * f32::EPSILON,
+                    DrawLayer::Filler => 64. * f32::EPSILON,
+                    _ => 0.,
+                };
                 for &mesh_id in &part.submeshes {
                     let Some(mesh) = self.gpu_meshes.get(mesh_id) else {
                         continue;
                     };
                     for range in &mesh.ranges {
+                        if asset.stats.animated {
+                            layer
+                                .entry((mesh_id, range.pipeline))
+                                .or_default()
+                                .push(instance);
+                            continue;
+                        }
                         push_instance(
-                            &mut opaque,
+                            layer,
                             &mut alpha,
                             &mut additive,
                             mesh_id,
@@ -1080,7 +1144,7 @@ impl RouteRenderer {
                 let raw =
                     InstanceRaw::from_world(instance.world, input.pose.position, instance.tint);
                 push_instance(
-                    &mut opaque,
+                    opaque.entry(DrawLayer::Procedural).or_default(),
                     &mut alpha,
                     &mut additive,
                     mesh_id,
@@ -1100,14 +1164,29 @@ impl RouteRenderer {
         let alpha_batches = sort_translucent(alpha);
         let mut flat_instances: Vec<InstanceRaw> = Vec::new();
         let mut draws: Vec<DrawRecord> = Vec::new();
-        append_batch_iter(opaque, &self.gpu_meshes, &mut flat_instances, &mut draws);
+        for (layer, batches) in opaque {
+            append_batch_iter(
+                layer,
+                batches,
+                &self.gpu_meshes,
+                &mut flat_instances,
+                &mut draws,
+            );
+        }
         append_batch_iter(
+            DrawLayer::Object,
             alpha_batches,
             &self.gpu_meshes,
             &mut flat_instances,
             &mut draws,
         );
-        append_batch_iter(additive, &self.gpu_meshes, &mut flat_instances, &mut draws);
+        append_batch_iter(
+            DrawLayer::Object,
+            additive,
+            &self.gpu_meshes,
+            &mut flat_instances,
+            &mut draws,
+        );
 
         let mut triangles_submitted = 0_usize;
         for record in &draws {
@@ -1124,7 +1203,7 @@ impl RouteRenderer {
         // --- Line overlays: full-route alignment, selection, grid -----------
         let mut always_lines: Vec<LineVertex> = Vec::new();
         let alignment_color = [0.15, 0.86, 1.0, 0.94];
-        if input.scene.track_polyline.len() >= 2 {
+        if input.settings.alignment && input.scene.track_polyline.len() >= 2 {
             let mut last: Option<[f32; 3]> = None;
             for &point in &input.scene.track_polyline {
                 let relative = camera_relative_point(point, input.pose.position);
@@ -1160,37 +1239,61 @@ impl RouteRenderer {
 
         // --- Write per-frame GPU buffers -------------------------------------
         let upload_started = Instant::now();
+        let env = &input.scene.environment;
+        let sun = env.sun();
+        let schedule = &env.backgrounds;
+        let mut index = bve_core::BackgroundIndex(0);
+        if !schedule.is_empty() {
+            let nearest = input.scene.spline.samples().iter().min_by(|a, b| {
+                a.world_position
+                    .distance_squared(input.pose.position)
+                    .total_cmp(&b.world_position.distance_squared(input.pose.position))
+            });
+            if let Some(sample) = nearest {
+                if let Some((_, i)) = schedule
+                    .iter()
+                    .rev()
+                    .find(|(pos, _)| *pos <= sample.track_pos)
+                {
+                    index = *i;
+                }
+            }
+        }
+        let sky = input
+            .scene
+            .backgrounds
+            .get(&index)
+            .and_then(|key| self.textures.get(key))
+            .filter(|_| !input.settings.gradient_only);
+        let repeat = env.repetitions.get(&index).copied().unwrap_or(6);
+        let scale = (input.pose.fov_y * 0.5).tan();
+        let rgb = |[r, g, b]: [u8; 3]| [r, g, b, 0].map(|v| f32::from(v) / 255.);
         let globals = GlobalsUniform {
             view_proj: render_view_projection(input.pose, aspect).to_cols_array_2d(),
-            sun_dir: {
-                let sun = DVec3::new(
-                    input.settings.sun_direction_lh.x,
-                    input.settings.sun_direction_lh.y,
-                    -input.settings.sun_direction_lh.z,
-                )
-                .normalize_or_zero();
-                [sun.x as f32, sun.y as f32, sun.z as f32, 0.0]
-            },
-            sun_color: [
-                input.settings.sun_color[0],
-                input.settings.sun_color[1],
-                input.settings.sun_color[2],
-                0.0,
+            sun_dir: DVec3::new(sun.x, sun.y, -sun.z)
+                .extend(0.)
+                .as_vec4()
+                .to_array(),
+            sun_color: rgb(env.diffuse),
+            ambient: rgb(env.ambient),
+            sky_right: (input.pose.right * scale * aspect)
+                .extend(0.)
+                .as_vec4()
+                .to_array(),
+            sky_up: (input.pose.up * scale).extend(0.).as_vec4().to_array(),
+            sky_forward: input.pose.forward.extend(0.).as_vec4().to_array(),
+            params: [
+                input.settings.exposure.clamp(0.5, 2.5),
+                f32::from(input.settings.fullbright),
+                0.,
+                0.,
             ],
-            ambient_sky: [
-                input.settings.ambient_sky[0],
-                input.settings.ambient_sky[1],
-                input.settings.ambient_sky[2],
-                0.0,
+            extra: [
+                repeat as f32,
+                f32::from(sky.is_some()),
+                f32::from(env.preserve_aspect.get(&index).copied().unwrap_or(false)),
+                0.,
             ],
-            ambient_ground: [
-                input.settings.ambient_ground[0],
-                input.settings.ambient_ground[1],
-                input.settings.ambient_ground[2],
-                0.0,
-            ],
-            params: [aspect as f32, draw_distance as f32, 0.0, 0.0],
-            extra: [0.0; 4],
         };
         self.queue
             .write_buffer(&self.globals_buffer, 0, bytemuck::bytes_of(&globals));
@@ -1236,7 +1339,7 @@ impl RouteRenderer {
             let depth_stencil_attachment = Some(wgpu::RenderPassDepthStencilAttachment {
                 view: depth_view,
                 depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(1.0),
+                    load: wgpu::LoadOp::Clear(0.0),
                     store: wgpu::StoreOp::Store,
                 }),
                 stencil_ops: None,
@@ -1250,8 +1353,20 @@ impl RouteRenderer {
                 multiview_mask: None,
             };
             let mut pass = encoder.begin_render_pass(&pass_descriptor);
+            if input.settings.sky {
+                pass.set_pipeline(&self.sky_pipeline);
+                pass.set_bind_group(0, &self.globals_bind_group, &[]);
+                pass.set_bind_group(
+                    2,
+                    sky.map_or(&self.white_bind_group, |tex| &tex.bind_group),
+                    &[],
+                );
+                pass.draw(0..3, 0..1);
+                stats.draw_calls += 1;
+            }
             for record in &draws {
-                let Some(pipeline) = self.mesh_pipelines.get(&record.pipeline) else {
+                let Some(pipeline) = self.mesh_pipelines.get(&(record.pipeline, record.rail))
+                else {
                     continue;
                 };
                 let Some(mesh) = self.gpu_meshes.get(record.mesh_id) else {
@@ -1454,6 +1569,7 @@ fn create_mesh_pipeline(
     shader: &wgpu::ShaderModule,
     layout: &wgpu::PipelineLayout,
     key: PipelineKey,
+    rail: bool,
 ) -> wgpu::RenderPipeline {
     let writes_depth = matches!(key.class, PipelineClass::Opaque | PipelineClass::Cutout);
     let blend = match key.class {
@@ -1497,20 +1613,54 @@ fn create_mesh_pipeline(
         depth_stencil: Some(wgpu::DepthStencilState {
             format: DEPTH_FORMAT,
             depth_write_enabled: Some(writes_depth),
-            depth_compare: Some(wgpu::CompareFunction::LessEqual),
+            depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState::default(),
         }),
         multisample: wgpu::MultisampleState::default(),
         fragment: Some(wgpu::FragmentState {
             module: shader,
-            entry_point: Some("fs_mesh"),
+            entry_point: Some(if rail { "fs_rail" } else { "fs_mesh" }),
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             targets: &[Some(wgpu::ColorTargetState {
                 format: OFFSCREEN_COLOR_FORMAT,
                 blend: Some(blend),
                 write_mask: wgpu::ColorWrites::ALL,
             })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+fn create_sky_pipeline(
+    device: &wgpu::Device,
+    shader: &wgpu::ShaderModule,
+    layout: &wgpu::PipelineLayout,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("bve-sky"),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_sky"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        primitive: Default::default(),
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: Some(false),
+            depth_compare: Some(wgpu::CompareFunction::Always),
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+        multisample: Default::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("fs_sky"),
+            compilation_options: Default::default(),
+            targets: &[Some(OFFSCREEN_COLOR_FORMAT.into())],
         }),
         multiview_mask: None,
         cache: None,
@@ -1700,7 +1850,14 @@ fn camera_relative_point(point: DVec3, camera_lh: DVec3) -> [f32; 3] {
 fn render_view_projection(pose: &CameraPose, aspect: f64) -> Mat4 {
     let mut view = pose.view_matrix_rh();
     view.w_axis = Vec4::new(0.0, 0.0, 0.0, 1.0);
-    pose.projection_matrix_rh(aspect) * view
+    // Reversed floating-point depth keeps sub-centimetre resolution at
+    // kilometre distances. Construct the Z row directly, avoiding 1 - z
+    // cancellation. Public camera projection and culling stay unchanged.
+    let mut projection = pose.projection_matrix_rh(aspect);
+    let scale = pose.near / (pose.far - pose.near);
+    projection.z_axis.z = scale as f32;
+    projection.w_axis.z = (pose.far * scale) as f32;
+    projection * view
 }
 
 fn cull_visible(
@@ -1726,9 +1883,9 @@ fn cull_visible(
 }
 
 fn push_instance(
-    opaque: &mut BTreeMap<(usize, PipelineKey), Vec<InstanceRaw>>,
-    alpha: &mut BTreeMap<(usize, PipelineKey), Vec<InstanceRaw>>,
-    additive: &mut BTreeMap<(usize, PipelineKey), Vec<InstanceRaw>>,
+    opaque: &mut Batches,
+    alpha: &mut Batches,
+    additive: &mut Batches,
     mesh_id: usize,
     pipeline: PipelineKey,
     instance: InstanceRaw,
@@ -1741,9 +1898,7 @@ fn push_instance(
     map.entry((mesh_id, pipeline)).or_default().push(instance);
 }
 
-fn sort_translucent(
-    batches: BTreeMap<(usize, PipelineKey), Vec<InstanceRaw>>,
-) -> Vec<((usize, PipelineKey), Vec<InstanceRaw>)> {
+fn sort_translucent(batches: Batches) -> Vec<((usize, PipelineKey), Vec<InstanceRaw>)> {
     let mut batches: Vec<((usize, PipelineKey), Vec<InstanceRaw>)> = batches.into_iter().collect();
     for (_, instances) in &mut batches {
         instances
@@ -1760,6 +1915,7 @@ fn sort_translucent(
 }
 
 fn append_batch_iter<I>(
+    layer: DrawLayer,
     batches: I,
     meshes: &[GpuMesh],
     flat_instances: &mut Vec<InstanceRaw>,
@@ -1791,8 +1947,10 @@ fn append_batch_iter<I>(
         let Some(instance_count) = u32::try_from(instances.len()).ok() else {
             continue;
         };
+        let rail = matches!(layer, DrawLayer::Rail(_)) && !pipeline.is_translucent();
         flat_instances.extend(instances);
         draws.push(DrawRecord {
+            rail,
             mesh_id,
             pipeline,
             index_start,
@@ -1937,10 +2095,11 @@ mod tests {
         let relative_clip =
             relative_vp * glam::Vec4::new(relative[0], relative[1], relative[2], 1.0);
         let a = world_clip.truncate() / world_clip.w;
-        let b = relative_clip.truncate() / relative_clip.w;
-        // The world-space leg is f32 and loses mm precision at 45 km; the
-        // camera-relative path is the precise one. 2e-4 NDC (~0.1 px at 1080p)
-        // is tight enough to prove the two paths describe the same camera.
+        let mut b = relative_clip.truncate() / relative_clip.w;
+        b.z = 1.0 - b.z; // GPU uses reversed Z.
+                         // The world-space leg is f32 and loses mm precision at 45 km; the
+                         // camera-relative path is the precise one. 2e-4 NDC (~0.1 px at 1080p)
+                         // is tight enough to prove the two paths describe the same camera.
         assert!((a - b).length() < 2.0e-4, "NDC mismatch: {a:?} vs {b:?}");
         assert_eq!(
             OFFSCREEN_COLOR_FORMAT,

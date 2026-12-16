@@ -30,6 +30,7 @@ pub mod cst;
 pub mod encoding;
 pub mod error;
 pub mod model;
+mod numeric;
 pub mod rails;
 pub mod route;
 pub mod track;
@@ -53,13 +54,15 @@ pub use encoding::{
 };
 pub use error::{CoreError, Result};
 pub use model::{
-    resolve_section, Beacon, CommandOrigin, CurveCommand, DikeCommand, FormCommand, FreeObj,
-    FunctionalSignal, HeightCommand, PitchCommand, Pose6, RailAction, RailCommand, RouteCommand,
-    RouteCommandKind, Section, SectionSource, SigF, SpeedLimit, Station, StationStop, WallAction,
-    WallCommand,
+    resolve_section, Beacon, CommandOrigin, CrackCommand, CurveCommand, DikeCommand, FormCommand,
+    FormSide, FreeObj, FunctionalSignal, GroundCommand, HeightCommand, PitchCommand, PoleCommand,
+    PoleSpec, Pose6, RailAction, RailCommand, RouteCommand, RouteCommandKind, Section,
+    SectionSource, SigF, SpeedLimit, Station, StationStop, WallAction, WallCommand,
 };
 pub use rails::{RailControlPoint, RailOffset, RailSpan, SecondaryRailSchedule};
-pub use route::{RouteDocument, RouteIndex, RouteLoadOptions, RouteOptions};
+pub use route::{
+    Environment, RouteDocument, RouteIndex, RouteLoadOptions, RouteOptions, RouteWarning,
+};
 pub use track::{RailBlock, SecondaryRailFollower, SplineSample, TrackFollower, TrackSpline};
 pub use units::{
     AngleDegrees, AngleRadians, BackgroundIndex, BeaconPayload, BeaconType, CantBehavior, CantMm,

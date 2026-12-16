@@ -22,9 +22,9 @@ use std::time::Instant;
 
 use anyhow::{Context as _, Result};
 use bve_core::{
-    parse_invocation, CommandOrigin, CstNodeId, DikeCommand, FormCommand, IntegrationOptions,
-    Pose6, RailAction, RailCommand, RailIndex, RouteDocument, RouteIndex, SignalIndex, StructureId,
-    StructureKind, TrackPos, TrackSpline, WallAction, WallCommand,
+    CommandOrigin, CstNodeId, IntegrationOptions, Pose6, RailAction, RailCommand, RailIndex,
+    RouteCommandKind, RouteDocument, RouteIndex, SignalIndex, StructureId, StructureKind, TrackPos,
+    TrackSpline, WallAction,
 };
 use glam::{DMat4, DVec3};
 
@@ -148,12 +148,14 @@ pub struct VisibilitySettings {
 }
 
 /// Semantic category of a scene entity.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum EntityKind {
     /// `Track.FreeObj`.
     FreeObj,
     /// `Track.Wall` / `Track.WallEnd`.
     Wall,
+    /// Overhead line support.
+    Pole,
     /// `Track.Dike` / `Track.DikeEnd`.
     Dike,
     /// `Track.Form` platform form.
@@ -189,6 +191,7 @@ impl EntityKind {
         match self {
             Self::FreeObj => "FreeObj",
             Self::Wall => "Wall",
+            Self::Pole => "Pole",
             Self::Dike => "Dike",
             Self::Form => "Form",
             Self::Roof => "Roof",
@@ -419,6 +422,8 @@ pub struct SceneCounts {
     pub walls: usize,
     /// Dike block entities.
     pub dikes: usize,
+    /// Catenary supports.
+    pub poles: usize,
     /// Form block entities.
     pub forms: usize,
     /// Roof block entities.
@@ -448,6 +453,10 @@ pub struct SceneCounts {
 /// Fully planned route scene, ready for parallel asset streaming and rendering.
 #[derive(Clone, Debug)]
 pub struct RouteScene {
+    /// Lighting and sky schedule.
+    pub environment: bve_core::Environment,
+    /// Authored sky images loaded by the normal asset queue.
+    pub backgrounds: BTreeMap<bve_core::BackgroundIndex, crate::asset::TextureKey>,
     /// Root route file path.
     pub route_path: PathBuf,
     /// Detected root route encoding label.
@@ -512,7 +521,6 @@ impl RouteScene {
         let provenance = build_provenance_index(document);
 
         let mut builder = SceneBuilder {
-            document,
             index,
             spline: &spline,
             extent,
@@ -531,9 +539,17 @@ impl RouteScene {
             frame_cache: HashMap::new(),
             provenance_cache: HashMap::new(),
         };
+        let mut backgrounds = BTreeMap::new();
+        for entry in index.assets.entries() {
+            if let Some(i) = entry.background_index().filter(|_| entry.exists) {
+                let key = AssetKey::new(&entry.resolved_path);
+                backgrounds.insert(i, crate::asset::TextureKey::new(key.path(), None));
+                builder.asset_keys.insert(key.background());
+            }
+        }
         builder.build_rails();
-        builder.build_walls();
-        builder.build_dikes();
+        builder.build_poles();
+        builder.build_walls_and_dikes();
         builder.build_forms();
         builder.build_auxiliary(); // scanned Track.Ground + Track.Crack
         builder.build_free_objects();
@@ -583,6 +599,8 @@ impl RouteScene {
         let build_ms = started.elapsed().as_secs_f64() * 1000.0;
 
         let mut scene = Self {
+            environment: index.environment.clone(),
+            backgrounds,
             route_path,
             root_encoding,
             source_files: document.files().count(),
@@ -673,6 +691,7 @@ fn compute_counts(entities: &[Entity], placements: usize, unique_assets: usize) 
         match entity.kind {
             EntityKind::FreeObj => counts.free_objects += 1,
             EntityKind::Wall => counts.walls += 1,
+            EntityKind::Pole => counts.poles += 1,
             EntityKind::Dike => counts.dikes += 1,
             EntityKind::Form => counts.forms += 1,
             EntityKind::Roof => counts.roofs += 1,
@@ -714,51 +733,35 @@ struct SideState {
     command_pos: f64,
 }
 
-/// Left/right wall/dike slots attached to one rail.
-#[derive(Clone, Default)]
-struct SideSlots {
-    left: Option<SideState>,
-    right: Option<SideState>,
-}
-
-/// Active `Track.Form` state for a rail pair.
-#[derive(Clone)]
-struct FormState {
-    roof: i32,
-    form: i32,
-    provenance: Arc<Provenance>,
-    command_pos: f64,
+impl ResolvedAsset {
+    fn variant(mut self, transform: impl FnOnce(AssetKey) -> AssetKey) -> Self {
+        self.key = self.key.map(transform);
+        Arc::make_mut(&mut self.reference).key = self.key.clone();
+        self
+    }
 }
 
 /// Active rail type state at a block boundary.
 #[derive(Clone)]
 struct RailState {
-    rail_type: i32,
+    rail_type: StructureId,
+    cycle_start: usize,
     provenance: Option<Arc<Provenance>>,
     command_pos: f64,
 }
 
-/// Scanned stateful `.ground` command.
-struct AuxGround {
-    block: usize,
-    command_pos: f64,
-    structure: i32,
-    provenance: Arc<Provenance>,
-}
-
-/// Scanned single-block `Track.Crack` command.
-#[derive(Clone)]
-struct AuxCrack {
-    block: usize,
-    command_pos: f64,
-    rail1: u8,
-    rail2: u8,
-    structure: i32,
-    provenance: Arc<Provenance>,
+fn cycle_member(
+    cycles: &BTreeMap<StructureId, Vec<StructureId>>,
+    id: StructureId,
+    phase: usize,
+) -> i32 {
+    cycles
+        .get(&id)
+        .filter(|cycle| !cycle.is_empty())
+        .map_or(id.0, |cycle| cycle[phase % cycle.len()].0)
 }
 
 struct SceneBuilder<'a> {
-    document: &'a RouteDocument,
     index: &'a RouteIndex,
     spline: &'a TrackSpline,
     extent: f64,
@@ -853,7 +856,10 @@ impl<'a> SceneBuilder<'a> {
             return cached.clone();
         }
         let entry = self.index.assets.structure(table, StructureId(index));
-        let declared_table = format!("Structure.{}", table.command_suffix());
+        let declaration_name = match table {
+            StructureKind::Pole(mode) => format!("Structure.Pole({};{index})", mode.0),
+            _ => format!("Structure.{}({index})", table.command_suffix()),
+        };
         let resolved = match entry {
             Some(entry) => {
                 let key = entry.exists.then(|| AssetKey::new(&entry.resolved_path));
@@ -865,8 +871,7 @@ impl<'a> SceneBuilder<'a> {
                     table: Some(table.command_suffix().to_owned()),
                     index: Some(index),
                 });
-                let declaration =
-                    Some(self.provenance_for(entry.origin, &format!("{declared_table}({index})")));
+                let declaration = Some(self.provenance_for(entry.origin, &declaration_name));
                 ResolvedAsset {
                     reference,
                     key,
@@ -966,7 +971,17 @@ impl<'a> SceneBuilder<'a> {
             return Some(*world);
         }
         let block = self.spline.rail_block(RailIndex(rail), TrackPos(start))?;
-        let mut world = DMat4::from_mat3(block.basis);
+        // Static track meshes (including ballast and overhead wire) use
+        // the unbanked transformation in ApplyRouteData. Cant belongs to
+        // the follower. Banking a five-metre dike buries its adjacent rail.
+        let forward = block.basis.z_axis;
+        let side = DVec3::Y.cross(forward).try_normalize()?;
+        let mut world = DMat4::from_cols(
+            side.extend(0.),
+            forward.cross(side).extend(0.),
+            forward.extend(0.),
+            DVec3::ZERO.extend(1.),
+        );
         world.z_axis = ((block.end - block.start) / self.block_length).extend(0.0);
         world.w_axis = block.start.extend(1.0);
         self.frame_cache.insert(key, world);
@@ -1041,7 +1056,8 @@ impl<'a> SceneBuilder<'a> {
         active.insert(
             0,
             RailState {
-                rail_type: 0,
+                rail_type: StructureId(0),
+                cycle_start: 0,
                 provenance: None,
                 command_pos: 0.0,
             },
@@ -1053,10 +1069,18 @@ impl<'a> SceneBuilder<'a> {
                         self.command_provenance(command.origin, command.kind_provenance_name());
                     match command.action {
                         RailAction::Start | RailAction::Update => {
+                            let cycle_start = if command.resets_cycle {
+                                block
+                            } else {
+                                active
+                                    .get(&command.rail.0)
+                                    .map_or(block, |state| state.cycle_start)
+                            };
                             active.insert(
                                 command.rail.0,
                                 RailState {
-                                    rail_type: command.rail_type.0,
+                                    rail_type: command.rail_type,
+                                    cycle_start,
                                     provenance: Some(provenance),
                                     command_pos: command.track_pos.0,
                                 },
@@ -1064,7 +1088,8 @@ impl<'a> SceneBuilder<'a> {
                         }
                         RailAction::TypeChange => {
                             if let Some(state) = active.get_mut(&command.rail.0) {
-                                state.rail_type = command.rail_type.0;
+                                state.rail_type = command.rail_type;
+                                state.cycle_start = block;
                                 state.provenance = Some(provenance);
                                 state.command_pos = command.track_pos.0;
                             }
@@ -1089,13 +1114,30 @@ impl<'a> SceneBuilder<'a> {
                 let Some(world) = self.block_or_primary(rail, block_start) else {
                     continue;
                 };
-                let resolved = self.structure_asset(StructureKind::Rail, state.rail_type);
+                let rail_type = cycle_member(
+                    &self.index.rail_cycles,
+                    state.rail_type,
+                    block - state.cycle_start,
+                );
+                let resolved = self
+                    .structure_asset(StructureKind::Rail, rail_type)
+                    .variant(AssetKey::rail);
                 let provenance = state
                     .provenance
                     .clone()
                     .or_else(|| resolved.declaration.clone())
                     .unwrap_or_default();
-                let ribbon_world = world
+                // The procedural overlay shows follower cant, independently
+                // of the unbanked static ballast and authored rail assets.
+                let mut ribbon_frame = world;
+                if let Some(block) = self
+                    .spline
+                    .rail_block(RailIndex(rail), TrackPos(block_start))
+                {
+                    ribbon_frame.x_axis = block.basis.x_axis.extend(0.0);
+                    ribbon_frame.y_axis = block.basis.y_axis.extend(0.0);
+                }
+                let ribbon_world = ribbon_frame
                     * DMat4::from_scale(DVec3::new(
                         1.0,
                         1.0,
@@ -1111,14 +1153,14 @@ impl<'a> SceneBuilder<'a> {
                             .as_ref()
                             .and_then(|path| path.file_name())
                             .map(|name| name.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| format!("type {}", state.rail_type))
+                            .unwrap_or_else(|| format!("type {rail_type}"))
                     } else {
                         "procedural".to_owned()
                     }
                 );
                 let mut details = vec![
                     ("RailIndex".to_owned(), rail.to_string()),
-                    ("Rail structure".to_owned(), state.rail_type.to_string()),
+                    ("Rail structure".to_owned(), rail_type.to_string()),
                     ("Block".to_owned(), block.to_string()),
                     ("Block start".to_owned(), format!("{block_start:.2} m")),
                 ];
@@ -1147,163 +1189,80 @@ impl<'a> SceneBuilder<'a> {
         }
     }
 
-    fn build_walls(&mut self) {
-        let commands = self.index.walls.clone();
-        let mut by_block: BTreeMap<usize, Vec<WallCommand>> = BTreeMap::new();
-        for command in commands {
-            by_block
-                .entry(self.snapped_block(command.track_pos.0))
-                .or_default()
-                .push(command);
-        }
-        let mut active: BTreeMap<u8, SideSlots> = BTreeMap::new();
+    fn build_walls_and_dikes(&mut self) {
+        // ApplyRouteData keeps a single direction per kind and rail. A new
+        // direction replaces both sides. RailEnd also closes the run before
+        // any later reuse of the same rail number.
+        let mut changes = self
+            .index
+            .commands
+            .iter()
+            .filter(|cmd| {
+                matches!(
+                    cmd.kind,
+                    RouteCommandKind::Wall(_)
+                        | RouteCommandKind::Dike(_)
+                        | RouteCommandKind::Rail(_)
+                )
+            })
+            .peekable();
+        let mut active = BTreeMap::new();
         for block in 0..=self.max_block {
-            if let Some(commands) = by_block.get(&block) {
-                for command in commands {
-                    let provenance =
-                        self.command_provenance(command.origin, wall_command_name(command));
-                    let slot = active.entry(command.rail.0).or_default();
-                    match command.action {
-                        WallAction::Set {
-                            direction,
-                            structure,
-                        } => {
-                            let state = SideState {
-                                structure: structure.0,
-                                provenance,
-                                command_pos: command.track_pos.0,
-                            };
-                            if direction <= 0 {
-                                slot.left = Some(state.clone());
-                            }
-                            if direction >= 0 {
-                                slot.right = Some(state);
-                            }
-                        }
-                        WallAction::End => {
-                            slot.left = None;
-                            slot.right = None;
-                        }
+            let start = self.block_start(block);
+            if !self.has_length(start) {
+                break;
+            }
+            while let Some(cmd) =
+                changes.next_if(|cmd| self.snapped_block(cmd.track_pos.0) <= block)
+            {
+                let (kind, rail, action) = match &cmd.kind {
+                    RouteCommandKind::Wall(c) => (EntityKind::Wall, c.rail.0, &c.action),
+                    RouteCommandKind::Dike(c) => (EntityKind::Dike, c.rail.0, &c.action),
+                    RouteCommandKind::Rail(c) if c.action == RailAction::End => {
+                        active.remove(&(EntityKind::Wall, c.rail.0));
+                        active.remove(&(EntityKind::Dike, c.rail.0));
+                        continue;
+                    }
+                    _ => continue,
+                };
+                match *action {
+                    WallAction::Set {
+                        direction,
+                        structure,
+                    } => {
+                        let state = SideState {
+                            structure: structure.0,
+                            command_pos: cmd.track_pos.0,
+                            provenance: self
+                                .command_provenance(cmd.origin, cmd.kind.canonical_name()),
+                        };
+                        active.insert((kind, rail), (direction, state));
+                    }
+                    WallAction::End => {
+                        active.remove(&(kind, rail));
                     }
                 }
             }
-            let block_start = self.block_start(block);
-            if !self.has_length(block_start) {
-                continue;
-            }
-            let snapshot: Vec<(u8, SideSlots)> = active
-                .iter()
-                .filter(|(_, slots)| slots.left.is_some() || slots.right.is_some())
-                .map(|(rail, slots)| (*rail, slots.clone()))
-                .collect();
-            for (rail, slots) in snapshot {
-                let Some(world) = self.block_or_primary(rail, block_start) else {
+            for (&(kind, rail), (direction, state)) in &active {
+                let Some(world) = self.block_world(rail, start) else {
                     continue;
                 };
-                if let Some(state) = slots.left {
-                    self.emit_wall_side(
-                        EntityKind::Wall,
-                        StructureKind::WallL,
-                        "WallL",
-                        rail,
-                        &state,
-                        block,
-                        block_start,
-                        world,
-                    );
-                }
-                if let Some(state) = slots.right {
-                    self.emit_wall_side(
-                        EntityKind::Wall,
-                        StructureKind::WallR,
-                        "WallR",
-                        rail,
-                        &state,
-                        block,
-                        block_start,
-                        world,
-                    );
-                }
-            }
-        }
-    }
-
-    fn build_dikes(&mut self) {
-        let commands = self.index.dikes.clone();
-        let mut by_block: BTreeMap<usize, Vec<DikeCommand>> = BTreeMap::new();
-        for command in commands {
-            by_block
-                .entry(self.snapped_block(command.track_pos.0))
-                .or_default()
-                .push(command);
-        }
-        let mut active: BTreeMap<u8, SideSlots> = BTreeMap::new();
-        for block in 0..=self.max_block {
-            if let Some(commands) = by_block.get(&block) {
-                for command in commands {
-                    let provenance =
-                        self.command_provenance(command.origin, dike_command_name(command));
-                    let slot = active.entry(command.rail.0).or_default();
-                    match command.action {
-                        WallAction::Set {
-                            direction,
-                            structure,
-                        } => {
-                            let state = SideState {
-                                structure: structure.0,
-                                provenance,
-                                command_pos: command.track_pos.0,
-                            };
-                            if direction <= 0 {
-                                slot.left = Some(state.clone());
-                            }
-                            if direction >= 0 {
-                                slot.right = Some(state);
-                            }
-                        }
-                        WallAction::End => {
-                            slot.left = None;
-                            slot.right = None;
-                        }
+                let [left, right] = if kind == EntityKind::Wall {
+                    [
+                        (StructureKind::WallL, "WallL"),
+                        (StructureKind::WallR, "WallR"),
+                    ]
+                } else {
+                    [
+                        (StructureKind::DikeL, "DikeL"),
+                        (StructureKind::DikeR, "DikeR"),
+                    ]
+                };
+                for (enabled, (table, label)) in [(*direction <= 0, left), (*direction >= 0, right)]
+                {
+                    if enabled {
+                        self.emit_wall_side(kind, table, label, rail, state, block, start, world);
                     }
-                }
-            }
-            let block_start = self.block_start(block);
-            if !self.has_length(block_start) {
-                continue;
-            }
-            let snapshot: Vec<(u8, SideSlots)> = active
-                .iter()
-                .filter(|(_, slots)| slots.left.is_some() || slots.right.is_some())
-                .map(|(rail, slots)| (*rail, slots.clone()))
-                .collect();
-            for (rail, slots) in snapshot {
-                let Some(world) = self.block_or_primary(rail, block_start) else {
-                    continue;
-                };
-                if let Some(state) = slots.left {
-                    self.emit_wall_side(
-                        EntityKind::Dike,
-                        StructureKind::DikeL,
-                        "DikeL",
-                        rail,
-                        &state,
-                        block,
-                        block_start,
-                        world,
-                    );
-                }
-                if let Some(state) = slots.right {
-                    self.emit_wall_side(
-                        EntityKind::Dike,
-                        StructureKind::DikeR,
-                        "DikeR",
-                        rail,
-                        &state,
-                        block,
-                        block_start,
-                        world,
-                    );
                 }
             }
         }
@@ -1348,161 +1307,156 @@ impl<'a> SceneBuilder<'a> {
         );
     }
 
-    fn build_forms(&mut self) {
-        let commands = self.index.forms.clone();
-        let mut by_block: BTreeMap<usize, Vec<FormCommand>> = BTreeMap::new();
-        for command in commands {
-            by_block
-                .entry(self.snapped_block(command.track_pos.0))
-                .or_default()
-                .push(command);
-        }
-        let mut active: BTreeMap<(u8, u8), FormState> = BTreeMap::new();
+    fn build_poles(&mut self) {
+        let mut changes = self.index.poles.iter().peekable();
+        let mut active = BTreeMap::new();
         for block in 0..=self.max_block {
-            if let Some(commands) = by_block.get(&block) {
-                for command in commands {
-                    let provenance = self.command_provenance(command.origin, "Track.Form");
-                    active.insert(
-                        (command.rail1.0, command.rail2.0),
-                        FormState {
-                            roof: command.roof_structure.0,
-                            form: command.form_structure.0,
-                            provenance,
-                            command_pos: command.track_pos.0,
-                        },
-                    );
+            let start = self.block_start(block);
+            if !self.has_length(start) {
+                break;
+            }
+            while let Some(command) =
+                changes.next_if(|c| self.snapped_block(c.track_pos.0) <= block)
+            {
+                if let Some(spec) = command.spec {
+                    active.insert(command.rail, (spec, command));
+                } else {
+                    active.remove(&command.rail);
                 }
             }
-            let block_start = self.block_start(block);
-            if !self.has_length(block_start) {
+            for (&rail, &(spec, command)) in &active {
+                let Some(phase) = spec.phase_at(TrackPos(start)) else {
+                    continue;
+                };
+                let Some(mut world) = self.block_world(rail.0, start) else {
+                    continue;
+                };
+                world.z_axis = world.z_axis.normalize();
+                let mut asset = self
+                    .structure_asset(StructureKind::Pole(spec.additional_rails), spec.structure.0);
+                if spec.mirrored() {
+                    asset = asset.variant(AssetKey::mirrored);
+                }
+                if spec.additional_rails.0 > 0 {
+                    if let Some(main) = self.block_world(0, start) {
+                        // Multi-track poles use the main track's horizontal
+                        // side and the selected rail's pitched forward axis.
+                        world.w_axis += main.x_axis * (-3.8 * spec.location) + world.z_axis * phase;
+                    }
+                }
+                if asset.key.is_none() {
+                    self.missing_assets += 1;
+                }
+                let provenance = self.command_provenance(command.origin, "Track.Pole");
+                self.spawn_asset_entity(
+                    EntityKind::Pole,
+                    Layer::Scenery,
+                    format!(
+                        "Pole({};{}) · {start:.1} m",
+                        spec.additional_rails.0, spec.structure.0
+                    ),
+                    start,
+                    command.track_pos.0,
+                    rail.0,
+                    None,
+                    provenance,
+                    asset,
+                    world,
+                    vec![],
+                    vec![
+                        ("Location".into(), spec.location.to_string()),
+                        ("Interval".into(), format!("{} m", spec.interval.0)),
+                    ],
+                    None,
+                    None,
+                    None,
+                );
+            }
+        }
+    }
+
+    fn build_forms(&mut self) {
+        for command in &self.index.forms {
+            let block = self.snapped_block(command.track_pos.0);
+            let start = self.block_start(block);
+            if !self.has_length(start) {
                 continue;
             }
-            let snapshot: Vec<((u8, u8), FormState)> = active
-                .iter()
-                .map(|(key, state)| (*key, state.clone()))
-                .collect();
-            for ((rail1, rail2), state) in snapshot {
-                let Some(world1) = self.block_world(rail1, block_start) else {
+            let (r1, r2) = (command.rail1.0, command.rail2.0);
+            let Some(a) = self.block_world(r1, start) else {
+                continue;
+            };
+            let (b, spacing, left, count) = if r2 == 0 {
+                // A stub has only its left edge. L/R include a rigid centre panel.
+                (
+                    a,
+                    None,
+                    command.side != Some(bve_core::FormSide::Right),
+                    if command.side.is_some() { 2 } else { 1 },
+                )
+            } else {
+                let (Some(b), Some(spacing)) = (
+                    self.block_world(r2, start),
+                    self.spline
+                        .block_spacing(command.rail1, command.rail2, TrackPos(start)),
+                ) else {
                     continue;
                 };
-                let Some(offset1) = self
-                    .spline
-                    .secondary_rail_at(bve_core::RailIndex(rail1), TrackPos(block_start))
-                else {
+                (b, Some(spacing), spacing[0].0 < 0., 3)
+            };
+            let provenance = self.command_provenance(command.origin, "Track.Form");
+            use StructureKind::*;
+            for (kind, id, mut panels) in [
+                (
+                    EntityKind::Form,
+                    command.form_structure.0,
+                    [FormL, FormCL, FormR],
+                ),
+                (
+                    EntityKind::Roof,
+                    command.roof_structure.0,
+                    [RoofL, RoofCL, RoofR],
+                ),
+            ] {
+                if id < 0 || (kind == EntityKind::Roof && id == 0) {
                     continue;
-                };
-                let Some(offset2) = self
-                    .spline
-                    .secondary_rail_at(bve_core::RailIndex(rail2), TrackPos(block_start))
-                else {
-                    continue;
-                };
-                // Track.Form documentation: if Rail1 is left of Rail2, the L
-                // variants are used; otherwise the R variants. Rigid placement
-                // at Rail1 is a documented M3 approximation of the deformable
-                // platform/roof mesh; no validated route in the real-content
-                // corpus uses Track.Form.
-                let left_side = offset1.offset.x.0 <= offset2.offset.x.0;
-                let (form_kind, form_fallback, roof_kind, roof_fallback) = if left_side {
-                    (
-                        StructureKind::FormL,
-                        StructureKind::FormCL,
-                        StructureKind::RoofL,
-                        StructureKind::RoofCL,
-                    )
-                } else {
-                    (
-                        StructureKind::FormR,
-                        StructureKind::FormCR,
-                        StructureKind::RoofR,
-                        StructureKind::RoofCR,
-                    )
-                };
-                if state.form >= 0 {
-                    let resolved = self.structure_asset(form_kind, state.form);
-                    let (resolved, table_label) = if resolved.key.is_some() {
-                        (resolved, format!("{form_kind:?}"))
-                    } else {
-                        (
-                            self.structure_asset(form_fallback, state.form),
-                            format!("{form_fallback:?}"),
-                        )
-                    };
-                    if resolved.key.is_none() {
-                        self.missing_assets += 1;
-                    }
-                    let label = format!(
-                        "{table_label} {} · rails {rail1}/{rail2} · block {block}",
-                        state.form
-                    );
-                    let details = vec![
-                        ("Form rail 1".to_owned(), rail1.to_string()),
-                        ("Form rail 2".to_owned(), rail2.to_string()),
-                        ("Roof structure".to_owned(), state.roof.to_string()),
-                        ("Form structure".to_owned(), state.form.to_string()),
-                        (
-                            "Placement".to_owned(),
-                            "rigid at rail 1 (M3 approximation)".to_owned(),
-                        ),
-                    ];
-                    self.spawn_asset_entity(
-                        EntityKind::Form,
-                        Layer::Scenery,
-                        label,
-                        block_start,
-                        state.command_pos,
-                        rail1,
-                        None,
-                        state.provenance.clone(),
-                        resolved,
-                        world1,
-                        Vec::new(),
-                        details,
-                        None,
-                        None,
-                        None,
-                    );
                 }
-                if state.roof >= 0 {
-                    let resolved = self.structure_asset(roof_kind, state.roof);
-                    let (resolved, table_label) = if resolved.key.is_some() {
-                        (resolved, format!("{roof_kind:?}"))
-                    } else {
-                        (
-                            self.structure_asset(roof_fallback, state.roof),
-                            format!("{roof_fallback:?}"),
-                        )
-                    };
-                    if resolved.key.is_none() {
-                        self.missing_assets += 1;
-                    }
-                    let label = format!(
-                        "{table_label} {} · rails {rail1}/{rail2} · block {block}",
-                        state.roof
-                    );
-                    let details = vec![
-                        ("Form rail 1".to_owned(), rail1.to_string()),
-                        ("Form rail 2".to_owned(), rail2.to_string()),
-                        ("Roof structure".to_owned(), state.roof.to_string()),
-                        ("Form structure".to_owned(), state.form.to_string()),
-                        (
-                            "Placement".to_owned(),
-                            "rigid at rail 1 (M3 approximation)".to_owned(),
-                        ),
+                if !left {
+                    panels = [
+                        panels[2],
+                        if kind == EntityKind::Form {
+                            FormCR
+                        } else {
+                            RoofCR
+                        },
+                        panels[0],
                     ];
+                }
+                for (i, table) in panels.into_iter().take(count).enumerate() {
+                    let mut asset = self.structure_asset(table, id);
+                    if asset.key.is_none() {
+                        continue;
+                    }
+                    if let Some(widths) = spacing.filter(|_| i == 1) {
+                        asset = asset.variant(|k| k.span(widths));
+                    }
+                    let (rail, world) = if i == 2 { (r2, b) } else { (r1, a) };
                     self.spawn_asset_entity(
-                        EntityKind::Roof,
+                        kind,
                         Layer::Scenery,
-                        label,
-                        block_start,
-                        state.command_pos,
-                        rail1,
+                        format!("{table:?} {id} · {r1}/{r2} · {block}"),
+                        start,
+                        command.track_pos.0,
+                        rail,
                         None,
-                        state.provenance.clone(),
-                        resolved,
-                        world1,
-                        Vec::new(),
-                        details,
+                        provenance.clone(),
+                        asset,
+                        world,
+                        vec![],
+                        vec![
+                            ("Rail 1".into(), r1.to_string()),
+                            ("Rail 2".into(), r2.to_string()),
+                        ],
                         None,
                         None,
                         None,
@@ -1513,29 +1467,25 @@ impl<'a> SceneBuilder<'a> {
     }
 
     fn build_auxiliary(&mut self) {
-        let (grounds, cracks) = scan_auxiliary_commands(self.document, self.block_length);
-        // Ground is stateful: `.ground N` applies from its block forward until
-        // the next `.ground` command.
-        let mut ground_by_block: BTreeMap<usize, AuxGround> = BTreeMap::new();
-        for command in grounds {
-            ground_by_block.insert(command.block, command);
-        }
-        let mut active_ground: Option<AuxGround> = None;
+        let mut grounds = self.index.grounds.iter().peekable();
+        let mut active_ground = None;
         for block in 0..=self.max_block {
-            if let Some(command) = ground_by_block.remove(&block) {
-                active_ground = Some(command);
+            while grounds
+                .peek()
+                .is_some_and(|g| self.snapped_block(g.track_pos.0) <= block)
+            {
+                active_ground = grounds.next();
             }
             let block_start = self.block_start(block);
             if !self.has_length(block_start) {
                 continue;
             }
-            let Some(ground) = active_ground.as_ref() else {
+            let Some(ground) = active_ground else {
                 continue;
             };
-            if ground.structure < 0 {
-                continue;
-            }
-            let resolved = self.structure_asset(StructureKind::Ground, ground.structure);
+            let structure = cycle_member(&self.index.ground_cycles, ground.structure, block);
+            let provenance = self.command_provenance(ground.origin, "Track.Ground");
+            let resolved = self.structure_asset(StructureKind::Ground, structure);
             if resolved.key.is_none() {
                 self.missing_assets += 1;
             }
@@ -1556,16 +1506,16 @@ impl<'a> SceneBuilder<'a> {
                 horizontal.extend(0.0),
                 base.w_axis - DVec3::Y.extend(0.0) * height,
             );
-            let label = format!("Ground {} · block {block}", ground.structure);
+            let label = format!("Ground {structure} · block {block}");
             self.spawn_asset_entity(
                 EntityKind::Ground,
                 Layer::Scenery,
                 label,
                 block_start,
-                ground.command_pos,
+                ground.track_pos.0,
                 0,
                 None,
-                ground.provenance.clone(),
+                provenance,
                 resolved,
                 world,
                 Vec::new(),
@@ -1578,23 +1528,29 @@ impl<'a> SceneBuilder<'a> {
 
         // Crack is local to the authored block. Persisting the last pair
         // through subsequent tunnels lays a slab over unrelated track.
-        for crack in cracks {
-            let block = crack.block;
+        for crack in &self.index.cracks {
+            let block = self.snapped_block(crack.track_pos.0);
             let block_start = self.block_start(block);
             if !self.has_length(block_start) {
                 continue;
             }
-            let Some(world1) = self.block_world(crack.rail1, block_start) else {
+            let Some(world1) = self.block_world(crack.rail1.0, block_start) else {
                 continue;
             };
-            let Some(world2) = self.block_world(crack.rail2, block_start) else {
+            let Some(world2) = self.block_world(crack.rail2.0, block_start) else {
                 continue;
             };
             let p1 = world1.w_axis.truncate();
             let p2 = world2.w_axis.truncate();
             let across = p2 - p1;
-            let dx = across.dot(world1.x_axis.truncate());
-            if dx.abs() < 0.05 {
+            let Some(spacing) =
+                self.spline
+                    .block_spacing(crack.rail1, crack.rail2, TrackPos(block_start))
+            else {
+                continue;
+            };
+            let dx = spacing[0].0;
+            if dx == 0. {
                 continue;
             }
             let crack_kind = if dx < 0.0 {
@@ -1602,7 +1558,9 @@ impl<'a> SceneBuilder<'a> {
             } else {
                 StructureKind::CrackR
             };
-            let resolved = self.structure_asset(crack_kind, crack.structure);
+            let resolved = self
+                .structure_asset(crack_kind, crack.structure.0)
+                .variant(|k| k.span(spacing));
             let mut procedural = Vec::new();
             if resolved.key.is_none() {
                 // A unit box is centred at zero. Span the two rail midpoints
@@ -1621,6 +1579,7 @@ impl<'a> SceneBuilder<'a> {
                     [0.20, 0.22, 0.25, 1.0],
                 ));
             }
+            let provenance = self.command_provenance(crack.origin, "Track.Crack");
             self.spawn_asset_entity(
                 EntityKind::Crack,
                 Layer::Scenery,
@@ -1629,10 +1588,10 @@ impl<'a> SceneBuilder<'a> {
                     crack.rail1, crack.rail2
                 ),
                 block_start,
-                crack.command_pos,
-                crack.rail1,
+                crack.track_pos.0,
+                crack.rail1.0,
                 None,
-                crack.provenance,
+                provenance,
                 resolved,
                 world1,
                 procedural,
@@ -2231,20 +2190,6 @@ impl RailCommandProvenanceName for RailCommand {
     }
 }
 
-fn wall_command_name(command: &WallCommand) -> &'static str {
-    match command.action {
-        WallAction::Set { .. } => "Track.Wall",
-        WallAction::End => "Track.WallEnd",
-    }
-}
-
-fn dike_command_name(command: &DikeCommand) -> &'static str {
-    match command.action {
-        WallAction::Set { .. } => "Track.Dike",
-        WallAction::End => "Track.DikeEnd",
-    }
-}
-
 /// Native openBVE rotation for `Track.FreeObj`/`Track.Beacon`/`Track.SigF`
 /// poses: yaw clockwise from above (`+Z -> +X`), pitch clockwise from the left
 /// (`+Z` gains `+Y`, i.e. positive climbs), roll clockwise looking forward
@@ -2267,108 +2212,6 @@ pub fn pose_world(base: &DMat4, pose: &Pose6) -> DMat4 {
 /// Builds a scaled marker box centred at a local offset in `parent`.
 pub fn pose_box(parent: &DMat4, center: DVec3, size: DVec3) -> DMat4 {
     marker_box(*parent, center, size)
-}
-
-/// Scans CST expressions for stateful commands not yet in `bve-core`'s
-/// `RouteIndex`: `.ground`/`Track.Ground` and `.crack`/`Track.Crack`.
-///
-/// This mirrors the route's per-file track-position state (every included file
-/// has its own position lines in the real corpus). It intentionally ignores
-/// `$If` conditions and directives; malformed or inactive expressions are
-/// skipped rather than failing the scene.
-fn scan_auxiliary_commands(
-    document: &RouteDocument,
-    block_length: f64,
-) -> (Vec<AuxGround>, Vec<AuxCrack>) {
-    let mut grounds = Vec::new();
-    let mut cracks = Vec::new();
-    for file in document.files() {
-        let mut current_pos = 0.0_f64;
-        for (line_index, line) in file.lines().iter().enumerate() {
-            for expression in line.exprs() {
-                let raw = expression.raw().trim();
-                if raw.is_empty() || raw.starts_with(';') || raw.starts_with('$') {
-                    continue;
-                }
-                if let Some(invocation) = parse_invocation(raw) {
-                    let lower = invocation.name.trim_start_matches('.').to_ascii_lowercase();
-                    let block = ((current_pos / block_length) + 0.001).floor().max(0.0) as usize;
-                    let provenance = Provenance {
-                        file: file.path().to_path_buf(),
-                        line: line_index + 1,
-                        raw: raw.to_owned(),
-                        canonical: String::new(),
-                    };
-                    if lower == "ground" || lower == "track.ground" {
-                        if let Some(structure) = invocation.arg(raw, 0).and_then(parse_loose_i32) {
-                            let mut provenance = provenance;
-                            provenance.canonical = "Track.Ground".to_owned();
-                            grounds.push(AuxGround {
-                                block,
-                                command_pos: current_pos,
-                                structure,
-                                provenance: Arc::new(provenance),
-                            });
-                        }
-                    } else if lower == "crack" || lower == "track.crack" {
-                        let rail1 = invocation.arg(raw, 0).and_then(parse_loose_i32);
-                        let rail2 = invocation.arg(raw, 1).and_then(parse_loose_i32);
-                        let structure = invocation
-                            .arg(raw, 2)
-                            .and_then(parse_loose_i32)
-                            .unwrap_or(0);
-                        if let (Some(rail1), Some(rail2)) = (rail1, rail2) {
-                            let mut provenance = provenance;
-                            provenance.canonical = "Track.Crack".to_owned();
-                            cracks.push(AuxCrack {
-                                block,
-                                command_pos: current_pos,
-                                rail1: u8::try_from(rail1).unwrap_or(0),
-                                rail2: u8::try_from(rail2).unwrap_or(0),
-                                structure,
-                                provenance: Arc::new(provenance),
-                            });
-                        }
-                    }
-                    continue;
-                }
-                if let Ok(value) = raw.parse::<f64>() {
-                    if value.is_finite() && value >= 0.0 {
-                        current_pos = value;
-                    }
-                }
-            }
-        }
-    }
-    grounds.sort_by(|left, right| {
-        left.block
-            .cmp(&right.block)
-            .then(left.command_pos.total_cmp(&right.command_pos))
-    });
-    cracks.sort_by(|left, right| {
-        left.block
-            .cmp(&right.block)
-            .then(left.command_pos.total_cmp(&right.command_pos))
-    });
-    (grounds, cracks)
-}
-
-fn parse_loose_i32(raw: &str) -> Option<i32> {
-    let trimmed = raw.trim();
-    if let Ok(value) = trimmed.parse::<i32>() {
-        return Some(value);
-    }
-    trimmed
-        .parse::<f64>()
-        .ok()
-        .filter(|value| value.is_finite() && value.fract() == 0.0)
-        .and_then(|value| {
-            if value >= f64::from(i32::MIN) && value <= f64::from(i32::MAX) {
-                Some(value as i32)
-            } else {
-                None
-            }
-        })
 }
 
 /// One-pass CST provenance table. Building this once turns the scene's
@@ -2395,8 +2238,8 @@ fn build_provenance_index(document: &RouteDocument) -> HashMap<CstNodeId, Proven
 #[cfg(test)]
 mod tests {
     use super::{
-        pose_rotation, pose_world, scan_auxiliary_commands, EntityKind, Layer, LayerVisibility,
-        RouteScene, VisibilitySettings,
+        pose_rotation, pose_world, EntityKind, Layer, LayerVisibility, RailIndex, RouteScene,
+        StructureId, TrackPos, VisibilitySettings,
     };
     use bve_core::{Pose6, RouteDocument};
     use glam::{DMat4, DVec3};
@@ -2530,7 +2373,7 @@ With Track
     }
 
     #[test]
-    fn auxiliary_scanner_finds_ground_and_crack() {
+    fn index_supplies_ground_and_crack() {
         let text = "\
 With Structure
 .Ground(0) ground.b3d
@@ -2548,14 +2391,14 @@ With Track
             Ok(document) => document,
             Err(error) => panic!("route parse failed: {error}"),
         };
-        let (grounds, cracks) = scan_auxiliary_commands(&document, 25.0);
+        let (grounds, cracks) = (&document.index().grounds, &document.index().cracks);
         assert_eq!(grounds.len(), 2);
-        assert_eq!(grounds[0].structure, 0);
-        assert_eq!(grounds[0].block, 0);
-        assert_eq!(grounds[1].block, 4);
+        assert_eq!(grounds[0].structure, StructureId(0));
+        assert_eq!(grounds[0].track_pos, TrackPos(0.));
+        assert_eq!(grounds[1].track_pos, TrackPos(100.));
         assert_eq!(cracks.len(), 1);
-        assert_eq!(cracks[0].rail1, 0);
-        assert_eq!(cracks[0].rail2, 1);
+        assert_eq!(cracks[0].rail1, RailIndex(0));
+        assert_eq!(cracks[0].rail2, RailIndex(1));
         let scene = match RouteScene::build(&document) {
             Ok(scene) => scene,
             Err(error) => panic!("scene build failed: {error}"),

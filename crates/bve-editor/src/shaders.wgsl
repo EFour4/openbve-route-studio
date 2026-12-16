@@ -7,8 +7,10 @@ struct Globals {
     view_proj: mat4x4<f32>,
     sun_dir: vec4<f32>,
     sun_color: vec4<f32>,
-    ambient_sky: vec4<f32>,
-    ambient_ground: vec4<f32>,
+    ambient: vec4<f32>,
+    sky_right: vec4<f32>,
+    sky_up: vec4<f32>,
+    sky_forward: vec4<f32>,
     params: vec4<f32>,
     extra: vec4<f32>,
 };
@@ -38,6 +40,7 @@ struct MeshVertexInput {
     @location(5) position: vec3<f32>,
     @location(6) normal: vec3<f32>,
     @location(7) uv: vec2<f32>,
+    @location(8) uv_bias: vec4<f32>,
 };
 
 struct MeshVertexOutput {
@@ -45,6 +48,7 @@ struct MeshVertexOutput {
     @location(0) world_normal: vec3<f32>,
     @location(1) uv: vec2<f32>,
     @location(2) tint: vec4<f32>,
+    @location(3) local_x: f32,
 };
 
 @vertex
@@ -65,9 +69,47 @@ fn vs_mesh(input: MeshVertexInput) -> MeshVertexOutput {
     let z = input.model_2.xyz;
     let cofactors = mat3x3<f32>(cross(y, z), cross(z, x), cross(x, y));
     output.world_normal = (cofactors * input.normal) * sign(dot(x, cofactors[0]));
-    output.uv = input.uv;
+    output.uv = input.uv + input.uv_bias.xy;
+    output.clip_position.z *= 1.0 - input.uv_bias.z;
+    output.local_x = input.position.x;
     output.tint = input.tint;
     return output;
+}
+
+fn to_srgb(v: vec3<f32>) -> vec3<f32> {
+    return select(1.055 * pow(v, vec3(1.0/2.4)) - 0.055, 12.92*v, v <= vec3(0.0031308));
+}
+
+fn to_linear(v: vec3<f32>) -> vec3<f32> {
+    return select(pow((v+0.055)/1.055, vec3(2.4)), v/12.92, v <= vec3(0.04045));
+}
+
+struct SkyRay {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) ray: vec3<f32>,
+};
+
+@vertex
+fn vs_sky(@builtin(vertex_index) index: u32) -> SkyRay {
+    let xy = array(vec2(-1.,-1.),vec2(3.,-1.),vec2(-1.,3.))[index];
+    return SkyRay(vec4(xy,1.,1.), globals.sky_forward.xyz + xy.x * globals.sky_right.xyz + xy.y * globals.sky_up.xyz);
+}
+
+@fragment
+fn fs_sky(input: SkyRay) -> @location(0) vec4<f32> {
+    let ray = normalize(input.ray);
+    if globals.extra.y < 0.5 {
+        let gradient = mix(vec3(0.82,0.91,0.99), vec3(0.25,0.54,0.86), smoothstep(-0.12,0.77,ray.y));
+        return vec4(to_linear(gradient), 1.);
+    }
+    // Intersect a unit-radius, camera-centred cylinder in native LH space.
+    let repeats = globals.extra.x;
+    let u = (atan2(ray.x,ray.z)/6.2831853 + 1./6.) * repeats;
+    let size = vec2<f32>(textureDimensions(texture_diffuse));
+    let height = select(0.75, 6.2831853*size.y/(repeats*size.x), globals.extra.z > 0.5);
+    let v = 0.75 - ray.y / (max(length(ray.xz),0.0001)*height);
+    let pad = 0.5 / size.y;
+    return vec4(textureSampleLevel(texture_diffuse,sampler_diffuse,vec2(u,clamp(v,pad,1.-pad)),0.).rgb,1.);
 }
 
 @fragment
@@ -75,6 +117,26 @@ fn fs_mesh(
     input: MeshVertexOutput,
     @builtin(front_facing) front_facing: bool,
 ) -> @location(0) vec4<f32> {
+    return shade_mesh(input, front_facing);
+}
+
+struct RailFragment {
+    @location(0) color: vec4<f32>,
+    @builtin(frag_depth) depth: f32,
+};
+
+@fragment
+fn fs_rail(input: MeshVertexOutput, @builtin(front_facing) front: bool) -> RailFragment {
+    let color = shade_mesh(input, front);
+    // At equal height the nearer track centre owns the surface. Limit
+    // the penalty to 48 float epsilons, inside the dike/ground layers.
+    // Interpolate signed X first so a single wide quad can span both sides.
+    const FLOAT_EPSILON = 1.1920928955078125e-7;
+    let apron = min(abs(input.local_x), 6.0) * (8.0 * FLOAT_EPSILON);
+    return RailFragment(color, input.clip_position.z * (1.0 - apron));
+}
+
+fn shade_mesh(input: MeshVertexOutput, front_facing: bool) -> vec4<f32> {
     let sampled = textureSample(texture_diffuse, sampler_diffuse, input.uv);
     let base = sampled * material.diffuse * input.tint;
     let alpha = base.a;
@@ -83,18 +145,16 @@ fn fs_mesh(
         discard;
     }
 
-    var normal = normalize(input.world_normal);
-    if (!front_facing) {
-        normal = -normal;
+    var lambert = 1.0;
+    if dot(input.world_normal,input.world_normal) > 1e-12 {
+        let normal = normalize(input.world_normal) * select(-1.,1.,front_facing);
+        lambert = max(dot(normal,globals.sun_dir.xyz),0.);
     }
-    let hemisphere = mix(
-        globals.ambient_ground.rgb,
-        globals.ambient_sky.rgb,
-        normal.y * 0.5 + 0.5,
-    );
-    let sun = max(dot(normal, normalize(globals.sun_dir.xyz)), 0.0);
-    let lighting = hemisphere + globals.sun_color.rgb * sun;
-    let lit = base.rgb * lighting + material.emissive.rgb;
+    // Fixed-function MODULATE clamps illumination before applying texture.
+    let irradiance = globals.ambient.rgb + globals.sun_color.rgb * lambert + material.emissive.rgb;
+    let daylight = clamp(irradiance,vec3(0.),vec3(1.));
+    let light = clamp(select(daylight,vec3(1.),globals.params.y > 0.5) * globals.params.x,vec3(0.),vec3(1.5));
+    let lit = to_linear(clamp(to_srgb(sampled.rgb)*material.diffuse.rgb*input.tint.rgb*light,vec3(0.),vec3(1.)));
 
     if (material.params.y > 0.5) {
         // Additive (One, One): premultiply by alpha so cut-out pixels add

@@ -52,6 +52,18 @@ impl LoadContext {
             return None;
         }
         let normalized = trimmed.replace('\\', "/");
+        // BVE's legacy "..." component ascends two directories.
+        let normalized = normalized
+            .split('/')
+            .map(|part| {
+                if part.len() > 2 && part.bytes().all(|b| b == b'.') {
+                    vec![".."; part.len() - 1].join("/")
+                } else {
+                    part.to_owned()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("/");
         let requested = Path::new(&normalized);
         let mut candidates = Vec::new();
         if requested.is_absolute() {

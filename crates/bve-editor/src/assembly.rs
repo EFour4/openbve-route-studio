@@ -1,14 +1,15 @@
-//! Zero-state `.animated` assembly.
+//! Preview `.animated` assembly.
 //!
 //! openBVE `.animated` objects are recursive collections of `[Object]` and
 //! `[Include]` sections with function-driven transforms. The editor renders a
-//! deterministic **zero-state** snapshot:
+//! deterministic preview snapshot:
 //!
-//! * every `StateFunction` is evaluated with all variables at zero using
+//! * every `StateFunction` is evaluated with a fixed daytime context using
 //!   `bve-formats`'s ties-to-even evaluator; an out-of-range/negative result
 //!   hides the object, matching openBVE;
 //! * `TranslateX/Y/ZFunction` values (metres) and `RotateX/Y/ZFunction` values
-//!   (radians) are evaluated at zero and composed as a static local transform;
+//!   (radians) are evaluated at preview time and composed as a static local transform;
+//! * each object has independent X/Y texture shifts at the same preview time;
 //! * missing, unsupported or cyclic references are reported as warnings and
 //!   skipped instead of failing the whole route.
 //!
@@ -31,18 +32,20 @@ const MESH_EXTENSIONS: &[&str] = &["b3d", "csv", "obj", "animated"];
 /// State/include extensions that may themselves be `.animated`.
 const ANIMATED_EXTENSIONS: &[&str] = &["animated", "b3d", "csv", "obj"];
 
-/// One mesh reference emitted by zero-state assembly.
+/// One mesh reference emitted by preview assembly.
 #[derive(Clone, Debug)]
 pub struct AssemblyPart {
     /// Resolved mesh or nested animated file.
     pub mesh_path: PathBuf,
     /// Native left-handed transform relative to the root `.animated` object.
     pub local_transform: DMat4,
+    /// Per-object texture translation in repeat units.
+    pub uv_shift: [f64; 2],
     /// Human-readable trace (`[Object] states[0]`, nested include names).
     pub label: String,
 }
 
-/// Flat zero-state assembly of an `.animated` file.
+/// Flat preview assembly of an `.animated` file.
 #[derive(Clone, Debug, Default)]
 pub struct AssemblyResult {
     /// Emitted mesh parts. Nested `.animated` states/includes are flattened.
@@ -51,7 +54,7 @@ pub struct AssemblyResult {
     pub warnings: Vec<String>,
 }
 
-/// Assembles an `.animated` file at zero state.
+/// Assembles an `.animated` file at preview time state.
 ///
 /// Returns `Err` only when the root file itself cannot be read or parsed;
 /// missing nested files become warnings and are skipped.
@@ -100,6 +103,7 @@ fn assemble_path(
             result.parts.push(AssemblyPart {
                 mesh_path: path.to_path_buf(),
                 local_transform: parent,
+                uv_shift: [0.; 2],
                 label: label_text(label_prefix, path),
             });
             return;
@@ -201,12 +205,22 @@ fn assemble_object(
     if object.states.is_empty() {
         return;
     }
+    let preview = bve_formats::function::FunctionContext::new()
+        .with_variable("time", 18. * 3600. + 27. * 60. + 8.)
+        .with_variable("trackdistance", 5.)
+        .with_variable("distancenextstation", 100.);
+    let value = |function: Option<&bve_formats::FunctionExpr>| {
+        function
+            .map(|f| f.evaluate(&preview))
+            .filter(|v| v.is_finite())
+            .unwrap_or_default()
+    };
     let state_index = match &object.state_function {
-        Some(function) => function.evaluate_state_zero(object.states.len()),
+        Some(function) => function.evaluate_state(&preview, object.states.len()),
         None => Some(0),
     };
     let Some(state_index) = state_index else {
-        // Zero state hides this object (or selected an out-of-range state).
+        // Preview hides this object (or selected an out-of-range state).
         return;
     };
     let Some(state_file) = object.states.get(state_index) else {
@@ -219,21 +233,22 @@ fn assemble_object(
         return;
     };
 
-    // Position is applied first; zero-state translation functions add metres.
+    // Position is applied first; preview translation functions add metres.
     let translation = [
-        object.position[0] + zero_value(object.translate_x_function.as_ref()),
-        object.position[1] + zero_value(object.translate_y_function.as_ref()),
-        object.position[2] + zero_value(object.translate_z_function.as_ref()),
+        object.position[0] + value(object.translate_x_function.as_ref()),
+        object.position[1] + value(object.translate_y_function.as_ref()),
+        object.position[2] + value(object.translate_z_function.as_ref()),
     ];
     // Rotation functions return radians. openBVE documents Rx first, then Ry,
     // then Rz; with column vectors that is Rz * Ry * Rx.
-    let rx = zero_value(object.rotate_x_function.as_ref());
-    let ry = zero_value(object.rotate_y_function.as_ref());
-    let rz = zero_value(object.rotate_z_function.as_ref());
+    let rx = value(object.rotate_x_function.as_ref());
+    let ry = value(object.rotate_y_function.as_ref());
+    let rz = value(object.rotate_z_function.as_ref());
     let rotation =
         DMat4::from_rotation_z(rz) * DMat4::from_rotation_y(ry) * DMat4::from_rotation_x(rx);
     let local = parent * DMat4::from_translation(vec3(translation)) * rotation;
 
+    let first = result.parts.len();
     let state_label = format!("{label}/state[{state_index}] {state_file}");
     assemble_path(
         &resolved,
@@ -244,14 +259,13 @@ fn assemble_object(
         stack,
         result,
     );
-}
-
-fn zero_value(function: Option<&bve_formats::FunctionExpr>) -> f64 {
-    let value = function.map_or(0.0, bve_formats::FunctionExpr::evaluate_zero);
-    if value.is_finite() {
-        value
-    } else {
-        0.0
+    let u = value(object.texture_shift_x_function.as_ref());
+    let v = value(object.texture_shift_y_function.as_ref());
+    for part in &mut result.parts[first..] {
+        part.uv_shift = [
+            (part.uv_shift[0] + u).rem_euclid(1.),
+            (part.uv_shift[1] + v).rem_euclid(1.),
+        ];
     }
 }
 
@@ -309,6 +323,27 @@ mod tests {
             route_dir: dir.to_path_buf(),
             object_roots: vec![dir.to_path_buf()],
         }
+    }
+
+    #[test]
+    fn preview_shift_is_local_to_each_object() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        write(dir.path(), "digit.csv", "mesh");
+        let path = write(
+            dir.path(),
+            "lcd.animated",
+            "[Object]
+States=digit.csv
+TextureShiftXFunction=trackdistance / 10
+TextureShiftYFunction=0.1*floor[time/60]
+[Object]
+States=digit.csv",
+        );
+        let result = assemble_animated(&path, &context_for(dir.path()))?;
+        assert_eq!(result.parts[0].uv_shift[0], 0.5);
+        assert!((result.parts[0].uv_shift[1] - 0.7).abs() < 1e-9);
+        assert_eq!(result.parts[1].uv_shift, [0.; 2]);
+        Ok(())
     }
 
     #[test]

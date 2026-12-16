@@ -16,6 +16,7 @@ eframe.workspace = true
 glam.workspace = true
 pollster.workspace = true
 rayon.workspace = true
+rfd = "0.17"
 
 [dev-dependencies]
 tempfile.workspace = true

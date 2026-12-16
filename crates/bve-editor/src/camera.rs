@@ -718,6 +718,7 @@ mod tests {
             x: Meters(x),
             y: Meters(y),
             rail_type: StructureId(0),
+            resets_cycle: true,
             action: RailAction::Start,
         }
     }

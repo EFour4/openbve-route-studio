@@ -20,6 +20,7 @@ use crate::model::{
     HeightCommand, PitchCommand, Pose6, RailAction, RailCommand, RouteCommand, RouteCommandKind,
     Section, SectionSource, SigF, SpeedLimit, Station, StationStop, WallAction, WallCommand,
 };
+use crate::numeric::Source;
 use crate::rails::SecondaryRailSchedule;
 use crate::track::TrackSpline;
 use crate::units::{
@@ -66,6 +67,9 @@ impl Default for RouteOptions {
 /// paths are resolved.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RouteLoadOptions {
+    /// Reject invalid expressions and require exact numeric syntax instead of
+    /// collecting recoverable diagnostics. Root I/O and decoding always fail closed.
+    pub strict: bool,
     /// Explicit source encoding override for the root route file. `None`
     /// auto-detects the root (UTF-8/BOM, Big5-HKSCS, or Shift-JIS). Included
     /// files are always auto-detected individually, matching openBVE's
@@ -94,10 +98,129 @@ impl RouteLoadOptions {
     }
 }
 
+/// Daylight and cylindrical sky settings in native route coordinates.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Environment {
+    /// Ambient RGB in gamma space.
+    pub ambient: [u8; 3],
+    /// Directional RGB in gamma space.
+    pub diffuse: [u8; 3],
+    /// Downward light inclination.
+    pub pitch: AngleDegrees,
+    /// Clockwise light azimuth.
+    pub yaw: AngleDegrees,
+    /// Ordered Track.Back selections.
+    pub backgrounds: Vec<(TrackPos, BackgroundIndex)>,
+    /// Cylinder repeats by sky index.
+    pub repetitions: BTreeMap<BackgroundIndex, u32>,
+    /// Use the image aspect ratio for cylinder height.
+    pub preserve_aspect: BTreeMap<BackgroundIndex, bool>,
+}
+
+impl Default for Environment {
+    fn default() -> Self {
+        Self {
+            ambient: [160; 3],
+            diffuse: [160; 3],
+            pitch: AngleDegrees(60.),
+            yaw: AngleDegrees(-0.5_f64.atan().to_degrees()),
+            backgrounds: Vec::new(),
+            repetitions: BTreeMap::new(),
+            preserve_aspect: BTreeMap::new(),
+        }
+    }
+}
+
+impl Environment {
+    /// Vector towards the sun, opposite to the authored direction of light.
+    pub fn sun(&self) -> glam::DVec3 {
+        let (sp, cp) = self.pitch.0.to_radians().sin_cos();
+        let (sy, cy) = self.yaw.0.to_radians().sin_cos();
+        glam::DVec3::new(-cp * sy, sp, -cp * cy)
+    }
+
+    fn background_option(
+        &mut self,
+        raw: &str,
+        prefix: Option<&str>,
+        source: &mut Source<'_>,
+    ) -> Result<bool> {
+        let Some((head, tail)) = raw.split_once('(') else {
+            return Ok(false);
+        };
+        let name = if head.starts_with('.') {
+            format!("{}{head}", prefix.unwrap_or_default())
+        } else {
+            head.to_owned()
+        };
+        if !matches!(
+            name.trim().to_ascii_lowercase().as_str(),
+            "texture.background" | "structure.background" | "structure.back"
+        ) {
+            return Ok(false);
+        }
+        let Some((idx, tail)) = tail.split_once(')') else {
+            return Ok(false);
+        };
+        let key = tail
+            .trim()
+            .split([' ', '=', '\t', '('])
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if !matches!(key.as_str(), ".aspect" | ".x") {
+            return Ok(false);
+        }
+        let idx = BackgroundIndex(parse_nonnegative(idx, "background index", source)? as u32);
+        let field = tail.trim()[key.len()..]
+            .trim_matches([' ', '=', ')', '(', '\t'])
+            .split(';')
+            .next()
+            .unwrap_or_default();
+        let value = if field.is_empty() {
+            if key == ".x" {
+                6
+            } else {
+                0
+            }
+        } else {
+            parse_nonnegative(field, "background setting", source)? as u32
+        };
+        if key == ".aspect" && value <= 1 {
+            self.preserve_aspect.insert(idx, value == 1);
+        } else if value > 0 {
+            self.repetitions.insert(idx, value);
+        } else {
+            return Err(source.error("background repetitions must be positive"));
+        }
+        Ok(true)
+    }
+}
+
+/// A recoverable problem in an active source expression.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteWarning {
+    /// Actual source file, including nested includes.
+    pub file: PathBuf,
+    /// One-based source line.
+    pub line: usize,
+    /// Authored command name with its active namespace.
+    pub command: String,
+    /// Coercion or reason the expression was skipped.
+    pub message: String,
+}
+
 /// Rebuilt semantic view of all active, recognized Track commands, sorted by
 /// track position with source order preserved for ties.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct RouteIndex {
+    /// Diagnostics from the current expansion, rebuilt on every reindex.
+    #[serde(default)]
+    pub warnings: Vec<RouteWarning>,
+    /// Global lighting and sky changes.
+    pub environment: Environment,
+    /// Pole run changes in track order.
+    pub poles: Vec<crate::PoleCommand>,
     /// Route-level interpretation options.
     pub options: RouteOptions,
     /// All recognized commands in effective execution order.
@@ -108,6 +231,18 @@ pub struct RouteIndex {
     pub walls: Vec<WallCommand>,
     /// Dike start/update/end commands.
     pub dikes: Vec<DikeCommand>,
+    /// Ground tile changes.
+    #[serde(default)]
+    pub grounds: Vec<crate::GroundCommand>,
+    /// Single-block gap fillers.
+    #[serde(default)]
+    pub cracks: Vec<crate::CrackCommand>,
+    /// Ground cycle definitions by index.
+    #[serde(default)]
+    pub ground_cycles: BTreeMap<StructureId, Vec<StructureId>>,
+    /// Rail cycle definitions by index.
+    #[serde(default)]
+    pub rail_cycles: BTreeMap<StructureId, Vec<StructureId>>,
     /// Form commands.
     pub forms: Vec<FormCommand>,
     /// Free-object placements.
@@ -204,6 +339,7 @@ impl RouteIndex {
 /// A route loaded as lossless per-file CSTs plus a rebuildable semantic index.
 #[derive(Debug, Clone)]
 pub struct RouteDocument {
+    strict: bool,
     files: BTreeMap<FileId, CstFile>,
     root: FileId,
     allocator: IdAllocator,
@@ -213,7 +349,8 @@ pub struct RouteDocument {
 
 impl RouteDocument {
     /// Loads a route from disk with automatic encoding detection and
-    /// conventional object-root discovery.
+    /// conventional object-root discovery. Invalid active commands and unavailable
+    /// includes are reported in the route index. Use load_strict for fail-fast validation.
     ///
     /// UTF-8 (with or without a BOM), Big5-HKSCS, and Shift-JIS route and
     /// `$Include` files are decoded automatically. Each file retains its
@@ -221,6 +358,17 @@ impl RouteDocument {
     /// [`RouteDocument::load_with_options`] to supply an explicit encoding.
     pub fn load(path: impl Into<PathBuf>) -> Result<Self> {
         Self::load_with_options(path, RouteLoadOptions::default())
+    }
+
+    /// Loads from disk and fails at the first malformed active command or include.
+    pub fn load_strict(path: impl Into<PathBuf>) -> Result<Self> {
+        Self::load_with_options(
+            path,
+            RouteLoadOptions {
+                strict: true,
+                ..Default::default()
+            },
+        )
     }
 
     /// Loads a route with explicit decoding and asset-resolution options.
@@ -250,6 +398,18 @@ impl RouteDocument {
     /// diagnostics and as the base directory for relative `$Include` paths.
     pub fn from_text(path: impl Into<PathBuf>, text: &str) -> Result<Self> {
         Self::from_text_with_options(path, text, RouteLoadOptions::default())
+    }
+
+    /// Parses in-memory text with strict syntax and include validation.
+    pub fn from_text_strict(path: impl Into<PathBuf>, text: &str) -> Result<Self> {
+        Self::from_text_with_options(
+            path,
+            text,
+            RouteLoadOptions {
+                strict: true,
+                ..Default::default()
+            },
+        )
     }
 
     /// Parses a route from text already in memory with explicit options.
@@ -285,6 +445,7 @@ impl RouteDocument {
         let mut files = BTreeMap::new();
         files.insert(root, file);
         let mut document = Self {
+            strict: options.strict,
             files,
             root,
             allocator,
@@ -434,11 +595,16 @@ impl RouteDocument {
                 .get(&self.root)
                 .map(|file| file.line_count().max(1))
                 .unwrap_or(1);
-            return Err(CoreError::syntax(
-                &path,
+            let message = "unterminated $If block (missing $EndIf())";
+            if self.strict {
+                return Err(CoreError::syntax(&path, line, message));
+            }
+            builder.warnings.push(RouteWarning {
+                file: path,
                 line,
-                "unterminated $If block (missing $EndIf())",
-            ));
+                command: "$If".into(),
+                message: message.into(),
+            });
         }
         let index = builder.finish();
         self.index = index;
@@ -478,105 +644,154 @@ impl RouteDocument {
                     continue;
                 }
 
-                if let Some(directive) = parse_directive(&raw) {
-                    if directive.trailing.is_empty() {
-                        match directive.name.as_str() {
-                            "if" => {
-                                builder.handle_if(&directive.argument, &path, line_number)?;
-                                continue;
-                            }
-                            "elseif" => {
-                                builder.handle_else_if(&directive.argument, &path, line_number)?;
-                                continue;
-                            }
-                            "else" => {
-                                builder.handle_else(&path, line_number)?;
-                                continue;
-                            }
-                            "endif" => {
-                                builder.handle_endif(&path, line_number)?;
-                                continue;
-                            }
-                            "include" => {
-                                if !builder.active {
-                                    continue;
-                                }
-                                let (child, offset) = self.load_include(
-                                    &path,
-                                    line_number,
-                                    &directive.argument,
-                                    builder,
-                                )?;
-                                if stack.contains(&child) {
-                                    let mut chain = String::new();
-                                    for id in stack.iter().copied().chain(std::iter::once(child)) {
-                                        if !chain.is_empty() {
-                                            chain.push_str(" -> ");
-                                        }
-                                        let label = self
-                                            .files
-                                            .get(&id)
-                                            .map(|file| file.path().display().to_string())
-                                            .unwrap_or_else(|| format!("{id:?}"));
-                                        chain.push_str(&label);
-                                    }
-                                    return Err(CoreError::IncludeCycle {
-                                        path: path.clone(),
-                                        line: line_number,
-                                        chain,
-                                    });
-                                }
-                                stack.push(child);
-                                let nested_offset = position_offset + offset;
-                                let result = self.walk_file(child, nested_offset, builder, stack);
-                                stack.pop();
-                                result?;
-                                continue;
-                            }
-                            _ => {}
-                        }
-                    } else if directive.name == "sub" {
-                        if builder.active {
-                            if let Some(rhs) = directive.trailing.strip_prefix('=') {
-                                builder.assign_substitution(
-                                    &directive.argument,
-                                    rhs,
-                                    &path,
-                                    line_number,
-                                )?;
-                            }
-                        }
-                        continue;
-                    }
-                }
-
-                if !builder.active {
-                    continue;
-                }
-
-                let expanded = expand_inline(&raw, builder, &path, line_number)?;
-                let expanded_trimmed = expanded.trim();
-                if expanded_trimmed.is_empty() || expanded_trimmed.starts_with(';') {
-                    continue;
-                }
-                if expanded_trimmed.starts_with('$') {
-                    if let Some(directive) = parse_directive(&expanded) {
-                        if directive.trailing.is_empty() {
-                            continue;
-                        }
-                    }
-                }
-                let origin = CommandOrigin { node, span };
-                builder.handle_expression(
-                    expanded_trimmed,
-                    origin,
-                    &path,
-                    line_number,
+                let mut source = Source::new(&path, line_number, self.strict);
+                let result = self.walk_expression(
+                    &raw,
+                    CommandOrigin { node, span },
                     position_offset,
-                )?;
+                    builder,
+                    stack,
+                    &mut source,
+                );
+                if let Err(error) = result {
+                    if self.strict {
+                        return Err(error);
+                    }
+                    let message = match error {
+                        CoreError::Syntax { message, .. }
+                        | CoreError::InvalidInclude { message, .. } => message,
+                        CoreError::IncludeIo {
+                            include_path,
+                            source,
+                            ..
+                        } => format!("cannot read {} ({source})", include_path.display()),
+                        CoreError::IncludeCycle { chain, .. } => format!("include cycle {chain}"),
+                        other => return Err(other),
+                    };
+                    source.notes.push(format!("Skipped expression. {message}"));
+                }
+                if !source.notes.is_empty() {
+                    let name = trimmed
+                        .split(['(', ' ', '\t', ';'])
+                        .next()
+                        .unwrap_or_default();
+                    let command = if name.starts_with('.')
+                        && name.as_bytes().get(1).is_some_and(u8::is_ascii_alphabetic)
+                    {
+                        format!(
+                            "{}{name}",
+                            builder.with_prefix.as_deref().unwrap_or_default()
+                        )
+                    } else {
+                        name.to_owned()
+                    };
+                    for message in source.notes {
+                        builder.warnings.push(RouteWarning {
+                            file: path.clone(),
+                            line: line_number,
+                            command: command.clone(),
+                            message,
+                        });
+                    }
+                }
             }
         }
         Ok(())
+    }
+
+    fn walk_expression(
+        &mut self,
+        raw: &str,
+        origin: CommandOrigin,
+        position_offset: f64,
+        builder: &mut IndexBuilder,
+        stack: &mut Vec<FileId>,
+        source: &mut Source<'_>,
+    ) -> Result<()> {
+        let (path, line) = (source.path, source.line);
+        if let Some(directive) = parse_directive(raw) {
+            if directive.trailing.is_empty() {
+                match directive.name.as_str() {
+                    "if" => {
+                        builder.handle_if(&directive.argument, source)?;
+                        return Ok(());
+                    }
+                    "elseif" => {
+                        builder.handle_else_if(&directive.argument, source)?;
+                        return Ok(());
+                    }
+                    "else" => {
+                        builder.handle_else(path, line)?;
+                        return Ok(());
+                    }
+                    "endif" => {
+                        builder.handle_endif(path, line)?;
+                        return Ok(());
+                    }
+                    "include" => {
+                        if !builder.active {
+                            return Ok(());
+                        }
+                        let Some((child, offset)) =
+                            self.load_include(path, line, &directive.argument, builder)?
+                        else {
+                            return Ok(());
+                        };
+                        if stack.contains(&child) {
+                            let mut chain = String::new();
+                            for id in stack.iter().copied().chain(std::iter::once(child)) {
+                                if !chain.is_empty() {
+                                    chain.push_str(" -> ");
+                                }
+                                let label = self
+                                    .files
+                                    .get(&id)
+                                    .map(|file| file.path().display().to_string())
+                                    .unwrap_or_else(|| format!("{id:?}"));
+                                chain.push_str(&label);
+                            }
+                            return Err(CoreError::IncludeCycle {
+                                path: path.to_owned(),
+                                line,
+                                chain,
+                            });
+                        }
+                        stack.push(child);
+                        let nested_offset = position_offset + offset;
+                        let result = self.walk_file(child, nested_offset, builder, stack);
+                        stack.pop();
+                        result?;
+                        return Ok(());
+                    }
+                    _ => {}
+                }
+            } else if directive.name == "sub" {
+                if builder.active {
+                    if let Some(rhs) = directive.trailing.strip_prefix('=') {
+                        builder.assign_substitution(&directive.argument, rhs, path, line)?;
+                    }
+                }
+                return Ok(());
+            }
+        }
+
+        if !builder.active {
+            return Ok(());
+        }
+
+        let expanded = expand_inline(raw, builder, path, line)?;
+        let expanded_trimmed = expanded.trim();
+        if expanded_trimmed.is_empty() || expanded_trimmed.starts_with(';') {
+            return Ok(());
+        }
+        if expanded_trimmed.starts_with('$') {
+            if let Some(directive) = parse_directive(&expanded) {
+                if directive.trailing.is_empty() {
+                    return Ok(());
+                }
+            }
+        }
+        builder.handle_expression(expanded_trimmed, origin, source, position_offset)
     }
 
     fn load_include(
@@ -585,7 +800,7 @@ impl RouteDocument {
         line: usize,
         raw_arguments: &str,
         builder: &mut IndexBuilder,
-    ) -> Result<(FileId, f64)> {
+    ) -> Result<Option<(FileId, f64)>> {
         let expanded = expand_inline(raw_arguments, builder, including_path, line)?;
         let candidates = parse_include_candidates(&expanded, including_path, line)?;
         // Most includes are relative to the including file. Some real routes
@@ -614,7 +829,10 @@ impl RouteDocument {
                     message: "file name is empty".to_owned(),
                 });
             }
-            let candidate = Path::new(file_name);
+            let portable = file_name
+                .trim_matches('"')
+                .replace(['/', '\\'], std::path::MAIN_SEPARATOR_STR);
+            let candidate = Path::new(&portable);
             let joined_candidates = if candidate.is_absolute() {
                 vec![candidate.to_path_buf()]
             } else {
@@ -626,6 +844,23 @@ impl RouteDocument {
                     let root_relative = root_dir.join(candidate);
                     if options.first() != Some(&root_relative) {
                         options.push(root_relative);
+                    }
+                }
+                // A config opened directly may include another file using a
+                // package-relative path such as Config/TFO/... from inside Config/TFO.
+                if let Some(root) = &root_dir {
+                    for dir in root.ancestors() {
+                        if dir
+                            .file_name()
+                            .is_some_and(|n| n.eq_ignore_ascii_case("Route"))
+                        {
+                            break;
+                        }
+                        if dir.file_name() == candidate.iter().next() {
+                            if let Some(parent) = dir.parent() {
+                                options.push(parent.join(candidate));
+                            }
+                        }
                     }
                 }
                 options
@@ -650,9 +885,26 @@ impl RouteDocument {
             let loaded = if existing.is_some() {
                 None
             } else {
-                let bytes = fs::read(&normalized).map_err(|source| {
-                    CoreError::include_io(including_path, line, &normalized, source)
-                })?;
+                let bytes = match fs::read(&normalized) {
+                    Ok(bytes) => bytes,
+                    Err(error) if !self.strict => {
+                        builder.warnings.push(RouteWarning {
+                            file: including_path.to_owned(),
+                            line,
+                            command: "$Include".into(),
+                            message: format!("Skipped {} ({error})", normalized.display()),
+                        });
+                        continue;
+                    }
+                    Err(error) => {
+                        return Err(CoreError::include_io(
+                            including_path,
+                            line,
+                            &normalized,
+                            error,
+                        ))
+                    }
+                };
                 let decoded = decode_bytes_auto(&bytes);
                 if decoded.had_errors {
                     return Err(CoreError::InvalidInclude {
@@ -670,6 +922,9 @@ impl RouteDocument {
             total_weight += weight;
             resolved.push((existing, normalized, loaded, offset, weight));
         }
+        if resolved.is_empty() {
+            return Ok(None);
+        }
         if !total_weight.is_finite() {
             return Err(CoreError::InvalidInclude {
                 path: including_path.to_path_buf(),
@@ -678,7 +933,7 @@ impl RouteDocument {
             });
         }
 
-        // Every candidate has been validated/read, but only the selected branch
+        // Only available candidates take part in selection. Only the chosen branch
         // is registered in the document. Pick deterministically from the
         // builder's seeded stream.
         let chosen_index = if resolved.len() == 1 {
@@ -719,7 +974,7 @@ impl RouteDocument {
             self.files.insert(id, file);
             id
         };
-        Ok((file_id, offset))
+        Ok(Some((file_id, offset)))
     }
 
     /// Replaces one argument in an existing command expression and rebuilds
@@ -755,7 +1010,7 @@ impl RouteDocument {
 
         let mut new_raw = raw;
         for (argument_index, value) in updates {
-            if value.contains([',', ';', '\r', '\n']) {
+            if value.contains([',', ';', '；', '\r', '\n']) {
                 return Err(CoreError::syntax(
                     &path,
                     line_number,
@@ -1451,6 +1706,9 @@ struct PendingTrack {
 }
 
 struct IndexBuilder {
+    ground_cycles: BTreeMap<StructureId, Vec<StructureId>>,
+    rail_cycles: BTreeMap<StructureId, Vec<StructureId>>,
+    warnings: Vec<RouteWarning>,
     units_of_length: Vec<f64>,
     unit_of_speed: f64,
     block_length: Meters,
@@ -1465,6 +1723,7 @@ struct IndexBuilder {
     rng_state: u64,
     pending: Vec<PendingTrack>,
     asset_roots: AssetRoots,
+    environment: Environment,
     assets: Vec<(AssetDeclaration, CommandOrigin)>,
 }
 
@@ -1483,8 +1742,12 @@ impl Default for IndexBuilder {
             active: true,
             substitutions: HashMap::new(),
             rng_state: 0x9E37_79B9_7F4A_7C15,
+            ground_cycles: BTreeMap::new(),
+            rail_cycles: BTreeMap::new(),
+            warnings: Vec::new(),
             pending: Vec::new(),
             asset_roots: AssetRoots::default(),
+            environment: Environment::default(),
             assets: Vec::new(),
         }
     }
@@ -1510,10 +1773,10 @@ impl IndexBuilder {
         ((self.next_random_u64() >> 11) as f64) * (1.0 / 9_007_199_254_740_992.0)
     }
 
-    fn handle_if(&mut self, argument: &str, path: &Path, line: usize) -> Result<()> {
+    fn handle_if(&mut self, argument: &str, source: &mut Source<'_>) -> Result<()> {
         let parent = self.active;
         let condition = if parent {
-            self.evaluate_condition(argument, path, line)?
+            self.evaluate_condition(argument, source)?
         } else {
             false
         };
@@ -1525,12 +1788,12 @@ impl IndexBuilder {
         Ok(())
     }
 
-    fn handle_else_if(&mut self, argument: &str, path: &Path, line: usize) -> Result<()> {
+    fn handle_else_if(&mut self, argument: &str, source: &mut Source<'_>) -> Result<()> {
         let Some(frame) = self.conditions.last().copied() else {
-            return Err(CoreError::syntax(path, line, "$ElseIf() without $If()"));
+            return Err(source.error("$ElseIf() without $If()"));
         };
         let condition = if frame.parent_active && !frame.branch_taken {
-            self.evaluate_condition(argument, path, line)?
+            self.evaluate_condition(argument, source)?
         } else {
             false
         };
@@ -1561,10 +1824,20 @@ impl IndexBuilder {
         Ok(())
     }
 
-    fn evaluate_condition(&mut self, argument: &str, path: &Path, line: usize) -> Result<bool> {
-        let expanded = expand_inline(argument, self, path, line)?;
-        let value = parse_plain_f64(expanded.trim(), "condition", path, line)?;
-        Ok(value != 0.0)
+    fn evaluate_condition(&mut self, argument: &str, source: &mut Source<'_>) -> Result<bool> {
+        // Invalid conditions still need a stack frame for the matching Else / EndIf.
+        let result = expand_inline(argument, self, source.path, source.line)
+            .and_then(|expanded| source.number(expanded.trim(), "condition"));
+        match result {
+            Ok(value) => Ok(value != 0.),
+            Err(CoreError::Syntax { message, .. }) if !source.strict => {
+                source
+                    .notes
+                    .push(format!("Condition treated as false. {message}"));
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     fn assign_substitution(
@@ -1575,7 +1848,11 @@ impl IndexBuilder {
         line: usize,
     ) -> Result<()> {
         let expanded_index = expand_inline(argument, self, path, line)?;
-        let index = parse_nonnegative(expanded_index.trim(), "substitution index", path, line)?;
+        let index = parse_nonnegative(
+            expanded_index.trim(),
+            "substitution index",
+            &mut Source::new(path, line, true),
+        )?;
         let and_index = u32::try_from(index)
             .map_err(|_| CoreError::syntax(path, line, "substitution index is out of range"))?;
         let value = expand_inline(rhs.trim(), self, path, line)?;
@@ -1588,39 +1865,83 @@ impl IndexBuilder {
         &mut self,
         expanded: &str,
         origin: CommandOrigin,
-        path: &Path,
-        line: usize,
+        source: &mut Source<'_>,
         position_offset: f64,
     ) -> Result<()> {
-        if let Some(position) = parse_position_value(expanded, &self.units_of_length)
-            .map_err(|message| CoreError::syntax(path, line, message))?
+        // Some legacy position markers have a station comment in the same
+        // CSV field (e.g. 41325;;DIH). Keep it on the original CST line.
+        let marker = expanded
+            .split_once(";;")
+            .map_or(expanded, |(head, _)| head.trim_end());
+        if let Some(position) = parse_position_value(marker, &self.units_of_length)
+            .map_err(|message| source.error(message))?
         {
             let absolute = position + position_offset;
             if !absolute.is_finite() || absolute < 0.0 {
-                return Err(CoreError::syntax(
-                    path,
-                    line,
-                    "track position plus include offset must be finite and non-negative",
-                ));
+                return Err(source
+                    .error("track position plus include offset must be finite and non-negative"));
+            }
+            if (absolute / self.block_length.0).floor() > 2_000_000.0 {
+                return Err(source.error("position exceeds supported block count"));
             }
             self.current_track_pos = absolute;
             return Ok(());
         }
 
-        if let Some(declaration) = parse_asset_declaration(expanded, self.with_prefix.as_deref()) {
+        // Standalone include fragments can lack the parent's With directive.
+        // A path after an indexed head distinguishes .Rail(1) path from .Rail(1).
+        if !source.strict
+            && self.with_prefix.is_none()
+            && expanded.starts_with('.')
+            && expanded
+                .as_bytes()
+                .get(1)
+                .is_some_and(u8::is_ascii_alphabetic)
+        {
+            let indexed_path = expanded.split_once('(').is_some_and(|(head, args)| {
+                !head.trim_end().contains(char::is_whitespace)
+                    && args
+                        .split_once(')')
+                        .is_some_and(|(_, tail)| !tail.trim().is_empty())
+            });
+            let namespace = if indexed_path { "Structure" } else { "Track" };
+            self.with_prefix = Some(namespace.to_owned());
+            source.notes.push(format!(
+                "Inferred With {namespace} for a standalone fragment"
+            ));
+        }
+        if let Some(declaration) =
+            parse_asset_declaration(source, expanded, self.with_prefix.as_deref())
+        {
             match declaration {
                 Ok(declaration) => self.assets.push((declaration, origin)),
-                Err(message) => return Err(CoreError::syntax(path, line, message)),
+                Err(message) => return Err(source.error(message)),
             }
             return Ok(());
         }
 
+        if self.parse_cycle(expanded, source)?
+            || self
+                .environment
+                .background_option(expanded, self.with_prefix.as_deref(), source)?
+        {
+            return Ok(());
+        }
         let Some(invocation) = parse_invocation(expanded) else {
+            if expanded.starts_with('.')
+                || expanded.contains('(')
+                || expanded.as_bytes().first().is_some_and(u8::is_ascii_digit)
+            {
+                source
+                    .notes
+                    .push("Unrecognized expression preserved in CST".into());
+            }
             return Ok(());
         };
         let raw_name = invocation.name.as_str();
         let effective = if raw_name.starts_with('.') {
             let Some(prefix) = self.with_prefix.as_deref() else {
+                source.notes.push("Missing With namespace".into());
                 return Ok(());
             };
             format!("{prefix}{raw_name}").to_ascii_lowercase()
@@ -1643,35 +1964,76 @@ impl IndexBuilder {
         }
 
         if effective.starts_with("options.") {
-            self.handle_option(&effective, expanded, &invocation, path, line)?;
+            self.handle_option(&effective, expanded, &invocation, source)?;
             return Ok(());
         }
+        match effective.as_str() {
+            "light.ambient" | "route.ambientlight" | "light.diffuse" | "route.directionallight" => {
+                let mut rgb = [160; 3];
+                for (i, c) in rgb.iter_mut().enumerate() {
+                    *c = optional_i32(&invocation, expanded, i, 160, "light channel", source)?
+                        .clamp(0, 255) as u8;
+                }
+                if effective.contains("ambient") {
+                    self.environment.ambient = rgb;
+                } else {
+                    self.environment.diffuse = rgb;
+                }
+                return Ok(());
+            }
+            "light.direction" | "route.lightdirection" => {
+                let pitch = AngleDegrees(optional_f64(
+                    &invocation,
+                    expanded,
+                    0,
+                    60.,
+                    "pitch",
+                    source,
+                )?);
+                let yaw = AngleDegrees(optional_f64(
+                    &invocation,
+                    expanded,
+                    1,
+                    -0.5_f64.atan().to_degrees(),
+                    "yaw",
+                    source,
+                )?);
+                self.environment.pitch = pitch;
+                self.environment.yaw = yaw;
+                return Ok(());
+            }
+            "track.back" => {
+                let i = optional_i32(&invocation, expanded, 0, 0, "BackgroundIndex", source)?;
+                if i < 0 {
+                    return Err(source.error("BackgroundIndex must be non-negative"));
+                }
+                self.environment
+                    .backgrounds
+                    .push((TrackPos(self.current_track_pos), BackgroundIndex(i as u32)));
+                return Ok(());
+            }
+            _ => {}
+        }
         if effective == "route.gauge" {
-            let millimetres = required_f64(&invocation, expanded, 0, "gauge", path, line)?;
+            let millimetres = required_f64(&invocation, expanded, 0, "gauge", source)?;
             if millimetres <= 0.0 {
-                return Err(CoreError::syntax(
-                    path,
-                    line,
-                    "Route.Gauge must be greater than zero",
-                ));
+                return Err(source.error("Route.Gauge must be greater than zero"));
             }
             self.gauge = Meters(millimetres / 1000.0);
             return Ok(());
         }
         if !effective.starts_with("track.") {
+            if !effective.starts_with("route.") && !effective.starts_with("train.") {
+                source
+                    .notes
+                    .push("Unsupported command preserved in CST".into());
+            }
             return Ok(());
         }
 
         let track_pos = TrackPos(self.current_track_pos);
-        let Some(kind) = self.parse_track_command(
-            &effective,
-            expanded,
-            &invocation,
-            origin,
-            track_pos,
-            path,
-            line,
-        )?
+        let Some(kind) =
+            self.parse_track_command(&effective, expanded, &invocation, origin, track_pos, source)?
         else {
             return Ok(());
         };
@@ -1679,17 +2041,63 @@ impl IndexBuilder {
         Ok(())
     }
 
+    fn parse_cycle(&mut self, raw: &str, source: &mut Source<'_>) -> Result<bool> {
+        let Some((head, _)) = raw.split_once('(') else {
+            return Ok(false);
+        };
+        let name = head.trim().to_ascii_lowercase();
+        let kind = if let Some(k) = name.strip_prefix("cycle.") {
+            k
+        } else if self
+            .with_prefix
+            .as_deref()
+            .is_some_and(|p| p.eq_ignore_ascii_case("cycle"))
+        {
+            name.trim_start_matches('.')
+        } else {
+            return Ok(false);
+        };
+        let table = match kind {
+            "rail" => &mut self.rail_cycles,
+            "ground" => &mut self.ground_cycles,
+            _ => return Ok(false),
+        };
+        let (id, tail) =
+            crate::assets::parse_indexed_head(source, &raw[head.len()..], "cycle index")
+                .map_err(|m| source.error(m))?;
+        let mut entries = Vec::new();
+        for value in tail
+            .trim_start_matches('=')
+            .trim()
+            .trim_end_matches(';')
+            .split(';')
+        {
+            let index = if value.trim().is_empty() {
+                0
+            } else {
+                parse_i32(value, "cycle member", source)?
+            };
+            if index < 0 {
+                return Err(source.error("negative cycle member"));
+            }
+            entries.push(StructureId(index));
+        }
+        table.insert(StructureId(id as i32), entries);
+        Ok(true)
+    }
+
     fn handle_option(
         &mut self,
         name: &str,
         raw: &str,
         invocation: &Invocation,
-        path: &Path,
-        line: usize,
+        source: &mut Source<'_>,
     ) -> Result<()> {
         match name {
             "options.unitoflength" => {
-                let count = invocation.args.len();
+                let count = (0..invocation.args.len())
+                    .rfind(|&i| arg_text(invocation, raw, i).is_some())
+                    .map_or(0, |i| i + 1);
                 if count == 0 {
                     self.units_of_length = DEFAULT_UNITS.to_vec();
                     return Ok(());
@@ -1697,7 +2105,7 @@ impl IndexBuilder {
                 let mut factors = Vec::with_capacity(count);
                 for index in 0..count {
                     let value = match arg_text(invocation, raw, index) {
-                        Some(text) => parse_plain_f64(text, "length unit factor", path, line)?,
+                        Some(text) => source.number(text, "length unit factor")?,
                         None => {
                             if index == 0 {
                                 1.0
@@ -1707,9 +2115,7 @@ impl IndexBuilder {
                         }
                     };
                     if !value.is_finite() || value < 0.0 {
-                        return Err(CoreError::syntax(
-                            path,
-                            line,
+                        return Err(source.error(
                             "Options.UnitOfLength factors must be finite and non-negative",
                         ));
                     }
@@ -1718,89 +2124,86 @@ impl IndexBuilder {
                 self.units_of_length = factors;
             }
             "options.unitofspeed" => {
-                let factor =
-                    optional_f64(invocation, raw, 0, 1.0, "speed unit factor", path, line)?;
+                let factor = optional_f64(invocation, raw, 0, 1.0, "speed unit factor", source)?;
                 if factor <= 0.0 || !factor.is_finite() {
-                    return Err(CoreError::syntax(
-                        path,
-                        line,
-                        "Options.UnitOfSpeed must be finite and greater than zero",
-                    ));
+                    return Err(
+                        source.error("Options.UnitOfSpeed must be finite and greater than zero")
+                    );
                 }
                 self.unit_of_speed = factor;
             }
             "options.blocklength" => {
-                let text = arg_text(invocation, raw, 0).ok_or_else(|| {
-                    CoreError::syntax(path, line, "Options.BlockLength requires a length")
-                })?;
-                let value =
-                    parse_length_value(text, &self.units_of_length, "block length", path, line)?;
+                let value = optional_length(
+                    invocation,
+                    raw,
+                    0,
+                    &self.units_of_length,
+                    "block length",
+                    source,
+                )?
+                .unwrap_or(DEFAULT_BLOCK_LENGTH);
                 if value.0 <= 0.0 {
-                    return Err(CoreError::syntax(
-                        path,
-                        line,
-                        "Options.BlockLength must be greater than zero",
-                    ));
+                    return Err(source.error("Options.BlockLength must be greater than zero"));
+                }
+                if (self.current_track_pos / value.0).floor() > 2_000_000.0
+                    || self
+                        .pending
+                        .iter()
+                        .any(|cmd| (cmd.track_pos.0 / value.0).floor() > 2_000_000.0)
+                {
+                    return Err(source.error("block length exceeds supported block count"));
                 }
                 self.block_length = value;
             }
             "options.cantbehavior" => {
-                let value = optional_i64(invocation, raw, 0, 0, "cant behavior", path, line)?;
+                let value = optional_i64(invocation, raw, 0, 0, "cant behavior", source)?;
                 self.cant_behavior = match value {
                     0 => CantBehavior::Unsigned,
                     1 => CantBehavior::Signed,
                     _ => {
-                        return Err(CoreError::syntax(
-                            path,
-                            line,
-                            "Options.CantBehavior must be 0 or 1",
-                        ));
+                        return Err(source.error("Options.CantBehavior must be 0 or 1"));
                     }
                 };
             }
             "options.sectionbehavior" => {
-                let value = optional_i64(invocation, raw, 0, 0, "section behavior", path, line)?;
+                let value = optional_i64(invocation, raw, 0, 0, "section behavior", source)?;
                 self.section_behavior = match value {
                     0 => SectionBehavior::Default,
                     1 => SectionBehavior::Simplified,
                     _ => {
-                        return Err(CoreError::syntax(
-                            path,
-                            line,
-                            "Options.SectionBehavior must be 0 or 1",
-                        ));
+                        return Err(source.error("Options.SectionBehavior must be 0 or 1"));
                     }
                 };
             }
-            _ => {}
+            _ => source
+                .notes
+                .push("Unsupported option preserved in CST".into()),
         }
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines)]
     fn parse_track_command(
-        &mut self,
+        &self,
         name: &str,
         raw: &str,
         invocation: &Invocation,
         origin: CommandOrigin,
         track_pos: TrackPos,
-        path: &Path,
-        line: usize,
+        source: &mut Source<'_>,
     ) -> Result<Option<PendingKind>> {
-        let units = self.units_of_length.clone();
+        let units = self.units_of_length.as_slice();
         let kind = match name {
             "track.curve" => {
-                let radius_text = required_arg(invocation, raw, 0, "Radius", path, line)?;
-                let radius = parse_length_value(radius_text, &units, "Radius", path, line)?;
+                let radius = optional_length(invocation, raw, 0, units, "Radius", source)?
+                    .unwrap_or(Meters(0.));
                 let cant = CantMm(optional_f64(
                     invocation,
                     raw,
                     1,
                     0.0,
                     "CantInMillimeters",
-                    path,
-                    line,
+                    source,
                 )?);
                 PendingKind::Built(RouteCommandKind::Curve(CurveCommand {
                     origin,
@@ -1812,18 +2215,18 @@ impl IndexBuilder {
             "track.pitch" => PendingKind::Built(RouteCommandKind::Pitch(PitchCommand {
                 origin,
                 track_pos,
-                permille: PitchPermille(required_f64(
+                permille: PitchPermille(optional_f64(
                     invocation,
                     raw,
                     0,
+                    0.0,
                     "ValueInPermille",
-                    path,
-                    line,
+                    source,
                 )?),
             })),
             "track.height" => {
-                let height_text = required_arg(invocation, raw, 0, "Y", path, line)?;
-                let height = parse_length_value(height_text, &units, "Y", path, line)?;
+                let height =
+                    optional_length(invocation, raw, 0, units, "Y", source)?.unwrap_or(Meters(0.));
                 PendingKind::Built(RouteCommandKind::Height(HeightCommand {
                     origin,
                     track_pos,
@@ -1831,12 +2234,19 @@ impl IndexBuilder {
                 }))
             }
             "track.railstart" | "track.rail" => {
-                let rail = required_rail_index(invocation, raw, 0, path, line)?;
-                require_secondary_rail(rail, path, line)?;
-                let x = optional_length(invocation, raw, 1, &units, "X", path, line)?;
-                let y = optional_length(invocation, raw, 2, &units, "Y", path, line)?;
+                let rail = required_rail_index(invocation, raw, 0, source)?;
+                require_secondary_rail(rail, source)?;
+                let x = optional_length(invocation, raw, 1, units, "X", source)?;
+                let y = optional_length(invocation, raw, 2, units, "Y", source)?;
+                // Keep valid offsets even if only the optional type is bad.
                 let rail_type =
-                    optional_structure(invocation, raw, 3, false, "RailType", path, line)?;
+                    match optional_structure(invocation, raw, 3, false, "RailType", source) {
+                        Err(CoreError::Syntax { message, .. }) if !source.strict => {
+                            source.notes.push(format!("Ignored RailType. {message}"));
+                            None
+                        }
+                        other => other?,
+                    };
                 let action = if name == "track.railstart" {
                     RailIntentAction::Start { x, y, rail_type }
                 } else {
@@ -1850,10 +2260,10 @@ impl IndexBuilder {
                 })
             }
             "track.railend" => {
-                let rail = required_rail_index(invocation, raw, 0, path, line)?;
-                require_secondary_rail(rail, path, line)?;
-                let x = optional_length(invocation, raw, 1, &units, "X", path, line)?;
-                let y = optional_length(invocation, raw, 2, &units, "Y", path, line)?;
+                let rail = required_rail_index(invocation, raw, 0, source)?;
+                require_secondary_rail(rail, source)?;
+                let x = optional_length(invocation, raw, 1, units, "X", source)?;
+                let y = optional_length(invocation, raw, 2, units, "Y", source)?;
                 PendingKind::Rail(RailIntent {
                     origin,
                     track_pos,
@@ -1862,10 +2272,9 @@ impl IndexBuilder {
                 })
             }
             "track.railtype" => {
-                let rail = optional_rail_index(invocation, raw, 0, path, line)?
-                    .unwrap_or(RailIndex::PRIMARY);
-                let rail_type =
-                    optional_structure(invocation, raw, 1, false, "RailType", path, line)?;
+                let rail =
+                    optional_rail_index(invocation, raw, 0, source)?.unwrap_or(RailIndex::PRIMARY);
+                let rail_type = optional_structure(invocation, raw, 1, false, "RailType", source)?;
                 PendingKind::Rail(RailIntent {
                     origin,
                     track_pos,
@@ -1873,12 +2282,43 @@ impl IndexBuilder {
                     action: RailIntentAction::TypeChange { rail_type },
                 })
             }
+            "track.pole" | "track.poleend" => {
+                let rail =
+                    optional_rail_index(invocation, raw, 0, source)?.unwrap_or(RailIndex::PRIMARY);
+                let spec = if name == "track.poleend" {
+                    None
+                } else {
+                    let additional_rails = optional_rail_index(invocation, raw, 1, source)?
+                        .unwrap_or(RailIndex::PRIMARY);
+                    let location = optional_f64(invocation, raw, 2, 0., "Location", source)?;
+                    let interval = optional_length(invocation, raw, 3, units, "Interval", source)?
+                        .unwrap_or(self.block_length);
+                    if interval.0 <= 0. {
+                        return Err(source.error("pole interval must be positive"));
+                    }
+                    let structure =
+                        optional_structure(invocation, raw, 4, false, "PoleIndex", source)?
+                            .unwrap_or(StructureId(0));
+                    Some(crate::PoleSpec {
+                        additional_rails,
+                        location,
+                        interval,
+                        structure,
+                    })
+                };
+                PendingKind::Built(RouteCommandKind::Pole(crate::PoleCommand {
+                    origin,
+                    track_pos,
+                    rail,
+                    spec,
+                }))
+            }
             "track.wall" | "track.dike" => {
-                let rail = optional_rail_index(invocation, raw, 0, path, line)?
-                    .unwrap_or(RailIndex::PRIMARY);
-                let direction = optional_direction(invocation, raw, 1, 0, "Direction", path, line)?;
+                let rail =
+                    optional_rail_index(invocation, raw, 0, source)?.unwrap_or(RailIndex::PRIMARY);
+                let direction = optional_direction(invocation, raw, 1, 0, "Direction", source)?;
                 let structure =
-                    optional_structure(invocation, raw, 2, false, "StructureIndex", path, line)?
+                    optional_structure(invocation, raw, 2, false, "StructureIndex", source)?
                         .unwrap_or(StructureId(0));
                 let action = WallAction::Set {
                     direction,
@@ -1901,8 +2341,8 @@ impl IndexBuilder {
                 }
             }
             "track.wallend" | "track.dikeend" => {
-                let rail = optional_rail_index(invocation, raw, 0, path, line)?
-                    .unwrap_or(RailIndex::PRIMARY);
+                let rail =
+                    optional_rail_index(invocation, raw, 0, source)?.unwrap_or(RailIndex::PRIMARY);
                 let action = WallAction::End;
                 if name == "track.wallend" {
                     PendingKind::Built(RouteCommandKind::Wall(WallCommand {
@@ -1920,63 +2360,74 @@ impl IndexBuilder {
                     }))
                 }
             }
+            "track.ground" => {
+                let structure =
+                    optional_structure(invocation, raw, 0, false, "CycleIndex", source)?
+                        .unwrap_or(StructureId(0));
+                PendingKind::Built(RouteCommandKind::Ground(crate::GroundCommand {
+                    origin,
+                    track_pos,
+                    structure,
+                }))
+            }
+            "track.crack" => {
+                let rail1 =
+                    optional_rail_index(invocation, raw, 0, source)?.unwrap_or(RailIndex::PRIMARY);
+                let rail2 =
+                    optional_rail_index(invocation, raw, 1, source)?.unwrap_or(RailIndex::PRIMARY);
+                let structure =
+                    optional_structure(invocation, raw, 2, false, "CrackStructureIndex", source)?
+                        .unwrap_or(StructureId(0));
+                if rail1 == rail2 {
+                    return Err(source.error("Track.Crack needs two different rails"));
+                }
+                PendingKind::Built(RouteCommandKind::Crack(crate::CrackCommand {
+                    origin,
+                    track_pos,
+                    rail1,
+                    rail2,
+                    structure,
+                }))
+            }
             "track.form" => {
-                let rail1 = optional_rail_index(invocation, raw, 0, path, line)?
-                    .unwrap_or(RailIndex::PRIMARY);
-                let rail2 = optional_rail_index(invocation, raw, 1, path, line)?
-                    .unwrap_or(RailIndex::PRIMARY);
-                let roof_structure = optional_structure(
-                    invocation,
-                    raw,
-                    2,
-                    false,
-                    "RoofStructureIndex",
-                    path,
-                    line,
-                )?
-                .unwrap_or(StructureId(0));
-                let form_structure = optional_structure(
-                    invocation,
-                    raw,
-                    3,
-                    false,
-                    "FormStructureIndex",
-                    path,
-                    line,
-                )?
-                .unwrap_or(StructureId(0));
+                let rail1 =
+                    optional_rail_index(invocation, raw, 0, source)?.unwrap_or(RailIndex::PRIMARY);
+                let side = match arg_text(invocation, raw, 1) {
+                    Some(v) if v.eq_ignore_ascii_case("L") => Some(crate::FormSide::Left),
+                    Some(v) if v.eq_ignore_ascii_case("R") => Some(crate::FormSide::Right),
+                    _ => None,
+                };
+                let rail2 = if side.is_some() {
+                    RailIndex::PRIMARY
+                } else {
+                    optional_rail_index(invocation, raw, 1, source)?.unwrap_or(RailIndex::PRIMARY)
+                };
+                let roof_structure =
+                    optional_structure(invocation, raw, 2, false, "RoofStructureIndex", source)?
+                        .unwrap_or(StructureId(0));
+                let form_structure =
+                    optional_structure(invocation, raw, 3, false, "FormStructureIndex", source)?
+                        .unwrap_or(StructureId(0));
                 PendingKind::Built(RouteCommandKind::Form(FormCommand {
                     origin,
                     track_pos,
                     rail1,
                     rail2,
+                    side,
                     roof_structure,
                     form_structure,
                 }))
             }
             "track.freeobj" => {
-                let rail = optional_rail_index(invocation, raw, 0, path, line)?
-                    .unwrap_or(RailIndex::PRIMARY);
-                // Legacy routes contain occasional typos in this table index
-                // (for example `472n`). openBVE reports a parse error and falls
-                // back to structure 0 while continuing to load the route; keep
-                // that compatibility behaviour for this optional field.
-                let structure = match arg_text(invocation, raw, 1) {
-                    None => StructureId(0),
-                    Some(text) if text.trim().is_empty() => StructureId(0),
-                    Some(text) => match text.trim().parse::<i32>() {
-                        Ok(value) if value >= 0 => StructureId(value),
-                        Ok(_) => {
-                            return Err(CoreError::syntax(
-                                path,
-                                line,
-                                "FreeObjStructureIndex must be non-negative",
-                            ));
-                        }
-                        Err(_) => StructureId(0),
-                    },
-                };
-                let pose = parse_pose(invocation, raw, 2, &units, path, line)?;
+                let rail =
+                    optional_rail_index(invocation, raw, 0, source)?.unwrap_or(RailIndex::PRIMARY);
+                if invocation.args.len() < 2 {
+                    return Err(source.error("Track.FreeObj requires rail and structure slots"));
+                }
+                let structure =
+                    optional_structure(invocation, raw, 1, false, "FreeObjStructureIndex", source)?
+                        .unwrap_or(StructureId(0));
+                let pose = parse_pose(invocation, raw, 2, units, source)?;
                 PendingKind::Built(RouteCommandKind::FreeObj(FreeObj {
                     origin,
                     track_pos,
@@ -1988,28 +2439,18 @@ impl IndexBuilder {
             "track.beacon" => {
                 // openBVE treats omitted and empty Beacon arguments as zero
                 // (`Track.Beacon 80;;;1` is common in modern routes).
-                let beacon_type =
-                    BeaconType(optional_i32(invocation, raw, 0, 0, "Type", path, line)?);
+                let beacon_type = BeaconType(optional_i32(invocation, raw, 0, 0, "Type", source)?);
                 let structure_value =
-                    optional_i32(invocation, raw, 1, 0, "BeaconStructureIndex", path, line)?;
+                    optional_i32(invocation, raw, 1, 0, "BeaconStructureIndex", source)?;
                 if structure_value < -1 {
-                    return Err(CoreError::syntax(
-                        path,
-                        line,
-                        "BeaconStructureIndex must be -1 or non-negative",
-                    ));
+                    return Err(source.error("BeaconStructureIndex must be -1 or non-negative"));
                 }
-                let section_value = optional_i32(invocation, raw, 2, 0, "Section", path, line)?;
+                let section_value = optional_i32(invocation, raw, 2, 0, "Section", source)?;
                 if section_value < -1 {
-                    return Err(CoreError::syntax(
-                        path,
-                        line,
-                        "Section must be -1 or non-negative",
-                    ));
+                    return Err(source.error("Section must be -1 or non-negative"));
                 }
-                let payload =
-                    BeaconPayload(optional_i32(invocation, raw, 3, 0, "Data", path, line)?);
-                let pose = parse_pose(invocation, raw, 4, &units, path, line)?;
+                let payload = BeaconPayload(optional_i32(invocation, raw, 3, 0, "Data", source)?);
+                let pose = parse_pose(invocation, raw, 4, units, source)?;
                 PendingKind::Built(RouteCommandKind::Beacon(Beacon {
                     origin,
                     track_pos,
@@ -2021,22 +2462,22 @@ impl IndexBuilder {
                     pose,
                 }))
             }
-            "track.section" => {
+            "track.section" | "track.sectionp" | "track.sections" => {
                 if invocation.args.is_empty() {
-                    return Err(CoreError::syntax(
-                        path,
-                        line,
-                        "Track.Section requires at least one aspect",
-                    ));
+                    return Err(source.error("Track.Section requires at least one aspect"));
                 }
                 let mut aspects = Vec::with_capacity(invocation.args.len());
                 for index in 0..invocation.args.len() {
-                    let text = required_arg(invocation, raw, index, "Aspect", path, line)?;
-                    let value = parse_nonnegative(text, "Aspect", path, line)?;
-                    let aspect = u32::try_from(value).map_err(|_| {
-                        CoreError::syntax(path, line, "Aspect value is out of range")
-                    })?;
+                    let Some(text) = arg_text(invocation, raw, index) else {
+                        continue;
+                    };
+                    let value = parse_nonnegative(text, "Aspect", source)?;
+                    let aspect = u32::try_from(value)
+                        .map_err(|_| source.error("Aspect value is out of range"))?;
                     aspects.push(SignalAspect(aspect));
+                }
+                if aspects.is_empty() {
+                    return Err(source.error("Track.Section requires at least one aspect"));
                 }
                 PendingKind::Built(RouteCommandKind::Section(Section {
                     origin,
@@ -2047,13 +2488,14 @@ impl IndexBuilder {
                 }))
             }
             "track.sigf" => {
-                let signal_index =
-                    required_nonnegative(invocation, raw, 0, "SignalIndex", path, line)?;
-                let section_index =
-                    required_nonnegative(invocation, raw, 1, "Section", path, line)?;
-                let section_offset = i32::try_from(section_index)
-                    .map_err(|_| CoreError::syntax(path, line, "Section offset is out of range"))?;
-                let pose = parse_pose(invocation, raw, 2, &units, path, line)?;
+                let signal_index = optional_i32(invocation, raw, 0, 0, "SignalIndex", source)?;
+                let signal_index = usize::try_from(signal_index)
+                    .map_err(|_| source.error("SignalIndex must be non-negative"))?;
+                let section_offset = optional_i32(invocation, raw, 1, 0, "Section", source)?;
+                if section_offset < 0 {
+                    return Err(source.error("Section must be non-negative"));
+                }
+                let pose = parse_pose(invocation, raw, 2, units, source)?;
                 PendingKind::Built(RouteCommandKind::SigF(SigF {
                     origin,
                     track_pos,
@@ -2064,12 +2506,12 @@ impl IndexBuilder {
                 }))
             }
             "track.signal" | "track.sig" => {
-                let aspects_code = required_i32(invocation, raw, 0, "Aspects", path, line)?;
+                let aspects_code = optional_i32(invocation, raw, 0, -2, "Aspects", source)?;
                 let unused = match arg_text(invocation, raw, 1) {
-                    Some(text) => Some(parse_i32(text, "Unused", path, line)?),
+                    Some(text) => text.parse().ok(),
                     None => None,
                 };
-                let pose = parse_pose(invocation, raw, 2, &units, path, line)?;
+                let pose = parse_pose(invocation, raw, 2, units, source)?;
                 PendingKind::Built(RouteCommandKind::FunctionalSignal(FunctionalSignal {
                     origin,
                     track_pos,
@@ -2080,16 +2522,12 @@ impl IndexBuilder {
                 }))
             }
             "track.limit" => {
-                let speed = optional_f64(invocation, raw, 0, 0.0, "Speed", path, line)?;
+                let speed = optional_f64(invocation, raw, 0, 0.0, "Speed", source)?;
                 if speed < 0.0 {
-                    return Err(CoreError::syntax(
-                        path,
-                        line,
-                        "Track.Limit Speed must be non-negative",
-                    ));
+                    return Err(source.error("Track.Limit Speed must be non-negative"));
                 }
-                let post = optional_direction(invocation, raw, 1, 0, "Post", path, line)?;
-                let course = optional_direction(invocation, raw, 2, 0, "Course", path, line)?;
+                let post = optional_direction(invocation, raw, 1, 0, "Post", source)?;
+                let course = optional_direction(invocation, raw, 2, 0, "Course", source)?;
                 PendingKind::Built(RouteCommandKind::Limit(SpeedLimit {
                     origin,
                     track_pos,
@@ -2098,25 +2536,20 @@ impl IndexBuilder {
                     course,
                 }))
             }
-            "track.stop" => {
-                let direction = optional_direction(invocation, raw, 0, 0, "Direction", path, line)?;
+            "track.stop" | "track.stoppos" => {
+                let direction = optional_direction(invocation, raw, 0, 0, "Direction", source)?;
                 let backward_tolerance =
-                    optional_length(invocation, raw, 1, &units, "BackwardTolerance", path, line)?
+                    optional_length(invocation, raw, 1, units, "BackwardTolerance", source)?
                         .unwrap_or(Meters(5.0));
                 let forward_tolerance =
-                    optional_length(invocation, raw, 2, &units, "ForwardTolerance", path, line)?
+                    optional_length(invocation, raw, 2, units, "ForwardTolerance", source)?
                         .unwrap_or(Meters(5.0));
                 if backward_tolerance.0 <= 0.0 || forward_tolerance.0 <= 0.0 {
-                    return Err(CoreError::syntax(
-                        path,
-                        line,
-                        "Track.Stop tolerances must be greater than zero",
-                    ));
+                    return Err(source.error("Track.Stop tolerances must be greater than zero"));
                 }
-                let cars_value = optional_i64(invocation, raw, 3, 0, "Cars", path, line)?;
-                let cars = u16::try_from(cars_value).map_err(|_| {
-                    CoreError::syntax(path, line, "Cars must be a non-negative 16-bit integer")
-                })?;
+                let cars_value = optional_i64(invocation, raw, 3, 0, "Cars", source)?;
+                let cars = u16::try_from(cars_value)
+                    .map_err(|_| source.error("Cars must be a non-negative 16-bit integer"))?;
                 PendingKind::Built(RouteCommandKind::Stop(StationStop {
                     origin,
                     track_pos,
@@ -2133,12 +2566,16 @@ impl IndexBuilder {
                     raw,
                     origin,
                     track_pos,
-                    path,
-                    line,
+                    source,
                 )?;
                 PendingKind::Built(RouteCommandKind::Station(station))
             }
-            _ => return Ok(None),
+            _ => {
+                source
+                    .notes
+                    .push("Unsupported track command preserved in CST".into());
+                return Ok(None);
+            }
         };
         Ok(Some(kind))
     }
@@ -2155,7 +2592,14 @@ impl IndexBuilder {
             section_behavior: self.section_behavior,
             gauge: self.gauge,
         };
+        self.environment
+            .backgrounds
+            .sort_by(|a, b| a.0 .0.total_cmp(&b.0 .0));
         let mut index = RouteIndex {
+            ground_cycles: self.ground_cycles,
+            rail_cycles: self.rail_cycles,
+            warnings: self.warnings,
+            environment: self.environment,
             options: options.clone(),
             ..RouteIndex::default()
         };
@@ -2211,7 +2655,10 @@ impl IndexBuilder {
                 }),
                 RouteCommandKind::Rail(rail) => index.rails.push(rail.clone()),
                 RouteCommandKind::Wall(wall) => index.walls.push(wall.clone()),
+                RouteCommandKind::Pole(pole) => index.poles.push(pole.clone()),
                 RouteCommandKind::Dike(dike) => index.dikes.push(dike.clone()),
+                RouteCommandKind::Ground(ground) => index.grounds.push(ground.clone()),
+                RouteCommandKind::Crack(crack) => index.cracks.push(crack.clone()),
                 RouteCommandKind::Form(form) => index.forms.push(form.clone()),
                 RouteCommandKind::FreeObj(object) => index.free_objects.push(object.clone()),
                 RouteCommandKind::Beacon(beacon) => index.beacons.push(beacon.clone()),
@@ -2245,6 +2692,13 @@ fn resolve_rail_intent(
     last_rails: &mut BTreeMap<u8, RailState>,
 ) -> RailCommand {
     let previous = last_rails.get(&intent.rail.0).copied().unwrap_or_default();
+    let resets_cycle = !matches!(
+        intent.action,
+        RailIntentAction::Update {
+            rail_type: None,
+            ..
+        } | RailIntentAction::End { .. }
+    );
     let (x, y, rail_type, action) = match intent.action {
         RailIntentAction::Start { x, y, rail_type } => (
             x.unwrap_or(previous.x),
@@ -2280,6 +2734,7 @@ fn resolve_rail_intent(
         x,
         y,
         rail_type,
+        resets_cycle,
         action,
     }
 }
@@ -2321,29 +2776,9 @@ fn required_arg<'a>(
     raw: &'a str,
     index: usize,
     field: &str,
-    path: &Path,
-    line: usize,
+    source: &mut Source<'_>,
 ) -> Result<&'a str> {
-    arg_text(invocation, raw, index)
-        .ok_or_else(|| CoreError::syntax(path, line, format!("{field} is required")))
-}
-
-fn parse_plain_f64(text: &str, field: &str, path: &Path, line: usize) -> Result<f64> {
-    let value = text.trim().parse::<f64>().map_err(|_| {
-        CoreError::syntax(
-            path,
-            line,
-            format!("{field} is not a valid number: `{text}`"),
-        )
-    })?;
-    if !value.is_finite() {
-        return Err(CoreError::syntax(
-            path,
-            line,
-            format!("{field} must be finite"),
-        ));
-    }
-    Ok(value)
+    arg_text(invocation, raw, index).ok_or_else(|| source.error(format!("{field} is required")))
 }
 
 fn required_f64(
@@ -2351,11 +2786,10 @@ fn required_f64(
     raw: &str,
     index: usize,
     field: &str,
-    path: &Path,
-    line: usize,
+    source: &mut Source<'_>,
 ) -> Result<f64> {
-    let text = required_arg(invocation, raw, index, field, path, line)?;
-    parse_plain_f64(text, field, path, line)
+    let text = required_arg(invocation, raw, index, field, source)?;
+    source.number(text, field)
 }
 
 fn optional_f64(
@@ -2364,35 +2798,16 @@ fn optional_f64(
     index: usize,
     default: f64,
     field: &str,
-    path: &Path,
-    line: usize,
+    source: &mut Source<'_>,
 ) -> Result<f64> {
     match arg_text(invocation, raw, index) {
-        Some(text) => parse_plain_f64(text, field, path, line),
+        Some(text) => source.number(text, field),
         None => Ok(default),
     }
 }
 
-fn parse_i32(text: &str, field: &str, path: &Path, line: usize) -> Result<i32> {
-    text.trim().parse::<i32>().map_err(|_| {
-        CoreError::syntax(
-            path,
-            line,
-            format!("{field} is not a valid 32-bit integer: `{text}`"),
-        )
-    })
-}
-
-fn required_i32(
-    invocation: &Invocation,
-    raw: &str,
-    index: usize,
-    field: &str,
-    path: &Path,
-    line: usize,
-) -> Result<i32> {
-    let text = required_arg(invocation, raw, index, field, path, line)?;
-    parse_i32(text, field, path, line)
+fn parse_i32(text: &str, field: &str, source: &mut Source<'_>) -> Result<i32> {
+    source.integer(text, field).map_err(|msg| source.error(msg))
 }
 
 fn optional_i32(
@@ -2401,13 +2816,11 @@ fn optional_i32(
     index: usize,
     default: i32,
     field: &str,
-    path: &Path,
-    line: usize,
+    source: &mut Source<'_>,
 ) -> Result<i32> {
     match arg_text(invocation, raw, index) {
         None => Ok(default),
-        Some(text) if text.trim().is_empty() => Ok(default),
-        Some(text) => parse_i32(text, field, path, line),
+        Some(text) => parse_i32(text, field, source),
     }
 }
 
@@ -2417,65 +2830,32 @@ fn optional_i64(
     index: usize,
     default: i64,
     field: &str,
-    path: &Path,
-    line: usize,
+    source: &mut Source<'_>,
 ) -> Result<i64> {
     match arg_text(invocation, raw, index) {
-        Some(text) => text.trim().parse::<i64>().map_err(|_| {
-            CoreError::syntax(
-                path,
-                line,
-                format!("{field} is not a valid integer: `{text}`"),
-            )
-        }),
+        Some(text) => parse_i32(text, field, source).map(i64::from),
         None => Ok(default),
     }
 }
 
-fn parse_nonnegative(text: &str, field: &str, path: &Path, line: usize) -> Result<u64> {
-    let value = text.trim().parse::<i64>().map_err(|_| {
-        CoreError::syntax(
-            path,
-            line,
-            format!("{field} is not a valid integer: `{text}`"),
-        )
-    })?;
-    u64::try_from(value)
-        .map_err(|_| CoreError::syntax(path, line, format!("{field} must be non-negative")))
-}
-
-fn required_nonnegative(
-    invocation: &Invocation,
-    raw: &str,
-    index: usize,
-    field: &str,
-    path: &Path,
-    line: usize,
-) -> Result<usize> {
-    let text = required_arg(invocation, raw, index, field, path, line)?;
-    let value = parse_nonnegative(text, field, path, line)?;
-    usize::try_from(value)
-        .map_err(|_| CoreError::syntax(path, line, format!("{field} is out of range")))
+fn parse_nonnegative(text: &str, field: &str, source: &mut Source<'_>) -> Result<u64> {
+    let value = parse_i32(text, field, source)?;
+    u64::try_from(value).map_err(|_| source.error(format!("{field} must be non-negative")))
 }
 
 fn parse_length_value(
     text: &str,
     units: &[f64],
     field: &str,
-    path: &Path,
-    line: usize,
+    source: &mut Source<'_>,
 ) -> Result<Meters> {
     let parts = text.split(':').map(str::trim).collect::<Vec<_>>();
     if parts.is_empty() || parts.len() > units.len() {
-        return Err(CoreError::syntax(
-            path,
-            line,
-            format!("{field} has too many colon-separated components"),
-        ));
+        return Err(source.error(format!("{field} has too many colon-separated components")));
     }
     let mut values = Vec::with_capacity(parts.len());
     for part in &parts {
-        values.push(parse_plain_f64(part, field, path, line)?);
+        values.push(source.number(part, field)?);
     }
     let unit_start = units.len().saturating_sub(values.len());
     let mut total = 0.0;
@@ -2483,11 +2863,7 @@ fn parse_length_value(
         total += value * units.get(unit_start + offset).copied().unwrap_or(0.0);
     }
     if !total.is_finite() {
-        return Err(CoreError::syntax(
-            path,
-            line,
-            format!("{field} is out of range"),
-        ));
+        return Err(source.error(format!("{field} is out of range")));
     }
     Ok(Meters(total))
 }
@@ -2537,11 +2913,10 @@ fn optional_length(
     index: usize,
     units: &[f64],
     field: &str,
-    path: &Path,
-    line: usize,
+    source: &mut Source<'_>,
 ) -> Result<Option<Meters>> {
     match arg_text(invocation, raw, index) {
-        Some(text) => Ok(Some(parse_length_value(text, units, field, path, line)?)),
+        Some(text) => Ok(Some(parse_length_value(text, units, field, source)?)),
         None => Ok(None),
     }
 }
@@ -2550,11 +2925,10 @@ fn optional_rail_index(
     invocation: &Invocation,
     raw: &str,
     index: usize,
-    path: &Path,
-    line: usize,
+    source: &mut Source<'_>,
 ) -> Result<Option<RailIndex>> {
     match arg_text(invocation, raw, index) {
-        Some(text) => Ok(Some(parse_rail_index(text, path, line)?)),
+        Some(text) => Ok(Some(parse_rail_index(text, source)?)),
         None => Ok(None),
     }
 }
@@ -2563,27 +2937,22 @@ fn required_rail_index(
     invocation: &Invocation,
     raw: &str,
     index: usize,
-    path: &Path,
-    line: usize,
+    source: &mut Source<'_>,
 ) -> Result<RailIndex> {
-    let text = required_arg(invocation, raw, index, "RailIndex", path, line)?;
-    parse_rail_index(text, path, line)
+    let text = required_arg(invocation, raw, index, "RailIndex", source)?;
+    parse_rail_index(text, source)
 }
 
-fn parse_rail_index(text: &str, path: &Path, line: usize) -> Result<RailIndex> {
-    let value = parse_nonnegative(text, "RailIndex", path, line)?;
+fn parse_rail_index(text: &str, source: &mut Source<'_>) -> Result<RailIndex> {
+    let value = parse_nonnegative(text, "RailIndex", source)?;
     let rail = u8::try_from(value)
-        .map_err(|_| CoreError::syntax(path, line, "RailIndex must fit in 0..=255"))?;
+        .map_err(|_| source.error(format!("RailIndex {value} must fit in 0..=255")))?;
     Ok(RailIndex::new(rail))
 }
 
-fn require_secondary_rail(rail: RailIndex, path: &Path, line: usize) -> Result<()> {
+fn require_secondary_rail(rail: RailIndex, source: &mut Source<'_>) -> Result<()> {
     if rail.is_primary() {
-        Err(CoreError::syntax(
-            path,
-            line,
-            "RailIndex 0 is the implicit primary rail and cannot be started or ended",
-        ))
+        Err(source.error("RailIndex 0 is the implicit primary rail and cannot be started or ended"))
     } else {
         Ok(())
     }
@@ -2595,19 +2964,14 @@ fn optional_structure(
     index: usize,
     allow_minus_one: bool,
     field: &str,
-    path: &Path,
-    line: usize,
+    source: &mut Source<'_>,
 ) -> Result<Option<StructureId>> {
     let Some(text) = arg_text(invocation, raw, index) else {
         return Ok(None);
     };
-    let value = parse_i32(text, field, path, line)?;
+    let value = parse_i32(text, field, source)?;
     if value < 0 && !(allow_minus_one && value == -1) {
-        return Err(CoreError::syntax(
-            path,
-            line,
-            format!("{field} must be non-negative"),
-        ));
+        return Err(source.error(format!("{field} must be non-negative")));
     }
     Ok(Some(StructureId(value)))
 }
@@ -2618,18 +2982,19 @@ fn optional_direction(
     index: usize,
     default: i64,
     field: &str,
-    path: &Path,
-    line: usize,
+    source: &mut Source<'_>,
 ) -> Result<i8> {
-    let value = optional_i64(invocation, raw, index, default, field, path, line)?;
-    let direction = i8::try_from(value)
-        .map_err(|_| CoreError::syntax(path, line, format!("{field} must be -1, 0, or 1")))?;
+    match arg_text(invocation, raw, index) {
+        Some(v) if v.eq_ignore_ascii_case("L") => return Ok(-1),
+        Some(v) if v.eq_ignore_ascii_case("R") => return Ok(1),
+        Some(v) if v.eq_ignore_ascii_case("B") => return Ok(0),
+        _ => {}
+    }
+    let value = optional_i64(invocation, raw, index, default, field, source)?;
+    let direction =
+        i8::try_from(value).map_err(|_| source.error(format!("{field} must be -1, 0, or 1")))?;
     if !(-1..=1).contains(&direction) {
-        return Err(CoreError::syntax(
-            path,
-            line,
-            format!("{field} must be -1, 0, or 1"),
-        ));
+        return Err(source.error(format!("{field} must be -1, 0, or 1")));
     }
     Ok(direction)
 }
@@ -2639,15 +3004,13 @@ fn parse_pose(
     raw: &str,
     base: usize,
     units: &[f64],
-    path: &Path,
-    line: usize,
+    source: &mut Source<'_>,
 ) -> Result<Pose6> {
-    let x = optional_length(invocation, raw, base, units, "X", path, line)?.unwrap_or(Meters(0.0));
-    let y =
-        optional_length(invocation, raw, base + 1, units, "Y", path, line)?.unwrap_or(Meters(0.0));
-    let yaw = optional_f64(invocation, raw, base + 2, 0.0, "Yaw", path, line)?;
-    let pitch = optional_f64(invocation, raw, base + 3, 0.0, "Pitch", path, line)?;
-    let roll = optional_f64(invocation, raw, base + 4, 0.0, "Roll", path, line)?;
+    let x = optional_length(invocation, raw, base, units, "X", source)?.unwrap_or(Meters(0.0));
+    let y = optional_length(invocation, raw, base + 1, units, "Y", source)?.unwrap_or(Meters(0.0));
+    let yaw = optional_f64(invocation, raw, base + 2, 0.0, "Yaw", source)?;
+    let pitch = optional_f64(invocation, raw, base + 3, 0.0, "Pitch", source)?;
+    let roll = optional_f64(invocation, raw, base + 4, 0.0, "Roll", source)?;
     Ok(Pose6 {
         x,
         y,
@@ -2661,14 +3024,19 @@ fn bool_arg(
     invocation: &Invocation,
     raw: &str,
     index: usize,
-    path: &Path,
-    line: usize,
+    source: &mut Source<'_>,
 ) -> Result<bool> {
-    let value = optional_i64(invocation, raw, index, 0, "boolean flag", path, line)?;
+    let value = optional_i64(invocation, raw, index, 0, "boolean flag", source)?;
     match value {
         0 => Ok(false),
         1 => Ok(true),
-        _ => Err(CoreError::syntax(path, line, "boolean flag must be 0 or 1")),
+        _ if !source.strict => {
+            source
+                .notes
+                .push(format!("Station flag {value} treated as false"));
+            Ok(false)
+        }
+        _ => Err(source.error("boolean flag must be 0 or 1")),
     }
 }
 
@@ -2679,15 +3047,9 @@ fn parse_station(
     raw: &str,
     origin: CommandOrigin,
     track_pos: TrackPos,
-    path: &Path,
-    line: usize,
+    source: &mut Source<'_>,
 ) -> Result<Station> {
-    let name = invocation
-        .arg(raw, 0)
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .ok_or_else(|| CoreError::syntax(path, line, "station Name is required"))?
-        .to_owned();
+    let name = arg_text(invocation, raw, 0).unwrap_or_default().to_owned();
     let text = |index: usize| -> String {
         invocation
             .arg(raw, index)
@@ -2696,7 +3058,7 @@ fn parse_station(
             .to_owned()
     };
     if short_form {
-        let forced_red = bool_arg(invocation, raw, 3, path, line)?;
+        let forced_red = bool_arg(invocation, raw, 3, source)?;
         return Ok(Station {
             origin,
             track_pos,
@@ -2715,32 +3077,24 @@ fn parse_station(
         });
     }
 
-    let pass_alarm = bool_arg(invocation, raw, 3, path, line)?;
-    let forced_red_signal = bool_arg(invocation, raw, 5, path, line)?;
+    let pass_alarm = bool_arg(invocation, raw, 3, source)?;
+    let forced_red_signal = bool_arg(invocation, raw, 5, source)?;
     let mut stop_seconds = match arg_text(invocation, raw, 8) {
-        Some(value) => parse_plain_f64(value, "StopDuration", path, line)?,
+        Some(value) => source.number(value, "StopDuration")?,
         None => 15.0,
     };
     if stop_seconds < 0.0 {
-        return Err(CoreError::syntax(
-            path,
-            line,
-            "StopDuration must be non-negative",
-        ));
+        return Err(source.error("StopDuration must be non-negative"));
     }
     if stop_seconds < 5.0 {
         stop_seconds = 5.0;
     }
     let passenger_percent = match arg_text(invocation, raw, 9) {
-        Some(value) => parse_plain_f64(value, "PassengerRatio", path, line)?,
+        Some(value) => source.number(value, "PassengerRatio")?,
         None => 100.0,
     };
     if passenger_percent < 0.0 {
-        return Err(CoreError::syntax(
-            path,
-            line,
-            "PassengerRatio must be non-negative",
-        ));
+        return Err(source.error("PassengerRatio must be non-negative"));
     }
     let doors = match arg_text(invocation, raw, 4) {
         Some(_) => text(4),
@@ -2748,10 +3102,10 @@ fn parse_station(
     };
     let timetable_index = match arg_text(invocation, raw, 11) {
         Some(value) => {
-            let parsed = parse_nonnegative(value, "TimetableIndex", path, line)?;
+            let parsed = parse_nonnegative(value, "TimetableIndex", source)?;
             Some(
                 u32::try_from(parsed)
-                    .map_err(|_| CoreError::syntax(path, line, "TimetableIndex is out of range"))?,
+                    .map_err(|_| source.error("TimetableIndex is out of range"))?,
             )
         }
         None => None,

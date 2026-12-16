@@ -1,7 +1,7 @@
 //! CPU mesh preparation, texture decoding, and non-blocking background asset
 //! streaming.
 //!
-//! The loader turns `bve-formats` meshes and zero-state `.animated`
+//! The loader turns `bve-formats` meshes and preview `.animated`
 //! assemblies into renderer-ready submeshes:
 //!
 //! * vertices are converted once from openBVE left-handed `f64` to `wgpu`
@@ -72,13 +72,43 @@ pub fn normalize_fs_path(path: &Path) -> PathBuf {
 
 /// Stable canonical path key for one mesh/animated asset.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct AssetKey(Arc<PathBuf>);
+pub struct AssetKey(Arc<PathBuf>, Variant);
+
+// Include native deformation in the cache identity so CPU picking, bounds and
+// GPU vertices all see the same mesh. Store exact f64 bits for Eq/Hash/Ord.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum Variant {
+    Original,
+    Rail,
+    Mirror,
+    Span([u64; 2]),
+    Background,
+}
+
+impl AssetKey {
+    pub(crate) fn rail(mut self) -> Self {
+        self.1 = Variant::Rail;
+        self
+    }
+    pub(crate) fn mirrored(mut self) -> Self {
+        self.1 = Variant::Mirror;
+        self
+    }
+    pub(crate) fn background(mut self) -> Self {
+        self.1 = Variant::Background;
+        self
+    }
+    pub(crate) fn span(mut self, spacing: [bve_core::Meters; 2]) -> Self {
+        self.1 = Variant::Span(spacing.map(|d| d.0.to_bits()));
+        self
+    }
+}
 
 impl AssetKey {
     /// Creates a normalized key for `path`.
     #[must_use]
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self(Arc::new(normalize_fs_path(&path.into())))
+        Self(Arc::new(normalize_fs_path(&path.into())), Variant::Original)
     }
 
     /// Returns the normalized path.
@@ -193,6 +223,8 @@ impl CpuSubMesh {
 pub struct AssetPart {
     /// Native left-handed transform within the asset's root frame.
     pub local: DMat4,
+    /// Animated texture offset, evaluated in native precision.
+    pub uv_shift: [f64; 2],
     /// Mesh file that produced this part (e.g. an animated state).
     pub source_path: PathBuf,
     /// Human-readable state/include trace.
@@ -493,7 +525,7 @@ fn lock_claims(claims: &Mutex<HashSet<TextureKey>>) -> MutexGuard<'_, HashSet<Te
     }
 }
 
-/// Loads one asset (mesh, OBJ, or zero-state `.animated` assembly).
+/// Loads one asset (mesh, OBJ, or preview `.animated` assembly).
 ///
 /// This is the public worker entry point; it is deterministic and never
 /// panics for malformed content (errors become `Err(String)`).
@@ -529,6 +561,13 @@ fn load_asset_inner(
     let mut animated = false;
 
     match extension.as_str() {
+        _ if key.1 == Variant::Background => {
+            let image = load_texture_with_key(path, None).map_err(|e| e.to_string())?;
+            textures.push(DecodedTexture {
+                key: TextureKey::new(path, None),
+                image: Ok(image),
+            });
+        }
         "animated" => {
             animated = true;
             let assembly = assemble_animated(path, context)?;
@@ -546,7 +585,7 @@ fn load_asset_inner(
                     ));
                     continue;
                 }
-                let mesh = match read_mesh_for_path(&part.mesh_path) {
+                let mut mesh = match read_mesh_for_path(&part.mesh_path) {
                     Ok(mesh) => mesh,
                     Err(error) => {
                         warnings.push(format!(
@@ -556,6 +595,7 @@ fn load_asset_inner(
                         continue;
                     }
                 };
+                prepare_variant(&mut mesh, &key.1);
                 let source_path = part.mesh_path.clone();
                 let mut submeshes = Vec::new();
                 for submesh in &mesh.submeshes {
@@ -573,7 +613,13 @@ fn load_asset_inner(
                 let mesh_bounds = mesh_bounds_to_aabb(&mesh);
                 let bounds = mesh_bounds.transformed(part.local_transform);
                 parts.push(AssetPart {
-                    local: part.local_transform,
+                    local: if key.1 == Variant::Mirror {
+                        let reflection = DMat4::from_scale(DVec3::new(-1., 1., 1.));
+                        reflection * part.local_transform * reflection
+                    } else {
+                        part.local_transform
+                    },
+                    uv_shift: part.uv_shift,
                     source_path,
                     label: part.label,
                     submeshes,
@@ -582,8 +628,9 @@ fn load_asset_inner(
             }
         }
         _ => {
-            let mesh =
+            let mut mesh =
                 read_mesh_for_path(path).map_err(|error| format!("{}: {error}", path.display()))?;
+            prepare_variant(&mut mesh, &key.1);
             let source_path = path.to_path_buf();
             let mut submeshes = Vec::new();
             for submesh in &mesh.submeshes {
@@ -601,6 +648,7 @@ fn load_asset_inner(
             let bounds = mesh_bounds_to_aabb(&mesh);
             parts.push(AssetPart {
                 local: DMat4::IDENTITY,
+                uv_shift: [0.; 2],
                 source_path,
                 label: path
                     .file_name()
@@ -640,6 +688,107 @@ fn load_asset_inner(
         stats,
         warnings,
     })
+}
+
+fn prepare_variant(mesh: &mut Mesh, variant: &Variant) {
+    match variant {
+        Variant::Mirror => {
+            for part in &mut mesh.submeshes {
+                for v in &mut part.vertices {
+                    v.position.x = -v.position.x;
+                    v.normal.x = -v.normal.x;
+                }
+                for face in &mut part.faces {
+                    face.indices.reverse();
+                }
+            }
+        }
+        Variant::Span(bits) => fit_span(mesh, bits.map(f64::from_bits)),
+        _ => {}
+    }
+    // Batch only within one mesh part. Never move geometry across animated
+    // object boundaries or merge order-dependent translucent layers.
+    let mut batches: Vec<SubMesh> = Vec::new();
+    for mut part in std::mem::take(&mut mesh.submeshes) {
+        let opaque = part.material.color[3] == 255 && part.material.blend_mode == BlendMode::Normal;
+        // Overlapping rail builders may alternate sleepers, aprons and
+        // steel. Only combine adjacent batches to preserve their draw order.
+        let first = if matches!(variant, Variant::Rail) {
+            batches.len().saturating_sub(1)
+        } else {
+            0
+        };
+        if let Some(dest) = batches[first..]
+            .iter_mut()
+            .find(|b| opaque && b.material == part.material && b.name == part.name)
+        {
+            let offset = dest.vertices.len() as u32;
+            for face in &mut part.faces {
+                for i in &mut face.indices {
+                    *i += offset;
+                }
+            }
+            dest.vertices.append(&mut part.vertices);
+            dest.faces.append(&mut part.faces);
+            dest.provenance.last_line = part.provenance.last_line;
+        } else {
+            batches.push(part);
+        }
+    }
+    mesh.submeshes = batches;
+}
+
+// StaticObject.TryGetReferenceCorners uses the authored reference quad
+// first. Only search the complete mesh if that quad has no usable width.
+// A bevel may put the two corners up to 10 cm apart along Z.
+fn reference_edges(points: &[DVec3]) -> Option<[[DVec3; 2]; 2]> {
+    const PLANE: f64 = 0.1;
+    let min = points.iter().map(|p| p.z).fold(f64::INFINITY, f64::min);
+    let max = points.iter().map(|p| p.z).fold(f64::NEG_INFINITY, f64::max);
+    if max - min <= 2. * PLANE {
+        return None;
+    }
+    let edge = |z: f64| {
+        let mut end = points.iter().copied().filter(|p| (p.z - z).abs() <= PLANE);
+        let first = end.next()?;
+        let (mut left, mut right) = (first, first);
+        for p in end {
+            if p.x < left.x {
+                left = p;
+            }
+            if p.x > right.x {
+                right = p;
+            }
+        }
+        (right.x - left.x > 0.001).then_some([left, right])
+    };
+    Some([edge(min)?, edge(max)?])
+}
+
+// StaticObject.TransformLeft/Right changes only X. The far edge keeps
+// the same inset from rail two as the face has from rail one.
+fn fit_span(mesh: &mut Mesh, [near, far]: [f64; 2]) {
+    let points: Vec<_> = mesh
+        .submeshes
+        .iter()
+        .flat_map(|s| s.vertices.iter().map(|v| v.position))
+        .collect();
+    let Some(quad) = points.get(..4) else { return };
+    let Some([start, end]) = reference_edges(quad).or_else(|| reference_edges(&points)) else {
+        return;
+    };
+    let side = usize::from(near < 0.);
+    let (a, b) = (start[side], end[side]);
+    for v in mesh.submeshes.iter_mut().flat_map(|s| &mut s.vertices) {
+        let t = ((v.position.z - a.z) / (b.z - a.z)).clamp(0., 1.);
+        let lerp = |x: f64, y: f64| x + t * (y - x);
+        let face = lerp(a.x, b.x);
+        let width = lerp(start[1 - side].x, end[1 - side].x) - face;
+        if width.abs() > 0.001 {
+            let back = lerp(near - a.x, far - b.x);
+            v.position.x = face + (v.position.x - face) / width * (back - face);
+        }
+    }
 }
 
 fn read_mesh_for_path(path: &Path) -> Result<Mesh, String> {

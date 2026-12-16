@@ -422,7 +422,7 @@ fn asset_declaration_errors_carry_file_and_line() -> TestResult {
         "Railway/Route/Bad/route.csv",
         b"With Structure\r\n.Rail(0)\r\n",
     )?;
-    let result = RouteDocument::load(&path);
+    let result = RouteDocument::load_strict(&path);
     match result {
         Err(CoreError::Syntax { path, line, .. }) => {
             assert_eq!(line, 2);

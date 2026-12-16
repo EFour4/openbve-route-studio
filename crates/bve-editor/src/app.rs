@@ -16,12 +16,26 @@ use eframe::wgpu;
 use glam::{DVec2, DVec3};
 
 use crate::asset::{AssetLibrary, AssetStream, LoaderEvent};
+use crate::browser::{route_file, Browser};
 use crate::camera::{
     free_fly_pose, move_free_fly, orbit_pose, track_follow_pose, CameraMode, CameraPose,
     FreeFlyState, OrbitState, TrackCameraState, TrackView, DEFAULT_FAR, DEFAULT_FOV_Y_RAD,
     DEFAULT_NEAR, MAX_PITCH_RAD,
 };
 use crate::headless;
+use crate::locale::{install_cjk, Locale};
+
+// Both branches are checked by format! at compile time.
+macro_rules! local {
+    ($lang:expr, $en:literal, $zh:literal $(, $arg:expr)* $(,)?) => {
+        if $lang == Locale::En {
+            format!($en $(, $arg)*)
+        } else {
+            format!($zh $(, $arg)*)
+        }
+    };
+}
+
 use crate::paths::LoadContext;
 use crate::picking::{hit_kind_label, PickIndex, PickResult};
 use crate::renderer::{
@@ -72,6 +86,7 @@ impl OutlinerTab {
 }
 
 struct LoadedRoute {
+    route_warnings: Vec<bve_core::RouteWarning>,
     scene: RouteScene,
     library: AssetLibrary,
 }
@@ -112,8 +127,8 @@ pub struct EditorApp {
     asset_events: usize,
     upload_budget_ms: f64,
 
-    open_dialog: bool,
-    path_input: String,
+    browser: Browser,
+    locale: Locale,
     last_error: Option<String>,
     route_load_ms: f64,
     scene_build_ms: f64,
@@ -136,6 +151,8 @@ impl EditorApp {
         wgpu_state: eframe::egui_wgpu::RenderState,
         initial_route: Option<PathBuf>,
     ) -> Self {
+        install_cjk(&cc.egui_ctx);
+        Locale::default().select(&cc.egui_ctx);
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
         let renderer = RouteRenderer::new(&wgpu_state.device, &wgpu_state.queue);
         let mut app = Self {
@@ -178,8 +195,8 @@ impl EditorApp {
             stream_elapsed_ms: None,
             asset_events: 0,
             upload_budget_ms: UPLOAD_BUDGET_MS,
-            open_dialog: initial_route.is_none(),
-            path_input: String::new(),
+            browser: Browser::new(),
+            locale: Locale::default(),
             last_error: None,
             route_load_ms: 0.0,
             scene_build_ms: 0.0,
@@ -196,9 +213,11 @@ impl EditorApp {
         if let Some(route) = initial_route {
             if let Err(error) = app.load_route(&route, false) {
                 app.last_error = Some(format!("{error:#}"));
-                app.path_input = route.display().to_string();
-                app.open_dialog = true;
+                app.browser.input = route.display().to_string();
+                app.browser.show();
             }
+        } else {
+            app.browser.show();
         }
         app
     }
@@ -241,9 +260,8 @@ impl EditorApp {
         self.route_load_ms = route_load_ms;
         self.scene_build_ms = scene_build_ms;
         self.route_path = Some(path.to_path_buf());
-        self.path_input = path.display().to_string();
+        self.browser.remember(path);
         self.last_error = None;
-        self.open_dialog = false;
         self.last_stats = FrameStats::default();
         self.cached_pose = None;
 
@@ -264,7 +282,11 @@ impl EditorApp {
             self.outliner_filter.clear();
             self.nearby_radius = NEARBY_DEFAULT_M;
         }
+        // Put actionable recoveries before unimplemented simulation commands.
+        let mut route_warnings = document.index().warnings.clone();
+        route_warnings.sort_by_key(|w| w.message.ends_with("preserved in CST"));
         self.route = Some(LoadedRoute {
+            route_warnings,
             scene,
             library: AssetLibrary::new(),
         });
@@ -589,6 +611,9 @@ impl EditorApp {
     ) {
         let alt = ui.input(|input| input.modifiers.alt);
         let shift = ui.input(|input| input.modifiers.shift);
+        if self.browser.open {
+            return;
+        }
         let wants_keyboard = ui.ctx().egui_wants_keyboard_input();
         let scroll = if response.hovered() {
             ui.input(|input| input.smooth_scroll_delta.y)
@@ -694,20 +719,33 @@ impl EditorApp {
         });
         let uploaded = self.renderer.uploaded_asset_count();
         let mode_before = self.mode;
+        let lang = self.locale;
         egui::Panel::top("bve-top-toolbar")
             .resizable(false)
             .show(ui, |ui| {
                 ui.add_space(3.0);
                 ui.horizontal_wrapped(|ui| {
-                    ui.strong("openBVE Route Studio");
-                    ui.label(egui::RichText::new("M3 viewport").small().weak());
+                    egui::ComboBox::from_id_salt("language")
+                        .selected_text(match lang {
+                            Locale::En => "🌐 English",
+                            Locale::ZhHantHk => "🌐 繁體中文",
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.locale, Locale::ZhHantHk, "繁體中文");
+                            ui.selectable_value(&mut self.locale, Locale::En, "English");
+                        });
+                    if self.locale != lang {
+                        self.locale.select(ui.ctx());
+                    }
+                    ui.strong(lang.tr("openBVE Route Studio"));
+                    ui.label(egui::RichText::new(lang.tr("M3 viewport")).small().weak());
                     ui.separator();
-                    if ui.button("📂 Open Route…").clicked() {
-                        self.open_dialog = true;
+                    if ui.button(lang.tr("Open Route…")).clicked() {
+                        self.browser.show();
                     }
                     let can_reload = self.route_path.is_some();
                     if ui
-                        .add_enabled(can_reload, egui::Button::new("⟳ Reload"))
+                        .add_enabled(can_reload, egui::Button::new(lang.tr("Reload")))
                         .clicked()
                     {
                         if let Some(path) = self.route_path.clone() {
@@ -717,10 +755,10 @@ impl EditorApp {
                         }
                     }
                     ui.separator();
-                    ui.label("Camera:");
-                    ui.selectable_value(&mut self.mode, CameraMode::TrackFollow, "Track-Follow");
-                    ui.selectable_value(&mut self.mode, CameraMode::FreeFly, "Free-Fly");
-                    ui.selectable_value(&mut self.mode, CameraMode::Orbit, "Orbit");
+                    ui.label(lang.tr("Camera:"));
+                    ui.selectable_value(&mut self.mode, CameraMode::TrackFollow, lang.tr("Track-Follow"));
+                    ui.selectable_value(&mut self.mode, CameraMode::FreeFly, lang.tr("Free-Fly"));
+                    ui.selectable_value(&mut self.mode, CameraMode::Orbit, lang.tr("Orbit"));
                     ui.separator();
                     if let Some((extent, stations, max_rail, queued, loaded, failed, _)) = &route_info
                     {
@@ -728,7 +766,7 @@ impl EditorApp {
                             .selected_jump
                             .and_then(|index| stations.get(index))
                             .map(|station| format!("{} @ {:.2} km", station.name, station.track_pos / 1000.0))
-                            .unwrap_or_else(|| "Jump to station…".to_owned());
+                            .unwrap_or_else(|| lang.tr("Jump to station…").to_owned());
                         let mut chosen: Option<usize> = None;
                         egui::ComboBox::from_id_salt("station-jump")
                             .selected_text(selected_text)
@@ -752,7 +790,11 @@ impl EditorApp {
                             self.jump_to_station(index);
                         }
                         ui.separator();
-                        ui.label(format!("TrackPos {:.3} km", self.track_pos / 1000.0));
+                        ui.label(local!(
+                            lang,
+                            "TrackPos {:.3} km",
+                            "里程 {:.3} km",
+                            self.track_pos / 1000.0));
                         ui.separator();
                         let (loaded_total, failed_total) = (*loaded, *failed);
                         let progress = if *queued == 0 {
@@ -761,11 +803,23 @@ impl EditorApp {
                             (uploaded as f32 / *queued as f32).clamp(0.0, 1.0)
                         };
                         let text = if self.streaming {
-                            format!("decoded {}/{} · uploaded {}/{}", loaded_total + failed_total, queued, uploaded, queued)
+                            local!(
+                                lang,
+                                "decoded {}/{} · uploaded {}/{}",
+                                "已解碼 {}/{} · 已上傳 {}/{}",
+                                loaded_total + failed_total, queued, uploaded, queued)
                         } else if uploaded < *queued {
-                            format!("uploading GPU {}/{}", uploaded, queued)
+                            local!(
+                                lang,
+                                "uploading GPU {}/{}",
+                                "上傳至 GPU {}/{}",
+                                uploaded, queued)
                         } else {
-                            format!("{} assets ready", queued)
+                            local!(
+                                lang,
+                                "{} assets ready",
+                                "{} 項資產已就緒",
+                                queued)
                         };
                         ui.add(
                             egui::ProgressBar::new(progress)
@@ -775,28 +829,12 @@ impl EditorApp {
                         if failed_total > 0 {
                             ui.colored_label(
                                 egui::Color32::from_rgb(255, 160, 90),
-                                format!("{failed_total} failed"),
+                                local!(lang, "{failed_total} failed", "{failed_total} 項失敗"),
                             );
                         }
-                        ui.separator();
-                        ui.label(format!(
-                            "FPS {:.0} · vis {} · draws {}",
-                            self.fps, self.last_stats.visible_instances, self.last_stats.draw_calls
-                        ))
-                        .on_hover_text(format!(
-                            "Last frame CPU {:.2} ms\nVisible placements {} + markers {}\nFrustum culled {}, distance culled {}, hidden layer {}, empty {}\nTriangles submitted {}",
-                            self.last_stats.total_ms,
-                            self.last_stats.visible_placements,
-                            self.last_stats.visible_procedural,
-                            self.last_stats.frustum_culled,
-                            self.last_stats.distance_culled,
-                            self.last_stats.layer_hidden,
-                            self.last_stats.empty_culled,
-                            self.last_stats.triangles_submitted,
-                        ));
                         let _ = (extent, max_rail);
                     } else {
-                        ui.weak("No route loaded");
+                        ui.weak(lang.tr("No route loaded"));
                     }
                 });
                 ui.horizontal_wrapped(|ui| {
@@ -808,7 +846,7 @@ impl EditorApp {
                             let mut km = self.track_pos / 1000.0;
                             let response = ui.add(
                                 egui::Slider::new(&mut km, 0.0..=(*extent / 1000.0).max(0.001))
-                                    .text("TrackPos (km)")
+                                    .text(lang.tr("TrackPos (km)"))
                                     .fixed_decimals(3),
                             );
                             if response.changed() {
@@ -816,7 +854,7 @@ impl EditorApp {
                                 self.reference_track_pos = self.track_pos;
                             }
                             ui.separator();
-                            ui.label("Rail");
+                            ui.label(lang.tr("Rail"));
                             egui::ComboBox::from_id_salt("track-rail")
                                 .selected_text(format!("{}", self.track_rail))
                                 .width(52.0)
@@ -835,31 +873,35 @@ impl EditorApp {
                                     }
                                 });
                             ui.separator();
-                            ui.selectable_value(&mut self.track_view, TrackView::Cab, "Cab");
-                            ui.selectable_value(&mut self.track_view, TrackView::Chase, "Chase");
+                            ui.selectable_value(&mut self.track_view, TrackView::Cab, lang.tr("Cab"));
+                            ui.selectable_value(&mut self.track_view, TrackView::Chase, lang.tr("Chase"));
                             ui.separator();
                         } else if mode == CameraMode::FreeFly {
-                            ui.label(format!(
+                            ui.label(local!(
+                                lang,
                                 "Fly speed {:.0} m/s (wheel, Shift ×4)",
+                                "飛行速度 {:.0} m/s（滾輪，Shift ×4）",
                                 self.fly_speed
                             ));
                             ui.separator();
-                            ui.small("WASD move · Q/E down/up · right-drag look");
+                            ui.small(lang.tr("WASD move · Q/E down/up · right-drag look"));
                             ui.separator();
                         } else {
-                            ui.label(format!(
+                            ui.label(local!(
+                                lang,
                                 "Orbit target ({:.1}, {:.1}, {:.1}) · {:.1} m",
+                                "環繞目標 ({:.1}, {:.1}, {:.1}) · {:.1} m",
                                 self.orbit.target.x,
                                 self.orbit.target.y,
                                 self.orbit.target.z,
                                 self.orbit.distance
                             ));
                             ui.separator();
-                            ui.small("Alt+left drag orbit · wheel zoom · F frame selected");
+                            ui.small(lang.tr("Alt+left drag orbit · wheel zoom · F frame selected"));
                             ui.separator();
                         }
                     }
-                    ui.label("Draw distance");
+                    ui.label(lang.tr("Draw distance"));
                     ui.add(
                         egui::Slider::new(
                             &mut self.settings.draw_distance_m,
@@ -872,21 +914,61 @@ impl EditorApp {
                     ui.separator();
                     for layer in Layer::ALL {
                         let mut visible = self.settings.visibility.layers.is_visible(layer);
-                        ui.checkbox(&mut visible, layer.label());
+                        ui.checkbox(&mut visible, lang.tr(layer.label()));
                         self.set_layer_visible(layer, visible);
                     }
                     ui.separator();
-                    ui.checkbox(&mut self.settings.visibility.show_grid, "Grid");
+                    ui.checkbox(&mut self.settings.visibility.show_grid, lang.tr("Grid"));
                     ui.checkbox(
                         &mut self.settings.visibility.procedural_rails_overlay,
-                        "Procedural rails overlay",
+                        lang.tr("Procedural rails overlay"),
                     );
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(
+                        egui::Slider::new(&mut self.settings.exposure, 0.5..=2.5)
+                            .fixed_decimals(2)
+                            .suffix("×")
+                            .text(lang.tr("Brightness")),
+                    );
+                    if ui.small_button(lang.tr("Reset")).clicked() {
+                        self.settings.exposure = 1.0;
+                    }
+                    ui.toggle_value(&mut self.settings.fullbright, lang.tr("Fullbright"));
+                    ui.separator();
+                    ui.checkbox(&mut self.settings.sky, lang.tr("Sky"));
+                    ui.add_enabled_ui(self.settings.sky, |ui| {
+                        ui.checkbox(&mut self.settings.gradient_only, lang.tr("Gradient"));
+                    });
+                    ui.checkbox(&mut self.settings.alignment, lang.tr("Alignment"));
+                    if route_info.is_some() {
+                        ui.separator();
+                        ui.label(local!(
+                            lang,
+                            "FPS {:.0} · vis {} · draws {}",
+                            "FPS {:.0} · 可見 {} · 繪製 {} 次",
+                            self.fps, self.last_stats.visible_instances, self.last_stats.draw_calls
+                        ))
+                        .on_hover_text(local!(
+                            lang,
+                            "Last frame CPU {:.2} ms\nVisible placements {} + markers {}\nFrustum culled {}, distance culled {}, hidden layer {}, empty {}\nTriangles submitted {}",
+                            "上一幀 CPU {:.2} ms\n可見物件 {}、標記 {}\n視錐外 {}、超出距離 {}、隱藏圖層 {}、空白 {}\n已提交三角形 {}",
+                            self.last_stats.total_ms,
+                            self.last_stats.visible_placements,
+                            self.last_stats.visible_procedural,
+                            self.last_stats.frustum_culled,
+                            self.last_stats.distance_culled,
+                            self.last_stats.layer_hidden,
+                            self.last_stats.empty_culled,
+                            self.last_stats.triangles_submitted,
+                        ));
+                    }
                 });
                 if let Some(error) = self.last_error.clone() {
                     ui.horizontal(|ui| {
-                        ui.colored_label(egui::Color32::from_rgb(255, 150, 100), "Notice:");
+                        ui.colored_label(egui::Color32::from_rgb(255, 150, 100), lang.tr("Notice:"));
                         ui.label(&error);
-                        if ui.small_button("Dismiss").clicked() {
+                        if ui.small_button(lang.tr("Dismiss")).clicked() {
                             self.last_error = None;
                         }
                     });
@@ -918,7 +1000,11 @@ impl EditorApp {
             if needle.is_empty() {
                 return true;
             }
-            entity.label.to_lowercase().contains(&needle)
+            self.locale
+                .entity(&entity.label)
+                .to_lowercase()
+                .contains(&needle)
+                || entity.label.to_lowercase().contains(&needle)
                 || entity.provenance.raw.to_lowercase().contains(&needle)
                 || entity
                     .asset
@@ -944,7 +1030,7 @@ impl EditorApp {
                     if matches(entity) {
                         rows.push((
                             entity.id,
-                            entity.label.clone(),
+                            self.locale.entity(&entity.label),
                             tooltip(entity),
                             entity.track_pos,
                         ));
@@ -956,7 +1042,7 @@ impl EditorApp {
                     if matches(entity) {
                         rows.push((
                             entity.id,
-                            entity.label.clone(),
+                            self.locale.entity(&entity.label),
                             tooltip(entity),
                             entity.track_pos,
                         ));
@@ -970,7 +1056,7 @@ impl EditorApp {
                     if matches(entity) {
                         rows.push((
                             entity.id,
-                            entity.label.clone(),
+                            self.locale.entity(&entity.label),
                             tooltip(entity),
                             entity.track_pos,
                         ));
@@ -982,7 +1068,7 @@ impl EditorApp {
                     if matches(entity) {
                         rows.push((
                             entity.id,
-                            entity.label.clone(),
+                            self.locale.entity(&entity.label),
                             tooltip(entity),
                             entity.track_pos,
                         ));
@@ -1004,7 +1090,12 @@ impl EditorApp {
                     }
                     let distance = (entity.track_pos - reference).abs();
                     if distance <= self.nearby_radius && matches(entity) {
-                        rows.push((entity.id, entity.label.clone(), tooltip(entity), distance));
+                        rows.push((
+                            entity.id,
+                            self.locale.entity(&entity.label),
+                            tooltip(entity),
+                            distance,
+                        ));
                     }
                 }
                 rows.sort_by(|left, right| {
@@ -1025,40 +1116,48 @@ impl EditorApp {
     }
 
     fn draw_outliner(&mut self, ui: &mut egui::Ui) {
+        let lang = Locale::current(ui);
         egui::Panel::left("bve-outliner")
             .resizable(true)
             .default_size(275.0)
             .size_range(220.0..=420.0)
             .show(ui, |ui| {
                 ui.add_space(4.0);
-                ui.heading("Route Outliner");
+                ui.heading(lang.tr("Route Outliner"));
                 ui.add(
                     egui::TextEdit::singleline(&mut self.outliner_filter)
-                        .hint_text("Filter label, raw command, asset path…")
+                        .hint_text(lang.tr("Filter label, raw command, asset path…"))
                         .desired_width(f32::INFINITY),
                 );
                 ui.horizontal_wrapped(|ui| {
                     for tab in OutlinerTab::ALL {
-                        ui.selectable_value(&mut self.outliner_tab, tab, tab.label());
+                        ui.selectable_value(&mut self.outliner_tab, tab, lang.tr(tab.label()));
                     }
                 });
                 if self.outliner_tab == OutlinerTab::Nearby {
                     ui.horizontal(|ui| {
-                        ui.label("Radius");
+                        ui.label(lang.tr("Radius"));
                         ui.add(
                             egui::Slider::new(&mut self.nearby_radius, 25.0..=2000.0)
                                 .suffix(" m")
                                 .fixed_decimals(0),
                         );
                     });
-                    ui.small(format!(
+                    ui.small(local!(
+                        lang,
                         "Around TrackPos {:.3} km (last Track-Follow position)",
+                        "里程 {:.3} km 附近（上次跟隨位置）",
                         self.reference_track_pos / 1000.0
                     ));
                 }
                 let rows = self.outliner_rows();
                 ui.separator();
-                ui.small(format!("{} item(s) · click to select", rows.len()));
+                ui.small(local!(
+                    lang,
+                    "{} item(s) · click to select",
+                    "共 {} 項 · 按一下選取",
+                    rows.len()
+                ));
                 let mut clicked: Option<EntityId> = None;
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
@@ -1090,21 +1189,22 @@ impl EditorApp {
     }
 
     fn draw_inspector(&mut self, ui: &mut egui::Ui) {
+        let lang = Locale::current(ui);
         egui::Panel::right("bve-inspector")
             .resizable(true)
             .default_size(380.0)
             .size_range(300.0..=560.0)
             .show(ui, |ui| {
                 ui.add_space(4.0);
-                ui.heading("Inspector");
+                ui.heading(lang.tr("Inspector"));
                 ui.label(
-                    egui::RichText::new("READ-ONLY · domain + lossless CST provenance")
+                    egui::RichText::new(lang.tr("READ-ONLY · domain + lossless CST provenance"))
                         .small()
                         .weak(),
                 );
                 ui.separator();
                 let Some(route) = self.route.as_ref() else {
-                    ui.label("Open a route to inspect its stations, sections, signals, beacons and placed objects.");
+                    ui.label(lang.tr("Open a route to inspect its stations, sections, signals, beacons and placed objects."));
                     return;
                 };
                 if let Some(selected) = self.selected {
@@ -1134,7 +1234,7 @@ impl EditorApp {
                             self.pick_build_ms,
                         );
                     } else {
-                        ui.label("Selected entity no longer exists.");
+                        ui.label(lang.tr("Selected entity no longer exists."));
                     }
                 } else {
                     route_summary(ui, route, self);
@@ -1148,6 +1248,7 @@ impl EditorApp {
         frame: &mut eframe::Frame,
         pending_drop: &mut Option<PathBuf>,
     ) {
+        let lang = Locale::current(ui);
         let _ = frame;
         let ppp = ui.ctx().pixels_per_point();
         let viewport_rect = ui.available_rect_before_wrap();
@@ -1162,7 +1263,14 @@ impl EditorApp {
         if recreated || self.texture_id.is_none() {
             let generation = self.renderer.target_generation();
             if let Some(target) = self.renderer.target() {
-                let view = target.color_view().clone();
+                // egui samples gamma bytes. A second sRGB decode here darkens the viewport.
+                let view =
+                    target
+                        .color_texture()
+                        .create_view(&eframe::wgpu::TextureViewDescriptor {
+                            format: Some(eframe::wgpu::TextureFormat::Rgba8Unorm),
+                            ..Default::default()
+                        });
                 let mut renderer = self.wgpu_state.renderer.write();
                 if let Some(id) = self.texture_id {
                     renderer.update_egui_texture_from_wgpu_texture(
@@ -1188,7 +1296,11 @@ impl EditorApp {
             painter.text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
-                "Open a .csv route to begin\n\nFile Open (toolbar) or drop a route.csv onto this window.\nThe full-route alignment, stations, sections and beacons\nappear immediately while meshes stream in the background.",
+                if lang == Locale::En {
+                    "Open a CSV or RW route, or drop it here."
+                } else {
+                    "請開啟 CSV 或 RW 路線，或將檔案拖放至此。"
+                },
                 egui::FontId::proportional(17.0),
                 egui::Color32::from_gray(215),
             );
@@ -1198,7 +1310,7 @@ impl EditorApp {
         // Camera pose for this frame (before input) is used for picking; after
         // input we recompute it so the rendered image responds immediately.
         let Some(pose_before) = self.current_pose() else {
-            ui.centered_and_justified(|ui| ui.label("No camera pose available."));
+            ui.centered_and_justified(|ui| ui.label(lang.tr("No camera pose available.")));
             return;
         };
         self.cached_pose = Some(pose_before);
@@ -1239,13 +1351,13 @@ impl EditorApp {
             );
             let hud = match self.mode {
                 CameraMode::TrackFollow => {
-                    "Track-Follow · drag slider / Station Jump · click 3D objects to inspect · F frame selection"
+                    lang.tr("Track-Follow · drag slider / Station Jump · click 3D objects to inspect · F frame selection")
                 }
                 CameraMode::FreeFly => {
-                    "Free-Fly · WASD move · Q/E down/up · right-drag look · wheel / Shift speed (5–500 m/s)"
+                    lang.tr("Free-Fly · WASD move · Q/E down/up · right-drag look · wheel / Shift speed (5–500 m/s)")
                 }
                 CameraMode::Orbit => {
-                    "Orbit · Alt+left drag rotate · wheel zoom · click object to re-target · F frame selection"
+                    lang.tr("Orbit · Alt+left drag rotate · wheel zoom · click object to re-target · F frame selection")
                 }
             };
             painter.text(
@@ -1260,13 +1372,17 @@ impl EditorApp {
                     .route
                     .as_ref()
                     .and_then(|route| route.scene.entity(selected))
-                    .map(|entity| entity.label.clone())
+                    .map(|entity| self.locale.entity(&entity.label))
                     .unwrap_or_default();
                 if !label.is_empty() {
                     painter.text(
                         egui::pos2(rect.left() + 10.0, rect.bottom() - 8.0),
                         egui::Align2::LEFT_BOTTOM,
-                        format!("Selected: {label}  (yellow wireframe AABB)"),
+                        local!(
+                            lang,
+                            "Selected: {label}  (yellow wireframe AABB)",
+                            "已選取 {label}（黃色包圍盒）"
+                        ),
                         egui::FontId::monospace(11.0),
                         egui::Color32::from_rgb(255, 230, 120),
                     );
@@ -1280,58 +1396,13 @@ impl EditorApp {
     }
 
     fn draw_open_dialog(&mut self, ctx: &egui::Context) {
-        if !self.open_dialog {
-            return;
-        }
-        let mut open = self.open_dialog;
-        let mut path = self.path_input.clone();
-        let mut action = false;
-        let error = self.last_error.clone();
-        egui::Window::new("Open Route")
-            .collapsible(false)
-            .resizable(false)
-            .default_width(620.0)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .open(&mut open)
-            .show(ctx, |ui| {
-                ui.label("Paste a route .csv path (UTF-8, Big5-HKSCS or Shift-JIS). Includes, legacy encodings and assets resolve relative to it.");
-                ui.add_space(6.0);
-                let response = ui.add(
-                    egui::TextEdit::singleline(&mut path)
-                        .hint_text(r"F:\...\Route\your_route.csv")
-                        .desired_width(f32::INFINITY),
-                );
-                if response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
-                    action = true;
-                }
-                if let Some(error) = &error {
-                    ui.add_space(4.0);
-                    ui.colored_label(egui::Color32::from_rgb(255, 160, 110), error);
-                }
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if ui.button("Open this route").clicked() {
-                        action = true;
-                    }
-                    if ui.button("Cancel").clicked() {
-                        self.open_dialog = false;
-                    }
-                    ui.small("You can also drop a .csv file onto the window.");
-                });
-                ui.add_space(2.0);
-                ui.small("Tip: the supplied MTR East Rail Line route has 15 stations and 2,275 referenced mesh/animated assets; opening it shows the full-route alignment and markers immediately while assets stream in.");
-            });
-        if action && !path.trim().is_empty() {
-            let path_buf = PathBuf::from(path.trim().trim_matches('"'));
-            self.path_input = path_buf.display().to_string();
-            if let Err(error) = self.load_route(&path_buf, false) {
+        if let Some(path) = self
+            .browser
+            .draw(ctx, self.locale, self.last_error.as_deref())
+        {
+            if let Err(error) = self.load_route(&path, false) {
                 self.last_error = Some(format!("{error:#}"));
-                self.open_dialog = true;
             }
-        } else if !open {
-            self.open_dialog = false;
-        } else if action {
-            self.last_error = Some("Enter a route .csv path first.".to_owned());
         }
     }
 }
@@ -1349,10 +1420,7 @@ impl eframe::App for EditorApp {
         let dropped = ctx.input(|input| input.raw.dropped_files.clone());
         for file in dropped {
             if let Some(path) = file.path {
-                if path
-                    .extension()
-                    .is_some_and(|extension| extension.eq_ignore_ascii_case("csv"))
-                {
+                if route_file(&path) {
                     pending_drop = Some(path);
                     break;
                 }
@@ -1401,7 +1469,7 @@ fn free_from_pose(pose: &CameraPose) -> FreeFlyState {
 }
 
 fn kv(ui: &mut egui::Ui, key: &str, value: impl Into<String>) {
-    ui.label(egui::RichText::new(key).weak());
+    ui.label(egui::RichText::new(Locale::current(ui).tr(key)).weak());
     ui.add(
         egui::Label::new(egui::RichText::new(value.into()).monospace())
             .wrap()
@@ -1421,23 +1489,32 @@ fn raw_command(ui: &mut egui::Ui, raw: &str) {
     );
 }
 
-fn pose_string(pose: Option<crate::scene::PoseDisplay>) -> Option<String> {
+fn pose_string(lang: Locale, pose: Option<crate::scene::PoseDisplay>) -> Option<String> {
     pose.map(|pose| {
-        format!(
+        local!(
+            lang,
             "X {:.3}  Y {:.3}  Yaw {:.3}°  Pitch {:.3}°  Roll {:.3}°",
-            pose.x, pose.y, pose.yaw, pose.pitch, pose.roll
+            "X {:.3}  Y {:.3}  偏航 {:.3}°  俯仰 {:.3}°  翻滾 {:.3}°",
+            pose.x,
+            pose.y,
+            pose.yaw,
+            pose.pitch,
+            pose.roll
         )
     })
 }
 
 fn beacon_lines(ui: &mut egui::Ui, beacon: &BeaconInfo) {
+    let lang = Locale::current(ui);
     let type_hex = format!("0x{:08x}", beacon.beacon_type as u32);
     let section = match (beacon.resolved_section, beacon.linked_section) {
         (Some(resolved), Some(linked)) if resolved == linked => {
             format!("#{resolved}")
         }
-        (resolved, linked) => format!(
+        (resolved, linked) => local!(
+            lang,
             "resolved {}, linked {}",
+            "解析為 {}，連接至 {}",
             resolved
                 .map(|value| format!("#{value}"))
                 .unwrap_or_else(|| "—".to_owned()),
@@ -1454,9 +1531,12 @@ fn beacon_lines(ui: &mut egui::Ui, beacon: &BeaconInfo) {
     kv(
         ui,
         "Beacon.Section",
-        format!(
+        local!(
+            lang,
             "offset {} · anchor #{} · {section}",
-            beacon.section_offset, beacon.section_anchor
+            "偏移 {} · 基準 #{} · {section}",
+            beacon.section_offset,
+            beacon.section_anchor
         ),
     );
     kv(
@@ -1468,12 +1548,15 @@ fn beacon_lines(ui: &mut egui::Ui, beacon: &BeaconInfo) {
 }
 
 fn section_lines(ui: &mut egui::Ui, section: &SectionInfo) {
+    let lang = Locale::current(ui);
     kv(ui, "Section.Index", section.block_index.to_string());
     kv(
         ui,
         "Section.Aspects",
-        format!(
+        local!(
+            lang,
             "{} aspect(s): {}",
+            "{} 種信號顯示 · {}",
             section.aspects.len(),
             section
                 .aspects
@@ -1504,13 +1587,16 @@ fn asset_lines(
     failure: Option<&str>,
     loaded: bool,
 ) {
+    let lang = Locale::current(ui);
     kv(ui, "Asset.Declared", asset.declared.clone());
     kv(ui, "Asset.Resolved", asset.display_path());
     kv(
         ui,
         "Asset.Exists",
-        format!(
+        local!(
+            lang,
             "{} · table {} · index {}",
+            "{} · 資產表 {} · 編號 {}",
             asset.exists,
             asset.table.as_deref().unwrap_or("—"),
             asset
@@ -1523,28 +1609,43 @@ fn asset_lines(
         kv(
             ui,
             "Mesh counts",
-            format!(
+            local!(
+                lang,
                 "{} vertices · {} triangles · {} submeshes · {} parts{}",
+                "{} 頂點 · {} 三角形 · {} 子網格 · {} 組件{}",
                 stats.vertices,
                 stats.triangles,
                 stats.submeshes,
                 stats.parts,
-                if stats.animated { " · animated" } else { "" }
+                if stats.animated {
+                    lang.tr(" · animated")
+                } else {
+                    ""
+                }
             ),
         );
         kv(
             ui,
             "Mesh load",
-            format!("loaded · {} warning(s)", stats.warnings),
+            local!(
+                lang,
+                "loaded · {} warning(s)",
+                "已載入 · {} 項警告",
+                stats.warnings
+            ),
         );
     } else if let Some(error) = failure {
-        kv(ui, "Mesh load", format!("FAILED: {error}"));
+        kv(
+            ui,
+            "Mesh load",
+            local!(lang, "FAILED: {error}", "失敗 · {error}"),
+        );
     } else if loaded {
-        kv(ui, "Mesh load", "loaded (empty geometry)");
+        kv(ui, "Mesh load", lang.tr("loaded (empty geometry)"));
     } else if asset.key.is_some() {
-        kv(ui, "Mesh load", "pending streaming / upload");
+        kv(ui, "Mesh load", lang.tr("pending streaming / upload"));
     } else {
-        kv(ui, "Mesh load", "unresolved (no asset file)");
+        kv(ui, "Mesh load", lang.tr("unresolved (no asset file)"));
     }
 }
 
@@ -1557,12 +1658,13 @@ fn inspector_entity(
     hit: Option<&PickResult>,
     pick_build_ms: f64,
 ) {
+    let lang = Locale::current(ui);
     ui.add_space(4.0);
     ui.horizontal_wrapped(|ui| {
-        ui.heading(&entity.label);
-        ui.label(egui::RichText::new(format!("· {}", entity.kind.label())).weak());
+        ui.heading(lang.entity(&entity.label));
+        ui.label(egui::RichText::new(format!("· {}", lang.tr(entity.kind.label()))).weak());
         ui.label(
-            egui::RichText::new(format!("entity #{}", entity.id))
+            egui::RichText::new(local!(lang, "entity #{}", "物件 #{}", entity.id))
                 .small()
                 .weak(),
         );
@@ -1595,8 +1697,8 @@ fn inspector_entity(
                     kv(
                         ui,
                         "Pose",
-                        pose_string(entity.pose)
-                            .unwrap_or_else(|| "— (not pose-placed)".to_owned()),
+                        pose_string(lang, entity.pose)
+                            .unwrap_or_else(|| lang.tr("— (not pose-placed)").to_owned()),
                     );
                     if let Some(beacon) = &entity.beacon {
                         beacon_lines(ui, beacon);
@@ -1610,15 +1712,17 @@ fn inspector_entity(
                     if let Some(asset) = &entity.asset {
                         asset_lines(ui, asset, stats, failure, asset_loaded);
                     } else {
-                        kv(ui, "Asset", "— (procedural marker)");
+                        kv(ui, "Asset", lang.tr("— (procedural marker)"));
                     }
                     if let Some(hit) = hit {
                         kv(
                             ui,
                             "Picked hit",
-                            format!(
+                            local!(
+                                lang,
                                 "{} · {:.3} m · ({:.2}, {:.2}, {:.2}) · {} · {} shapes / {:.1} ms",
-                                hit_kind_label(hit.hit_kind),
+                                "{} · {:.3} m · ({:.2}, {:.2}, {:.2}) · {} · {} 個形狀 / {:.1} ms",
+                                lang.tr(hit_kind_label(hit.hit_kind)),
                                 hit.distance,
                                 hit.point.x,
                                 hit.point.y,
@@ -1634,7 +1738,7 @@ fn inspector_entity(
                 });
             ui.add_space(6.0);
             ui.separator();
-            ui.strong("CST provenance");
+            ui.strong(lang.tr("CST provenance"));
             egui::Grid::new("bve-provenance-grid")
                 .num_columns(2)
                 .striped(true)
@@ -1652,34 +1756,66 @@ fn inspector_entity(
                     );
                     kv(ui, "Command", entity.provenance.canonical.clone());
                 });
-            ui.label(egui::RichText::new("Raw CST expression").weak());
+            ui.label(egui::RichText::new(lang.tr("Raw CST expression")).weak());
             raw_command(ui, &entity.provenance.raw);
             if !entity.details.is_empty() {
                 ui.add_space(6.0);
                 ui.separator();
-                ui.strong("Command details");
+                ui.strong(lang.tr("Command details"));
                 egui::Grid::new("bve-details-grid")
                     .num_columns(2)
                     .striped(true)
                     .spacing([10.0, 4.0])
                     .show(ui, |ui| {
                         for (key, value) in &entity.details {
-                            kv(ui, key, value.clone());
+                            kv(ui, key, lang.tr(value));
                         }
                     });
             }
         });
 }
 
+fn route_diagnostics(ui: &mut egui::Ui, lang: Locale, notes: &[bve_core::RouteWarning]) {
+    if notes.is_empty() {
+        return;
+    }
+    ui.label(local!(
+        lang,
+        "Route warnings ({})",
+        "路線警告（{}）",
+        notes.len()
+    ));
+    // Virtual rows keep large routes responsive. Hover for untruncated source details.
+    let height = ui.text_style_height(&egui::TextStyle::Small);
+    egui::ScrollArea::vertical()
+        .id_salt("route-warnings")
+        .max_height(180.)
+        .show_rows(ui, height, notes.len(), |ui, rows| {
+            for w in &notes[rows] {
+                let file = w.file.file_name().unwrap_or_default().to_string_lossy();
+                let label = format!("{} · {} · {}:{}", w.command, w.message, file, w.line);
+                ui.add(egui::Label::new(egui::RichText::new(label).small()).truncate())
+                    .on_hover_text(format!(
+                        "{}:{}\n{}\n{}",
+                        w.file.display(),
+                        w.line,
+                        w.command,
+                        w.message
+                    ));
+            }
+        });
+}
+
 fn route_summary(ui: &mut egui::Ui, route: &LoadedRoute, app: &EditorApp) {
+    let lang = Locale::current(ui);
     let counts: &SceneCounts = &route.scene.counts;
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            ui.label("Nothing selected. Click any placed object, block structure, beacon, signal, section gate, stop or station marker in the 3D viewport, or pick an entry from the outliner.");
+            ui.label(lang.tr("Nothing selected. Click any placed object, block structure, beacon, signal, section gate, stop or station marker in the 3D viewport, or pick an entry from the outliner."));
             ui.add_space(6.0);
             ui.separator();
-            ui.strong("Route summary");
+            ui.strong(lang.tr("Route summary"));
             egui::Grid::new("bve-route-summary")
                 .num_columns(2)
                 .striped(true)
@@ -1690,8 +1826,10 @@ fn route_summary(ui: &mut egui::Ui, route: &LoadedRoute, app: &EditorApp) {
                     kv(
                         ui,
                         "Extent",
-                        format!(
+                        local!(
+                            lang,
                             "{:.3} km · block length {:.1} m · {} CST file(s)",
+                            "{:.3} km · 區塊長度 {:.1} m · {} 個語法樹檔案",
                             route.scene.extent / 1000.0,
                             route.scene.block_length,
                             route.scene.source_files
@@ -1700,8 +1838,10 @@ fn route_summary(ui: &mut egui::Ui, route: &LoadedRoute, app: &EditorApp) {
                     kv(
                         ui,
                         "Entities",
-                        format!(
+                        local!(
+                            lang,
                             "{} ({} placements · {} procedural instances · {} unique assets)",
+                            "{}（{} 個放置物件 · {} 個程序實例 · {} 項相異資產）",
                             counts.entities,
                             counts.placements,
                             counts.procedural_instances,
@@ -1711,11 +1851,15 @@ fn route_summary(ui: &mut egui::Ui, route: &LoadedRoute, app: &EditorApp) {
                     kv(
                         ui,
                         "Composition",
-                        format!(
-                            "{} rail · {} wall · {} dike · {} ground · {} freeobj\n{} beacon · {} SigF · {} section · {} stop · {} station",
+                        local!(
+                            lang,
+                            "{} rail · {} wall · {} dike · {} crack · {} pole\n{} ground · {} freeobj\n{} beacon · {} SigF · {} section · {} stop · {} station",
+                            "{} 軌道 · {} 牆身 · {} 路基 · {} 軌道間填補物 · {} 架空電纜支柱\n{} 地面 · {} 自由物件\n{} 應答器 · {} 自訂信號機 · {} 閉塞區間 · {} 停車位置 · {} 車站",
                             counts.rails,
                             counts.walls,
                             counts.dikes,
+                            counts.cracks,
+                            counts.poles,
                             counts.grounds,
                             counts.free_objects,
                             counts.beacons,
@@ -1728,8 +1872,10 @@ fn route_summary(ui: &mut egui::Ui, route: &LoadedRoute, app: &EditorApp) {
                     kv(
                         ui,
                         "Assets",
-                        format!(
+                        local!(
+                            lang,
                             "{} loaded · {} failed · {} triangles · {} GPU meshes · {} textures",
+                            "{} 已載入 · {} 失敗 · {} 三角形 · {} GPU 網格 · {} 紋理",
                             route.library.loaded_count(),
                             route.library.failed_count(),
                             route.library.total_triangles(),
@@ -1740,23 +1886,35 @@ fn route_summary(ui: &mut egui::Ui, route: &LoadedRoute, app: &EditorApp) {
                     kv(
                         ui,
                         "Startup",
-                        format!(
+                        local!(
+                            lang,
                             "route load {:.1} ms · scene plan {:.1} ms · first skeleton frame budget < 200 ms (release)",
+                            "載入路線 {:.1} ms · 建立場景 {:.1} ms · 首幀目標少於 200 ms",
                             app.route_load_ms, app.scene_build_ms
                         ),
                     );
                     kv(
                         ui,
                         "Camera",
-                        format!(
-                            "{:?} · FPS {:.0} · last frame CPU {:.2} ms",
-                            app.mode, app.fps, app.last_stats.total_ms
+                        local!(
+                            lang,
+                            "{} · FPS {:.0} · last frame CPU {:.2} ms",
+                            "{} · FPS {:.0} · 上一幀 CPU {:.2} ms",
+                            lang.tr(match app.mode {
+                                CameraMode::TrackFollow => "Track-Follow",
+                                CameraMode::FreeFly => "Free-Fly",
+                                CameraMode::Orbit => "Orbit",
+                            }),
+                            app.fps,
+                            app.last_stats.total_ms
                         ),
                     );
                 });
             if let Some(elapsed) = app.stream_elapsed_ms {
-                ui.small(format!(
+                ui.small(local!(
+                    lang,
                     "Background decode batch: {:.0} ms; progressive GPU upload budget {:.0} ms/frame.",
+                    "背景解碼 {:.0} ms，GPU 上傳每幀預算 {:.0} ms。",
                     elapsed, app.upload_budget_ms
                 ));
             }
@@ -1768,10 +1926,11 @@ fn route_summary(ui: &mut egui::Ui, route: &LoadedRoute, app: &EditorApp) {
                 .map(|(key, error)| format!("{}: {error}", key.path().display()))
                 .collect();
             let warnings: Vec<String> = route.library.warnings().take(6).cloned().collect();
-            if !failed.is_empty() || !warnings.is_empty() {
+            if !failed.is_empty() || !warnings.is_empty() || !route.route_warnings.is_empty() {
                 ui.add_space(6.0);
                 ui.separator();
-                ui.strong("Decoder diagnostics");
+                ui.strong(lang.tr("Decoder diagnostics"));
+                route_diagnostics(ui,lang,&route.route_warnings);
                 for line in failed {
                     ui.colored_label(egui::Color32::from_rgb(255, 160, 110), line);
                 }
@@ -1781,22 +1940,38 @@ fn route_summary(ui: &mut egui::Ui, route: &LoadedRoute, app: &EditorApp) {
             }
             ui.add_space(8.0);
             ui.separator();
-            ui.strong("Controls");
-            ui.label("Track-Follow: TrackPos slider, Rail selector, Cab/Chase, Station Jump dropdown.\nFree-Fly: W/A/S/D + Q/E, right-mouse look, wheel or Shift speed (5–500 m/s).\nOrbit: select an object/marker, press F (or Alt+left drag) to orbit; wheel zooms.\nPicking: left-click the 3D viewport for a two-level f64 BVH + triangle hit.\nLayers: toolbar checkboxes hide/show Rails, FreeObjs, Walls/Forms, Beacons, Signals/Sections, Stations, Grid and the procedural rail overlay.");
+            ui.strong(lang.tr("Controls"));
+            ui.label(if lang == Locale::En {
+                "Track-Follow uses the distance slider and station list.\nFree-Fly uses WASD, Q/E and right-drag. Scroll to adjust speed.\nOrbit with Alt and left-drag. Scroll to zoom.\nClick to inspect. Press F to frame the selection."
+            } else {
+                "軌道跟隨可用里程滑桿及車站清單定位。\n自由飛行使用 WASD 和 Q/E 移動，按住右鍵環視，滾輪調速。\n環繞時按住 Alt 及左鍵拖曳，滾輪縮放。\n點選物件檢視屬性，按 F 聚焦。"
+            });
         });
 }
 
 /// Launches the native editor window. `route` is optionally loaded at startup.
 pub fn run_gui(route: Option<PathBuf>) -> Result<()> {
-    let native_options = eframe::NativeOptions {
+    let mut native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1480.0, 920.0])
             .with_min_inner_size([1080.0, 680.0])
-            .with_title("openBVE 3D Route & Asset Studio — Milestone 3"),
+            .with_title("openBVE 3D 路線及資產工作室"),
         ..eframe::NativeOptions::default()
     };
+    // Some panoramic skies exceed wgpu's 8192 default.
+    if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) =
+        &mut native_options.wgpu_options.wgpu_setup
+    {
+        let original = setup.device_descriptor.clone();
+        setup.device_descriptor = std::sync::Arc::new(move |adapter| {
+            let mut desc = original(adapter);
+            desc.required_limits.max_texture_dimension_2d =
+                adapter.limits().max_texture_dimension_2d;
+            desc
+        });
+    }
     let result = eframe::run_native(
-        "openBVE 3D Route & Asset Studio — Milestone 3",
+        "openBVE 3D 路線及資產工作室",
         native_options,
         Box::new(move |cc| {
             let wgpu_state = cc

@@ -274,14 +274,8 @@ pub fn load_texture_with_key(path: &Path, key: Option<ColorKey>) -> Result<Textu
         path: path.to_path_buf(),
         source,
     };
-    let reader = ImageReader::open(path)
-        .map_err(io_error)?
-        .with_guessed_format()
-        .map_err(io_error)?;
-    let decoded = reader.decode().map_err(|error| FormatError::Texture {
-        path: path.to_path_buf(),
-        message: format!("failed to decode image: {error}"),
-    })?;
+    let bytes = std::fs::read(path).map_err(io_error)?;
+    let decoded = decode_image(&bytes, path)?;
     texture_from_dynamic(decoded, key, path)
 }
 
@@ -322,10 +316,7 @@ pub fn load_texture_with_transparent(
 /// [`load_texture_with_key`] to obtain path-qualified diagnostics.
 pub fn decode_texture(bytes: &[u8], key: Option<ColorKey>) -> Result<TextureImage> {
     let path = Path::new(IN_MEMORY_PATH);
-    let decoded = image::load_from_memory(bytes).map_err(|error| FormatError::Texture {
-        path: path.to_path_buf(),
-        message: format!("failed to decode image: {error}"),
-    })?;
+    let decoded = decode_image(bytes, path)?;
     texture_from_dynamic(decoded, key, path)
 }
 
@@ -385,4 +376,74 @@ fn checked_pixel_count(width: u32, height: u32) -> Option<usize> {
 /// Returns the number of RGBA bytes needed for `width x height`, if addressable.
 fn checked_rgba_len(width: u32, height: u32) -> Option<usize> {
     checked_pixel_count(width, height)?.checked_mul(4)
+}
+
+fn decode_image(bytes: &[u8], path: &Path) -> Result<DynamicImage> {
+    let mut reader = ImageReader::new(std::io::Cursor::new(bytes));
+    if let Ok(format) = image::ImageFormat::from_path(path) {
+        reader.set_format(format);
+    }
+    let reader = reader
+        .with_guessed_format()
+        .map_err(|source| FormatError::Io {
+            path: path.to_owned(),
+            source,
+        })?;
+    reader.decode().or_else(|error| {
+        if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            if let Some(image) = recover_png(bytes) {
+                return Ok(image);
+            }
+        }
+        Err(FormatError::Texture {
+            path: path.to_owned(),
+            message: format!("failed to decode image: {error}"),
+        })
+    })
+}
+
+// Legacy authoring tools sometimes emitted invalid IDAT checksums. Retain
+// decoder limits, require a complete frame and apply colour keys afterwards.
+fn recover_png(bytes: &[u8]) -> Option<DynamicImage> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.ignore_checksums(true);
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    let mut reader = decoder.read_info().ok()?;
+    let size = reader.output_buffer_size()?;
+    if size > 256 * 1024 * 1024 {
+        return None;
+    }
+    let mut data = vec![0; size];
+    let frame = reader.next_frame(&mut data).ok()?;
+    data.truncate(frame.buffer_size());
+    let (w, h) = (frame.width, frame.height);
+    Some(match frame.color_type {
+        png::ColorType::Rgb => DynamicImage::ImageRgb8(image::RgbImage::from_raw(w, h, data)?),
+        png::ColorType::Rgba => DynamicImage::ImageRgba8(image::RgbaImage::from_raw(w, h, data)?),
+        png::ColorType::Grayscale => {
+            DynamicImage::ImageLuma8(image::GrayImage::from_raw(w, h, data)?)
+        }
+        png::ColorType::GrayscaleAlpha => {
+            DynamicImage::ImageLumaA8(image::GrayAlphaImage::from_raw(w, h, data)?)
+        }
+        png::ColorType::Indexed => return None,
+    })
+}
+
+#[test]
+fn recovers_idat_crc_before_exact_keying() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    image::RgbImage::from_fn(2, 1, |x, _| image::Rgb([x as u8, 2, 3]))
+        .write_to(&mut bytes, image::ImageFormat::Png)?;
+    let mut data = bytes.into_inner();
+    let id = data
+        .windows(4)
+        .position(|w| w == b"IDAT")
+        .ok_or("missing IDAT")?;
+    let length = u32::from_be_bytes(data[id - 4..id].try_into()?) as usize;
+    data[id + 4 + length] ^= 1;
+    assert!(image::load_from_memory(&data).is_err());
+    let image = decode_texture(&data, Some(ColorKey::new(0, 2, 3)))?;
+    assert_eq!(image.rgba, [0, 2, 3, 0, 1, 2, 3, 255]);
+    Ok(())
 }

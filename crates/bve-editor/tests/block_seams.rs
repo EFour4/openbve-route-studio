@@ -45,8 +45,8 @@ fn curved_pitched_and_diverging_blocks_meet_at_nominal_mesh_end() -> Result<()> 
 .Rail(0) span.csv
 .WallL(0) span.csv
 .DikeR(0) span.csv
-.FormR(1) span.csv
-.RoofR(1) span.csv
+.FormL(1) span.csv
+.RoofL(1) span.csv
 .CrackL(1) span.csv
 .Ground(0) span.csv
 .FreeObj(1) span.csv
@@ -154,17 +154,26 @@ With Track
             assert!((sample.offset.x.0 - 4.25).abs() < 1e-12);
             assert!((sample.offset.y.0 - 0.6).abs() < 1e-12);
         }
-        assert!(world.w_axis.truncate().distance(sample.world_position) < 1e-9);
+
         // Independent intrinsic yaw, nose-up pitch and clockwise roll.
         let (sy, cy) = 30_f64.to_radians().sin_cos();
         let (sp, cp) = 20_f64.to_radians().sin_cos();
         let (sr, cr) = 10_f64.to_radians().sin_cos();
         let forward = DVec3::new(sy * cp, sp, cy * cp);
         let side = DVec3::new(cy, 0.0, -sy);
-        let z = placement(&scene, EntityKind::Rail, rail, 0.0)?
-            .z_axis
-            .truncate()
-            .normalize();
+        let z = if rail == 0 {
+            DVec3::new((0.5 * theta).sin(), 0.03, (0.5 * theta).cos()).normalize()
+        } else {
+            placement(&scene, EntityKind::Rail, rail, 0.0)?
+                .z_axis
+                .truncate()
+                .normalize()
+        };
+        let start = placement(&scene, EntityKind::Rail, rail, 0.)?
+            .w_axis
+            .truncate();
+        assert!(world.w_axis.truncate().distance(start + z * 12.5) < 1e-9);
+        assert!(world.w_axis.truncate().distance(sample.world_position) > 0.1);
         let x = DVec3::Y.cross(z).normalize();
         let basis = DMat3::from_cols(x, z.cross(x), z);
         assert!(world.z_axis.truncate().distance(basis * forward) < 1e-10);
@@ -237,19 +246,49 @@ fn east_rail_scene_joints() -> Result<()> {
         }
         eprintln!("{start}..{end} rails {rails:?}, max joint error {max:e} m");
     }
-    let platform = placement(&scene, EntityKind::FreeObj, 0, 4450.0)?;
-    assert!(
-        platform.x_axis.y.abs() < 1e-12,
-        "platform must stay upright"
-    );
-    let rail = placement(&scene, EntityKind::Rail, 0, 4450.0)?;
-    assert!(
-        platform
-            .z_axis
-            .truncate()
-            .distance(rail.z_axis.truncate().normalize())
-            < 1e-10
-    );
+    // LOW's 541..555 and UNI's 641..655 are consecutive whole-block
+    // modules. Select by structure ID so a sign cannot satisfy the check.
+    for (start, id) in [(4275, 541), (22600, 641)] {
+        let mut chain = Vec::new();
+        for i in 0..15 {
+            let pos = f64::from(start + i * 25);
+            let module = scene
+                .placements
+                .iter()
+                .find(|p| {
+                    let e = &scene.entities[p.entity];
+                    e.kind == EntityKind::FreeObj
+                        && e.rail == 0
+                        && e.track_pos == pos
+                        && e.asset.as_ref().and_then(|a| a.index) == Some(id + i)
+                })
+                .with_context(|| format!("platform {pos}"))?;
+            chain.push(module.world);
+        }
+        check_platform(&chain);
+    }
+    // Rail 7 reaches grade at 7425. No right-hand dike spans the trough.
+    for (pos, y) in [
+        (7300., -3.0625),
+        (7325., -2.375),
+        (7350., -1.6875),
+        (7375., -1.),
+        (7400., -0.3125),
+        (7425., 0.),
+        (7450., 0.),
+    ] {
+        let track = placement(&scene, EntityKind::Rail, 7, pos)?;
+        assert!((track.w_axis.y - y).abs() < 1e-9);
+        if pos < 7425. {
+            joint(&scene, 7, pos)?;
+            let sides: Vec<_> = scene
+                .entities_of_kind(EntityKind::Dike)
+                .filter(|e| e.track_pos == pos)
+                .map(|e| (e.rail, e.label.starts_with("DikeL")))
+                .collect();
+            assert_eq!(sides, [(0, true)]);
+        }
+    }
     for (kind, rail, pos) in [
         (EntityKind::Wall, 0, 36975.0),
         (EntityKind::Wall, 1, 37000.0),
@@ -267,5 +306,62 @@ fn east_rail_scene_joints() -> Result<()> {
     assert!(!scene
         .entities_of_kind(EntityKind::Crack)
         .any(|e| (36950.0..=37100.0).contains(&e.track_pos)));
+    Ok(())
+}
+
+// A rigid 25 m straight module overhangs a 300 m arc's chord by 7.23 mm.
+// Measure both the lateral step and the longitudinal overlap independently.
+fn check_platform(chain: &[DMat4]) {
+    let mut max_step = 0.0_f64;
+    for pair in chain.windows(2) {
+        let a = pair[0];
+        let b = pair[1];
+        let gap = a.transform_point3(DVec3::Z * 25.) - b.w_axis.truncate();
+        let step = gap.dot(a.x_axis.truncate()).abs();
+        max_step = max_step.max(step);
+        assert!(a.x_axis.y.abs() < 1e-12);
+        assert!(step < 1e-6 && gap.length() < 0.008, "platform gap {gap:?}");
+    }
+    assert!(chain
+        .windows(2)
+        .any(|p| p[0].z_axis.distance(p[1].z_axis) > 0.01));
+    eprintln!(
+        "{} platform joints, max lateral step {max_step:e} m",
+        chain.len() - 1
+    );
+}
+
+#[test]
+fn rigid_platform_modules_and_interior_sign_follow_the_same_chord() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let route = dir.path().join("platform.csv");
+    fs::write(
+        dir.path().join("deck.csv"),
+        "CreateMeshBuilder\nAddVertex,0,0,0\nAddVertex,0,0,25\nAddVertex,2,0,25\nAddFace2,0,1,2",
+    )?;
+    for radius in [-300, 300] {
+        fs::write(
+            &route,
+            format!(
+                "With Structure
+.FreeObj(1) deck.csv
+With Track
+0, .Curve {radius};100, .FreeObj 0;1
+6, .FreeObj 0;1;2;1
+25, .FreeObj 0;1
+50, .FreeObj 0;1
+75"
+            ),
+        )?;
+        let scene = RouteScene::build(&RouteDocument::load(&route)?)?;
+        let module = |pos| placement(&scene, EntityKind::FreeObj, 0, pos);
+        let deck = module(0.)?;
+        check_platform(&[deck, module(25.)?, module(50.)?]);
+        assert!((deck.z_axis.z - (12.5 / f64::from(radius)).cos()).abs() < 1e-10);
+        assert!(module(6.)?.abs_diff_eq(
+            deck * DMat4::from_translation(DVec3::new(2., 1., 6.)),
+            1e-10
+        ));
+    }
     Ok(())
 }

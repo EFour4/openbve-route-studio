@@ -560,7 +560,11 @@ fn indexed_spline_uses_the_parsed_alignment_and_secondary_rails() -> TestResult 
     )?;
     let forward = (block.end - block.start).normalize();
     let side = glam::DVec3::Y.cross(forward).normalize();
-    assert!(attached.distance(expected + side * 0.5 + forward.cross(side) * 0.25) < 1e-10);
+    // The sample follows the interpolated arc. Point objects advance
+    // 15 metres from the start of the 75 m block along its unit chord.
+    let origin = block.start + forward * 15.;
+    assert!(origin.distance(rail.world_position) > 0.1);
+    assert!(attached.distance(origin + side * 0.5 + forward.cross(side) * 0.25) < 1e-10);
     assert!(spline
         .secondary_rail_at(RailIndex(1), TrackPos(100.01))
         .is_none());

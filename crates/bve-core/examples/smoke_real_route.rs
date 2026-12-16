@@ -258,9 +258,7 @@ fn run(input: &Path) -> ReportResult<bool> {
         syntax.comment_expressions, syntax.full_line_comments, syntax.inline_comments
     );
     println!("  parse errors: 0");
-    println!(
-        "  parse warnings: 0 (bve-core reports malformed syntax as a path:line error and preserves unsupported commands losslessly)"
-    );
+    println!("  parse warnings: {}", index.warnings.len());
     match &integration.error {
         Some(error) => println!("  block-grid spline integration: FAIL ({error})"),
         None => {

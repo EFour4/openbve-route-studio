@@ -682,25 +682,67 @@ impl TrackSpline {
         })
     }
 
-    /// Rigid LH pose for a point object at its exact sampled origin.
-    /// ApplyRouteData's object transform has chord yaw and pitch but zero
-    /// roll. Applying track cant to a wide FreeObj platform would lift its
-    /// far edge by metres. The object's own authored roll is applied later.
+    /// Signed rail spacing at the two block joints, using the incoming
+    /// lifetime at the far end even if that index is immediately reused.
+    #[must_use]
+    pub fn block_spacing(
+        &self,
+        first: RailIndex,
+        second: RailIndex,
+        pos: TrackPos,
+    ) -> Option<[Meters; 2]> {
+        let grid = self.block_grid.as_ref()?;
+        if !pos.0.is_finite() || pos < self.start || pos > self.end {
+            return None;
+        }
+        let index = grid.index_at(pos.0);
+        let start = TrackPos(index as f64 * grid.block_length);
+        let spacing = |joint| {
+            let offset = |rail: RailIndex| {
+                if rail.is_primary() {
+                    Some(0.)
+                } else {
+                    Some(self.secondary_rails.offset_in_span(rail, start, joint)?.x.0)
+                }
+            };
+            Some(Meters(offset(second)? - offset(first)?))
+        };
+        Some([
+            spacing(start)?,
+            spacing(TrackPos((index + 1) as f64 * grid.block_length))?,
+        ])
+    }
+
+    /// Rigid LH frame for rail-aligned point objects. In block mode
+    /// OpenBVE advances by the authored distance along the unit block axis.
+    /// Track cant belongs to the follower. A pose may add its own roll.
     #[must_use]
     pub fn attachment_frame(&self, rail: RailIndex, track_pos: TrackPos) -> Option<DMat4> {
-        let sample = self.secondary_rail_at(rail, track_pos)?;
-        let primary = sample.primary;
-        let basis = if self.block_grid.is_some() {
-            let forward = self
-                .rail_block(rail, track_pos)
-                .map_or(primary.direction, |block| block.basis.z_axis);
+        let (basis, origin) = if let Some(grid) = &self.block_grid {
+            let block = self.rail_block(rail, track_pos)?;
+            let index = grid.index_at(track_pos.0);
+            let dz = track_pos.0 - index as f64 * grid.block_length;
+            let mut forward = block.basis.z_axis;
             let side = DVec3::Y.cross(forward).try_normalize()?;
-            DMat3::from_cols(side, forward.cross(side), forward)
+            if rail.is_primary() {
+                // TrackTransformation uses atan(grade), even when the
+                // horizontal chord is slightly shorter than the circular arc.
+                forward = (side.cross(DVec3::Y) + DVec3::Y * grid.blocks[index].pitch).normalize();
+            }
+            (
+                DMat3::from_cols(side, forward.cross(side), forward),
+                block.start + forward * dz,
+            )
         } else {
-            DMat3::from_cols(primary.side, primary.up, primary.direction)
+            let sample = self.secondary_rail_at(rail, track_pos)?;
+            let primary = sample.primary;
+            (
+                DMat3::from_cols(primary.side, primary.up, primary.direction),
+                sample.world_position,
+            )
         };
         let mut world = DMat4::from_mat3(basis);
-        world.w_axis = sample.world_position.extend(1.0);
+        world.w_axis = origin.extend(1.0);
         Some(world)
     }
 

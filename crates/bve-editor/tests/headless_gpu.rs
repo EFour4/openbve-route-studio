@@ -436,3 +436,236 @@ fn headless_wgpu_multimaterial_render_and_picking_at_45km() -> TestResult {
 
     Ok(())
 }
+
+#[test]
+fn gamma_daylight_modulates_even_white_emission() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    write_checker_bmp(&root.join("panel.bmp"), 2, 2, 2)?;
+    for (id, emission) in [0, 255].iter().enumerate() {
+        fs::write(
+            root.join(format!("{id}.csv")),
+            format!(
+                "CreateMeshBuilder
+AddVertex,-1,-1,0
+AddVertex,1,-1,0
+AddVertex,1,1,0
+AddVertex,-1,1,0
+AddFace2,0,1,2,3
+LoadTexture,panel.bmp
+SetColor,128,255,96
+SetEmissiveColor,{emission},{emission},{emission}"
+            ),
+        )?;
+    }
+    let path = root.join("light.csv");
+    fs::write(
+        &path,
+        "Light.Ambient 160;160;160
+Light.Diffuse 0;0;0
+With Structure
+.FreeObj(0) 0.csv
+.FreeObj(1) 1.csv
+With Track
+0
+5
+.FreeObj 0;0;-1;3
+.FreeObj 0;1;1;3
+25",
+    )?;
+    let doc = RouteDocument::load(path)?;
+    let scene = RouteScene::build(&doc)?;
+    let mut library = AssetLibrary::new();
+    for asset in load_assets_blocking(&scene.asset_keys, &LoadContext::from_document(&doc)) {
+        library.insert(asset);
+    }
+    let gpu = create_gpu_context()?;
+    let mut renderer = RouteRenderer::new(&gpu.device, &gpu.queue);
+    renderer.upload_all(&library);
+    renderer.ensure_target(128, 64);
+    let pose = bve_editor::camera::CameraPose::from_basis(
+        DVec3::Y * 3.,
+        DVec3::Z,
+        DVec3::Y,
+        0.7,
+        0.1,
+        500.,
+    )
+    .ok_or("camera")?;
+    for (exposure, fullbright, expected) in [(1., false, 80), (1., true, 128), (0.5, false, 40)] {
+        let settings = RenderSettings {
+            alignment: false,
+            exposure,
+            fullbright,
+            ..Default::default()
+        };
+        let _ = renderer.render(&FrameInput {
+            scene: &scene,
+            library: &library,
+            pose: &pose,
+            settings: &settings,
+            selected_entity: None,
+        });
+        let rgba = renderer.read_target_rgba()?;
+        for (x, red) in [(46, expected), (82, (128. * exposure) as u8)] {
+            let i = (32 * 128 + x) * 4;
+            assert!(
+                rgba[i].abs_diff(red) <= 1 && rgba[i + 1] == 0,
+                "expected {red}, got {:?}",
+                &rgba[i..i + 4]
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A cutout rail apron extends over another rail's slab. Both surfaces are
+/// exactly coplanar, with the higher-index apron submitted last. Exercise
+/// the production fragment shaders with a non-discarded ballast texel.
+#[test]
+fn slab_and_steel_win_coplanar_ballast_at_near_and_far_depths() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    write_checker_bmp(&root.join("ballast.bmp"), 2, 2, 2)?;
+    let quad = |left: f64, right: f64, y: f64, material: &str| {
+        format!(
+            "CreateMeshBuilder
+AddVertex,{left},{y},0
+AddVertex,{right},{y},0
+AddVertex,{right},{y},25
+AddVertex,{left},{y},25
+AddFace2,0,1,2,3
+{material}
+"
+        )
+    };
+    let gravel = "LoadTexture,ballast.bmp\nSetDecalTransparentColor,0,255,0";
+    let steel = "SetColor,10,40,235";
+    // Reusing the steel material after the slab must not pull the last
+    // builder ahead of it. The left strip is coplanar, the right is raised.
+    let slab = quad(-1., 1., -0.1, steel)
+        + &quad(-1.6, 1.6, 0., "SetColor,140,140,140")
+        + &quad(-0.85, -0.65, 0., steel)
+        + &quad(0.65, 0.85, 0.05, steel);
+    fs::write(root.join("slab.csv"), slab)?;
+    fs::write(root.join("apron.csv"), quad(-6., 1., 0., gravel))?;
+    fs::write(root.join("fill.csv"), quad(1.65, 1.85, 0., gravel))?;
+    fs::write(root.join("dike.csv"), quad(-2., 2., 0., gravel))?;
+    let path = root.join("test.csv");
+    fs::write(
+        &path,
+        "With Structure
+.Rail(0) slab.csv
+.Rail(1) apron.csv
+.CrackR(1) fill.csv
+.DikeR(1) dike.csv
+With Track
+0, .RailType 0;0, .Rail 1;4;0;1, .Dike 0;1;1, .Crack 0;1;1
+25, .RailEnd 1",
+    )?;
+    let doc = RouteDocument::load(path)?;
+    let scene = RouteScene::build(&doc)?;
+    let mut library = AssetLibrary::new();
+    for asset in load_assets_blocking(&scene.asset_keys, &LoadContext::from_document(&doc)) {
+        library.insert(asset);
+    }
+    let mesh = |kind, rail| {
+        let p = scene.placements.iter().find(|p| {
+            let e = &scene.entities[p.entity];
+            e.kind == kind && e.rail == rail
+        })?;
+        library.get(&p.asset)?.parts.first()?.submeshes.first()
+    };
+    assert_eq!(
+        mesh(EntityKind::Rail, 0).ok_or("slab")?.material.class,
+        PipelineClass::Opaque
+    );
+    assert_eq!(
+        mesh(EntityKind::Rail, 1).ok_or("apron")?.material.class,
+        PipelineClass::Cutout
+    );
+    let strip = mesh(EntityKind::Crack, 0).ok_or("crack")?;
+    assert!((strip.bounds.min.x - 1.65).abs() < 1e-9 && (strip.bounds.max.x - 2.35).abs() < 1e-9);
+
+    let gpu = create_gpu_context()?;
+    let mut renderer = RouteRenderer::new(&gpu.device, &gpu.queue);
+    renderer.upload_all(&library);
+    renderer.ensure_target(256, 128);
+    let settings = RenderSettings {
+        fullbright: true,
+        alignment: false,
+        draw_distance_m: 3000.,
+        ..Default::default()
+    };
+    for distance in [10_f64, 100., 1000., 3000.] {
+        // Keep the footprint constant so both steel strips remain resolvable.
+        let pose = bve_editor::camera::CameraPose::from_basis(
+            DVec3::new(0., distance, 12.5),
+            -DVec3::Y,
+            DVec3::Z,
+            2. * (1.6 / distance).atan(),
+            0.08,
+            120_000.,
+        )
+        .ok_or("camera")?;
+        let _ = renderer.render(&FrameInput {
+            scene: &scene,
+            library: &library,
+            pose: &pose,
+            settings: &settings,
+            selected_entity: None,
+        });
+        let rgba = renderer.read_target_rgba()?;
+        for y in 4..124 {
+            for x in 52..204 {
+                let i = (y * 256 + x) * 4;
+                let rgb = &rgba[i..i + 3];
+                let offset = ((x as f64 + 0.5 - 128.) / 40.).abs();
+                if (offset - 0.75).abs() < 0.08 {
+                    assert_eq!(rgb, [10, 40, 235], "steel at {distance}m ({x},{y})");
+                } else if offset < 1.55 && (offset - 0.75).abs() > 0.12 {
+                    assert_eq!(rgb, [140, 140, 140], "slab at {distance}m ({x},{y})");
+                } else if offset > 1.67 {
+                    assert_eq!(rgb, [255, 0, 255], "ballast at {distance}m ({x},{y})");
+                }
+            }
+        }
+    }
+    // Oblique views exercise depth interpolation over different triangles.
+    // Aim the centre scanline at the middle of the slab and check every
+    // interior texel away from the two raised rails.
+    for distance in [12_f64, 150., 1500., 3000.] {
+        let forward = DVec3::new(0., -0.35, 1.).normalize();
+        let pose = bve_editor::camera::CameraPose::from_basis(
+            DVec3::Z * 12.5 - forward * distance,
+            forward,
+            DVec3::Y,
+            2. * (1.6 / distance).atan(),
+            0.08,
+            120_000.,
+        )
+        .ok_or("oblique camera")?;
+        let _ = renderer.render(&FrameInput {
+            scene: &scene,
+            library: &library,
+            pose: &pose,
+            settings: &settings,
+            selected_entity: None,
+        });
+        let rgba = renderer.read_target_rgba()?;
+        for y in 60..68 {
+            for x in 68..188 {
+                let i = (y * 256 + x) * 4;
+                let offset = ((x as f64 + 0.5 - 128.) / 40.).abs();
+                if (offset - 0.75).abs() > 0.17 {
+                    assert_eq!(
+                        &rgba[i..i + 3],
+                        [140, 140, 140],
+                        "oblique {distance}m ({x},{y})"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}

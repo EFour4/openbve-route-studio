@@ -55,6 +55,8 @@ pub enum StructureKind {
     CrackL,
     /// `Structure.CrackR` — right rail cracks.
     CrackR,
+    /// Pole table selected by the number of additional rails.
+    Pole(crate::RailIndex),
     /// `Structure.Ground` — ground planes.
     Ground,
     /// `Structure.Beacon` — beacon/transponder structures.
@@ -82,6 +84,7 @@ impl StructureKind {
             Self::RoofCR => "RoofCR",
             Self::CrackL => "CrackL",
             Self::CrackR => "CrackR",
+            Self::Pole(_) => "Pole",
             Self::Ground => "Ground",
             Self::Beacon => "Beacon",
         }
@@ -113,7 +116,7 @@ impl StructureKind {
         }
     }
 
-    /// All structure kinds in documentation order.
+    /// Single-index structure kinds in documentation order.
     #[must_use]
     pub const fn all() -> &'static [Self] {
         &[
@@ -690,6 +693,7 @@ pub(crate) enum AssetDeclaration {
 /// `Some(Ok(..))` for a declaration, and `Some(Err(..))` for a malformed
 /// declaration whose command is recognised.
 pub(crate) fn parse_asset_declaration(
+    source: &mut crate::numeric::Source<'_>,
     expanded: &str,
     with_prefix: Option<&str>,
 ) -> Option<Result<AssetDeclaration, String>> {
@@ -702,6 +706,8 @@ pub(crate) fn parse_asset_declaration(
         let prefix = with_prefix?;
         if prefix.eq_ignore_ascii_case("Structure") {
             format!("Structure{trimmed}")
+        } else if prefix.eq_ignore_ascii_case("Texture") {
+            format!("Texture{trimmed}")
         } else if prefix.eq_ignore_ascii_case("Signal") {
             format!("Signal{trimmed}")
         } else {
@@ -712,21 +718,24 @@ pub(crate) fn parse_asset_declaration(
     };
 
     if strip_prefix_ci(&working, "structure.").is_some() {
-        return parse_structure_declaration(&working["structure.".len()..]);
+        return parse_structure_declaration(source, &working["structure.".len()..]);
     }
     if let Some(rest) = strip_prefix_ci(&working, "texture.background") {
-        return parse_background_declaration(rest);
+        return parse_background_declaration(source, rest);
     }
     if let Some(rest) = strip_prefix_ci(&working, "track.back") {
-        return parse_background_declaration(rest);
+        return parse_background_declaration(source, rest);
     }
     if strip_prefix_ci(&working, "signal").is_some() {
-        return Some(parse_signal_declaration(&working["signal".len()..]));
+        return Some(parse_signal_declaration(source, &working["signal".len()..]));
     }
     None
 }
 
-fn parse_structure_declaration(rest: &str) -> Option<Result<AssetDeclaration, String>> {
+fn parse_structure_declaration(
+    source: &mut crate::numeric::Source<'_>,
+    rest: &str,
+) -> Option<Result<AssetDeclaration, String>> {
     let bytes = rest.as_bytes();
     let mut name_end = 0usize;
     while name_end < bytes.len()
@@ -736,26 +745,82 @@ fn parse_structure_declaration(rest: &str) -> Option<Result<AssetDeclaration, St
     }
     let name = &rest[..name_end];
     if name.eq_ignore_ascii_case("background") || name.eq_ignore_ascii_case("back") {
-        return Some((|| {
-            let (index, tail) = parse_indexed_head(&rest[name_end..], "background index")?;
-            let path = parse_optional_load_path(tail)?;
-            Ok(AssetDeclaration::Background { index, path })
-        })());
+        return parse_background_declaration(source, &rest[name_end..]);
+    }
+    if name.eq_ignore_ascii_case("pole") {
+        return Some(parse_pole(source, &rest[name_end..]));
     }
     let Some(kind) = StructureKind::from_name(name) else {
-        // `Structure.Pole`, `Structure.Weather`, etc. are outside the model
+        // `Structure.Weather`, etc. are outside the model
         // tables this crate exposes; leave their CST lines untouched rather
         // than rejecting real routes that contain them.
         return None;
     };
     Some((|| {
-        let (index, tail) = parse_indexed_head(&rest[name_end..], "structure index")?;
+        let (index, tail) = parse_indexed_head(source, &rest[name_end..], "structure index")?;
         let path = parse_plain_path(tail)?;
         Ok(AssetDeclaration::Structure { kind, index, path })
     })())
 }
 
-fn parse_background_declaration(rest: &str) -> Option<Result<AssetDeclaration, String>> {
+fn parse_pole(
+    source: &mut crate::numeric::Source<'_>,
+    rest: &str,
+) -> Result<AssetDeclaration, String> {
+    let rest = rest.trim_start();
+    let (mode, index, tail) = if let Some(head) = rest.strip_prefix('(') {
+        let (pair, tail) = head
+            .split_once(')')
+            .ok_or("missing closing pole parenthesis")?;
+        let (mode, index) = pair
+            .split_once([';', ','])
+            .or_else(|| pair.trim().split_once(char::is_whitespace))
+            .unwrap_or((pair, ""));
+        (
+            mode,
+            index.split(';').next().unwrap_or_default().trim(),
+            tail,
+        )
+    } else {
+        let (mode, tail) = rest
+            .split_once([';', ' ', '\t'])
+            .ok_or("missing pole path")?;
+        let tail = tail.trim_start();
+        match tail.split_once([';', ' ', '\t']) {
+            Some((index, path)) if index.is_empty() || index.parse::<f64>().is_ok() => {
+                (mode, index, path.trim_start())
+            }
+            _ => (mode, "", tail),
+        }
+    };
+    let mode = if mode.trim().is_empty() {
+        0
+    } else {
+        source.integer(mode, "AdditionalRails")?
+    };
+    let kind = StructureKind::Pole(crate::RailIndex(
+        u8::try_from(mode).map_err(|_| "invalid AdditionalRails")?,
+    ));
+    let index = if index.is_empty() {
+        0
+    } else {
+        source.integer(index, "PoleIndex")?
+    };
+    if index < 0 {
+        return Err("invalid PoleIndex".into());
+    }
+    let path = parse_optional_load_path(tail)?;
+    Ok(AssetDeclaration::Structure {
+        kind,
+        index: i64::from(index),
+        path,
+    })
+}
+
+fn parse_background_declaration(
+    source: &mut crate::numeric::Source<'_>,
+    rest: &str,
+) -> Option<Result<AssetDeclaration, String>> {
     let trimmed = rest.trim_start();
     if !trimmed.starts_with('(') {
         // `Track.Back 0` selects an already loaded background; it is not a
@@ -763,8 +828,11 @@ fn parse_background_declaration(rest: &str) -> Option<Result<AssetDeclaration, S
         return None;
     }
     let parsed = (|| {
-        let (index, tail) = parse_indexed_head(trimmed, "background index")?;
-        if strip_prefix_ci(tail, ".x").is_some() || strip_prefix_ci(tail, ".aspect").is_some() {
+        let (index, tail) = parse_indexed_head(source, trimmed, "background index")?;
+        if tail.is_empty()
+            || strip_prefix_ci(tail, ".x").is_some()
+            || strip_prefix_ci(tail, ".aspect").is_some()
+        {
             return Err(String::from("not a declaration"));
         }
         let path = parse_optional_load_path(tail)?;
@@ -777,14 +845,17 @@ fn parse_background_declaration(rest: &str) -> Option<Result<AssetDeclaration, S
     }
 }
 
-fn parse_signal_declaration(rest: &str) -> Result<AssetDeclaration, String> {
+fn parse_signal_declaration(
+    source: &mut crate::numeric::Source<'_>,
+    rest: &str,
+) -> Result<AssetDeclaration, String> {
     let trimmed = rest.trim_start();
     if !trimmed.starts_with('(') {
         return Err(String::from(
             "Signal asset declaration requires an index, e.g. `Signal(0).Load file.animated`",
         ));
     }
-    let (index, tail) = parse_indexed_head(trimmed, "signal index")?;
+    let (index, tail) = parse_indexed_head(source, trimmed, "signal index")?;
     let path_text = strip_load_prefix(tail)?;
     let (base, glow) = match path_text.split_once(';') {
         Some((base, glow)) => {
@@ -817,7 +888,11 @@ fn parse_signal_declaration(rest: &str) -> Result<AssetDeclaration, String> {
     })
 }
 
-fn parse_indexed_head<'a>(rest: &'a str, label: &str) -> Result<(i64, &'a str), String> {
+pub(crate) fn parse_indexed_head<'a>(
+    source: &mut crate::numeric::Source<'_>,
+    rest: &'a str,
+    label: &str,
+) -> Result<(i64, &'a str), String> {
     let trimmed = rest.trim_start();
     let Some(after_open) = trimmed.strip_prefix('(') else {
         return Err(format!("expected `(` before the {label}"));
@@ -826,9 +901,7 @@ fn parse_indexed_head<'a>(rest: &'a str, label: &str) -> Result<(i64, &'a str), 
         return Err(format!("missing `)` after the {label}"));
     };
     let index_text = after_open[..close].trim();
-    let index = index_text
-        .parse::<i64>()
-        .map_err(|_| format!("{label} `{index_text}` is not an integer"))?;
+    let index = i64::from(source.integer(index_text, label)?);
     if index < 0 {
         return Err(format!("{label} must be non-negative"));
     }
@@ -913,8 +986,19 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
 
+    fn parse_test_asset(
+        expanded: &str,
+        prefix: Option<&str>,
+    ) -> Option<Result<AssetDeclaration, String>> {
+        parse_asset_declaration(
+            &mut crate::numeric::Source::new(std::path::Path::new("test"), 1, false),
+            expanded,
+            prefix,
+        )
+    }
+
     fn declaration(expanded: &str, prefix: Option<&str>) -> AssetDeclaration {
-        match parse_asset_declaration(expanded, prefix) {
+        match parse_test_asset(expanded, prefix) {
             Some(Ok(value)) => value,
             other => panic!("expected declaration, got {other:?}"),
         }
@@ -957,8 +1041,8 @@ mod tests {
                 path: String::from("back\\sky.png"),
             }
         );
-        assert!(parse_asset_declaration("Texture.Background(3).X 1", None).is_none());
-        assert!(parse_asset_declaration("Track.Back 0", None).is_none());
+        assert!(parse_test_asset("Texture.Background(3).X 1", None).is_none());
+        assert!(parse_test_asset("Track.Back 0", None).is_none());
         assert_eq!(
             declaration("Track.Back(4).Load route/sky.bmp", None),
             AssetDeclaration::Background {

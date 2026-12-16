@@ -328,7 +328,7 @@ fn weighted_include_validates_all_candidates_and_selects_deterministically() -> 
     assert_eq!(document.index(), again.index());
 
     let bad_weight = temp.write("bad-weight.csv", "$Include(a.inc; 0; b.inc; 1)\r\n")?;
-    let error = match RouteDocument::load(&bad_weight) {
+    let error = match RouteDocument::load_strict(&bad_weight) {
         Ok(_) => panic!("zero include weight must fail"),
         Err(error) => error,
     };
@@ -337,7 +337,7 @@ fn weighted_include_validates_all_candidates_and_selects_deterministically() -> 
 
     let missing_alternative =
         temp.write("missing-alt.csv", "$Include(a.inc; 1; missing.inc; 1)\r\n")?;
-    let error = match RouteDocument::load(&missing_alternative) {
+    let error = match RouteDocument::load_strict(&missing_alternative) {
         Ok(_) => panic!("every weighted candidate must be validated"),
         Err(error) => error,
     };
@@ -352,7 +352,7 @@ fn include_cycle_and_missing_include_report_the_include_location() -> TestResult
     let a_source = "0, Track.Section(0)\r\n$Include(root.csv)\r\n";
     temp.write("a.inc", a_source)?;
     let root_path = temp.write("root.csv", root_source)?;
-    let error = match RouteDocument::load(&root_path) {
+    let error = match RouteDocument::load_strict(&root_path) {
         Ok(_) => panic!("cycle must fail"),
         Err(error) => error,
     };
@@ -368,7 +368,7 @@ fn include_cycle_and_missing_include_report_the_include_location() -> TestResult
     assert!(require(error.path(), "cycle error should carry a path")?.ends_with("a.inc"));
 
     temp.write("missing-root.csv", "$Include(not-there.inc)\r\n")?;
-    let missing_error = match RouteDocument::load(temp.path().join("missing-root.csv")) {
+    let missing_error = match RouteDocument::load_strict(temp.path().join("missing-root.csv")) {
         Ok(_) => panic!("missing include must fail"),
         Err(error) => error,
     };
@@ -389,7 +389,7 @@ fn invalid_numbers_report_the_included_path_and_line() -> TestResult {
     let temp = TempDir::new("bad-number")?;
     temp.write("bad.inc", "; comment\r\n35, Track.Pitch(oops)\r\n")?;
     let root_path = temp.write("root.csv", "$Include(bad.inc)\r\n")?;
-    let error = match RouteDocument::load(&root_path) {
+    let error = match RouteDocument::load_strict(&root_path) {
         Ok(_) => panic!("invalid pitch should fail"),
         Err(error) => error,
     };
@@ -495,16 +495,16 @@ fn preprocessor_conditionals_substitutions_rnd_and_chr_are_lossless() -> TestRes
 
 #[test]
 fn malformed_conditions_and_unclosed_if_are_diagnosed() -> TestResult {
-    let unmatched = match RouteDocument::from_text("unmatched.csv", "$Else()\r\n") {
+    let unmatched = match RouteDocument::from_text_strict("unmatched.csv", "$Else()\r\n") {
         Ok(_) => panic!("$Else without $If must fail"),
         Err(error) => error,
     };
     assert_eq!(unmatched.line(), Some(1));
-    let unclosed = match RouteDocument::from_text("unclosed.csv", "$If(1)\r\n0, Track.Pitch(1)\r\n")
-    {
-        Ok(_) => panic!("unclosed $If must fail"),
-        Err(error) => error,
-    };
+    let unclosed =
+        match RouteDocument::from_text_strict("unclosed.csv", "$If(1)\r\n0, Track.Pitch(1)\r\n") {
+            Ok(_) => panic!("unclosed $If must fail"),
+            Err(error) => error,
+        };
     assert!(unclosed.to_string().contains("$EndIf"), "{unclosed}");
     Ok(())
 }
@@ -931,7 +931,7 @@ fn standard_sta_applies_openbve_defaults_clamps_and_validation() -> TestResult {
         0.0
     );
 
-    let negative_duration = RouteDocument::from_text(
+    let negative_duration = RouteDocument::from_text_strict(
         "sta-bad-duration.csv",
         "0, Track.Sta Bad; 10:00; 10:01; 0; B; 0; ATS; ; -2\r\n",
     );
@@ -939,7 +939,7 @@ fn standard_sta_applies_openbve_defaults_clamps_and_validation() -> TestResult {
         negative_duration,
         Err(CoreError::Syntax { line: 1, .. })
     ));
-    let negative_ratio = RouteDocument::from_text(
+    let negative_ratio = RouteDocument::from_text_strict(
         "sta-bad-ratio.csv",
         "0, Track.Sta Bad; 10:00; 10:01; 0; B; 0; ATS; ; 15; -1\r\n",
     );
@@ -948,7 +948,7 @@ fn standard_sta_applies_openbve_defaults_clamps_and_validation() -> TestResult {
         Err(CoreError::Syntax { line: 1, .. })
     ));
     let negative_rail_structure =
-        RouteDocument::from_text("rail-bad.csv", "0, Track.RailStart(1; 2; 0; -1)\r\n");
+        RouteDocument::from_text_strict("rail-bad.csv", "0, Track.RailStart(1; 2; 0; -1)\r\n");
     assert!(matches!(
         negative_rail_structure,
         Err(CoreError::Syntax { line: 1, .. })
@@ -965,7 +965,7 @@ fn nonfinite_and_malformed_position_expressions_are_diagnosed() -> TestResult {
         ":30, Track.Pitch(0)\r\n",
         "abc:30, Track.Pitch(0)\r\n",
     ] {
-        let error = match RouteDocument::from_text("bad-position.csv", source) {
+        let error = match RouteDocument::from_text_strict("bad-position.csv", source) {
             Ok(_) => panic!("invalid position must fail: {source:?}"),
             Err(error) => error,
         };

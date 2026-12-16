@@ -14,6 +14,9 @@ vertex editing, lofting UI) have deliberately not been started.
 | M2 | Encoding/asset/block-grid hardening in `bve-core`; `bve-formats` (CSV MeshBuilder, B3D, OBJ/MTL, animated, textures); `bve-mesh-ops` (editing, lofting) | Complete |
 | M3 | `bve-editor`: `eframe`/`egui` + `wgpu` viewport, RTE camera, streaming instanced renderer, CPU BVH ray picking, read-only inspector, headless GPU verification | Complete |
 | M3.1 | Rail-specific 3D chords, secondary offset interpolation and 25 m joint checks | Complete |
+| M3.2 | Track fillers, overhead line equipment, materials, daylight, PIDS preview and bilingual route browser | Complete |
+| M3.2.1–3.2.2 | Curved platform attachments, wall and dike lifetimes, filler geometry and trackbed depth | Complete |
+| M3.2.3 | Legacy CSV defaults, VB6 numbers, recoverable indexing and Inspector diagnostics | Complete |
 | M4 | Track/beacon/signal gizmos, bitfield inspector, section/link visualisation, undo/redo | Not started |
 | M5 | `Tab` local asset edit mode, mesh/UV/normal/colour-key tools, `.animated` and lofting UI | Not started |
 
@@ -67,7 +70,7 @@ vertex editing, lofting UI) have deliberately not been started.
   encoding. `save_file_utf8` / `save_all_utf8` and `encode_file(id, encoding)` are explicit
   exports. A legacy save that would need to replace an unrepresentable character returns
   `CoreError::Encoding` instead of corrupting bytes.
-- `RouteLoadOptions { encoding, object_root }` supports an explicit root encoding
+- `RouteLoadOptions { encoding, object_root, strict }` supports an explicit root encoding
   (`load_with_options`) and an explicit object root. Includes are auto-detected
   individually, matching openBVE's per-file encoding handling; nested includes also fall
   back to root-route-relative paths for real routes that rely on that layout.
@@ -154,10 +157,10 @@ vertex editing, lofting UI) have deliberately not been started.
   `SetColor`/`Color`, `SetEmissiveColor`/`EmissiveColor`, `SetBlendMode`/`BlendMode`,
   `LoadTexture`/`Load`, `SetDecalTransparentColor`/`Transparent`,
   `SetTextureCoordinates`/`Coordinates`, and `GenerateNormals`/`Normals`.
-- Material ordering matches openBVE: faces bind to the current material; colour commands
-  affect already-created faces and then start a fresh material; `LoadTexture`,
-  transparency and blend commands update all materials in the current builder. Builder
-  sections become one `SubMesh` per used material batch, preserving source line ranges.
+- CSV/B3D material commands affect every face in their current builder. Changing
+  colour or emission retains the loaded texture, transparency and blend settings.
+  Source builder boundaries survive parsing. The editor batches matching opaque
+  materials within each mesh part for rendering.
 - Transforms follow the official formulas: Rodrigues rotation (degrees, zero axis treated
   as `(1,0,0)`), inverse-transpose normals and winding reversal for negative-determinant
   scale, mirror flipping, and the quadratic shear map. `All` variants also transform
@@ -361,8 +364,9 @@ cargo run --release -p bve-editor -- --route "<same route.csv>" --headless-check
   alpha-blended draws are depth-tested without depth writes and sorted far-to-near
   within each batch and by batch; additive draws use `One/One` with read-only depth.
   The WGSL shader supplies diffuse colour, emissive colour, texture sampling with
-  repeating UVs, directional sun + hemisphere ambient lighting, and double-sided normal
-  flipping via `front_facing`.
+  repeating UVs, gamma-space ambient and directional lighting, and double-sided normal
+  flipping via `front_facing`. Four additional rail variants resolve coplanar trackbeds
+  in the opaque and cutout passes. The GPU uses reversed floating-point depth.
 - **Batching and culling:** CPU view-frustum + nearest-point draw-distance culling
   (configurable 500–15,000 m, default 3,000 m) feeds instanced `draw_indexed` batches
   keyed by `(GpuMeshId, SubMeshPipelineKey)`. The full-route Track 0 alignment polyline
@@ -375,13 +379,13 @@ cargo run --release -p bve-editor -- --route "<same route.csv>" --headless-check
 - **Scene coverage:** `Track.FreeObj`; 25 m block `Rail` structures on primary and
   secondary rails (with a procedural two-rail ribbon fallback, or overlay when toggled);
   `WallL/R`, `DikeL/R`, `FormL/R/CL/CR`, `RoofL/R/CL/CR`, `CrackL/R`, and `Ground`
-  blocks; zero-state `.animated` assemblies (recursive `[Include]`, `[Object]`,
-  `StateFunction` state selection, zero-state translate/rotate functions) for all
+  blocks, poles and preview `.animated` assemblies (recursive `[Include]`, `[Object]`,
+  `StateFunction` state selection, translation, rotation and texture shifts) for all
   `SigF` assets and referenced objects; procedural 3D markers for every `Beacon`
   (on-rail balise boxes, including `StructureIndex == -1`), `SigF`, `FunctionalSignal`,
   `Section` block gates, `Limit`, `Stop`, and `Sta`.
-  `Track.Ground` and `Track.Crack` are not in `RouteIndex`, so the scene builder scans
-  the lossless CST with a per-file position walk. Ground persists, while each crack
+  `Track.Ground` and `Track.Crack` use the active, expanded commands in
+  `RouteIndex`, including conditions and include offsets. Ground persists, while each crack
   spans its authored block and uses a procedural slab only if the asset is unresolved.
 - **Startup path:** route load, spline integration, scene planning and the skeleton
   frame (full-route alignment + procedural rails/markers, no meshes) happen
@@ -393,7 +397,7 @@ cargo run --release -p bve-editor -- --route "<same route.csv>" --headless-check
   stat and `GetFullPathName` on absolute candidates. That reduced resolution of the
   route's 1,703 asset declarations from ~300 ms (uncached walk) to ~30 ms and brought
   the measured release skeleton path to ~140 ms.
-- **Asset scale on the real route:** 1,446 background jobs produce 59,553 GPU meshes
+- **Original M3 asset scale:** 1,446 background jobs produce 59,553 GPU meshes
   and 3,832 uploaded textures; 1,111,793 triangles are loaded (more than the 2,275
   referenced source files because `.animated` assemblies expand to multiple states and
   submeshes).
@@ -424,7 +428,7 @@ cargo run --release -p bve-editor -- --route "<same route.csv>" --headless-check
   exact source path, 1-based line, command and raw CST expression); center offscreen
   viewport with an `egui` native texture and HUD.
 
-### Real-route headless wgpu smoke check
+### Original M3 real-route headless wgpu smoke check
 
 Run with `--headless-check` against the supplied `MTR East Rail Line ver2024 - TGMT-EX`
 route. Final result: **PASS (exit 0), 0 wgpu validation errors**, on
@@ -509,8 +513,9 @@ performance tests are part of `bve-core`'s 79.
 returns the selected rail's two joint positions and an orthonormal, canted LH basis.
 The scene scales only local Z by chord length divided by block length, preserving
 authored overlaps beyond the nominal ends. Ground uses horizontal chord yaw and
-world-vertical height. Rigid point objects use their sampled origin, chord yaw and
-pitch, and their own authored rotation.
+world-vertical height. Rail-aligned point objects use a rigid, unbanked block
+frame. Their local offsets and authored rotation share that frame. See the
+M3.2.1 notes below for the difference between point placement and following.
 
 Secondary rails inherit missing offsets and interpolate to the next joint over
 one block. As in [OpenBVE's route builder](https://github.com/leezer3/OpenBVE/blob/master/source/Plugins/Route.CsvRw/CsvRwRouteParser.ApplyRouteData.cs#L564-L762),
@@ -527,6 +532,175 @@ RTX 5070 Ti offscreen views show [LOW looking into the curve](docs/m3_1-low.png)
 [TAW](docs/m3_1-taw.png), [the NHUH approach](docs/m3_1-nhuh.png) and
 [MKK](docs/m3_1-mkk.png). The NHUH capture uses brighter ambient lighting
 to reveal the tunnel surfaces. This CSV includes `NSL2023.csv` at +3,900 m.
+
+## Milestone 3.2 — Visual checks and route browser
+
+The editor starts in 繁體中文. Use the globe on the toolbar to switch to English.
+**開啟路線… / Open Route…** offers the system picker, a folder browser, known
+`Railway/Route` folders and ten recent routes. Paste a quoted or unquoted path
+and press Enter to load it. Recent paths are stored in the user's local state
+directory under `openBVE-RouteStudio/recent.txt`. Both text families use system
+CJK fallback fonts when available.
+
+The renderer uses gamma-space lighting with white emission preserving texture
+detail. Brightness ranges from 0.5× to 2.5× and resets to 1×. Fullbright bypasses
+shading. Sky follows `Track.Back` with a gradient fallback. Gradient forces that
+fallback even when a background is available. The headless check exercises sky
+rendering on intermediate views and measures geometry coverage with the sky off.
+
+### East Rail Line verification
+
+These 1600×900 views were rendered offscreen on an RTX 5070 Ti with Vulkan.
+The camera locations follow the visible scenery in the reference views. The
+UNI station command itself is at 22,600 m.
+
+- [UNI curve and building, 22,929 m](docs/m3_2-uni-curve-building.png).
+  At UNI, wide dikes carry the ballast. Applying 100 mm of cant across their
+  five-metre width lifted an edge by about 35 cm. Static objects now follow
+  unbanked, pitched chords while the follower and procedural overlay retain
+  cant. The 87 crack placements each span one authored block. Synthetic
+  fixtures cover centre forms because the route has none.
+- [UNI PIDS, 22,879.5 m](docs/m3_2-uni-pids.png). A fixed preview time of
+  18:27:08, track distance of 5 m and next-station distance of 100 m show the
+  four-row arrivals page. Each animated object has independent UV shifts.
+- [TAW covered approach, 28,192 m](docs/m3_2-taw-catenary-daylight.png) and
+  [open-air comparison, 29,663 m](docs/m3_2-taw-open-air.png). The route uses
+  seven B3D pole definitions. At 28,100 m, rails 0 and 1 both specify a 50 m
+  interval and location −1. The wires are part of the rail assets. There are
+  1,295 pole placements route-wide.
+- [TAW skylight concourse, 28,720 m](docs/m3_2-taw-skylight.png).
+  `skylightdown.csv` contains 43 builders with several distinct materials.
+  The editor combines compatible batches and retains all 204 triangles.
+
+| TAW comparison | M3.1 (`4f4c249`) | M3.2 | M3.2.2 |
+| --- | ---: | ---: | ---: |
+| Skylight render submeshes | 43 | 13 | 13 |
+| Visible instances | 14,798 | 4,048 | 3,969 |
+| Frame draw calls | 7,590 | 2,259 | 2,271 |
+| GPU meshes across the route | 59,552 | 17,349 | 18,367 |
+
+All three runs use the same camera and 1,100 m draw distance with marker
+layers hidden. The camera is at (28,720, −13, 3.5) looking at (28,714, −19, 3.7)
+in metres (track position, side offset, vertical offset) with a 72° vertical
+field of view. M3.1 draws the alignment overlay. M3.2 hides that overlay and
+draws the sky. These figures measure the full scene, including the added poles.
+
+M3.2.2 loaded all 1,476 asset jobs without warnings, with 3,843 successful texture
+uploads and no failures. The decoder retries a PNG with invalid checksums
+after strict decoding fails and applies exact colour keys to the recovered
+pixels. The legacy `...\road\cement_001.png` path ascends two folders.
+
+### M3.2.1 — Curved platforms
+
+[ApplyRouteData](https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Route.CsvRw/CsvRwRouteParser.ApplyRouteData.cs#L585-L619)
+turns the heading through half of the block angle before constructing the
+unbanked primary frame. Rail 0 uses this heading and the authored grade.
+Each secondary rail uses its own 3D chord. As in
+[FreeObj.CreateRailAligned](https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Route.CsvRw/Structures/Route/FreeObject.cs#L28-L43),
+the origin advances by `TrackPos − block_start` metres along the unit forward
+axis. Signs and PIDS therefore share the deck frame. The follower still
+samples the arc.
+
+The 15 modules at [LOW](docs/m3_2-low-platforms.png) start at 4,275 m
+(IDs 541–555). The curve starts at 4,450 m with radius −500 m. The
+[UNI approach](docs/m3_2-uni-approach.png) shows the −300 m curve beginning
+at 22,600 m (IDs 641–655). The real-route test checks all 28 nominal joints
+for lateral steps below 1 µm. Rigid 25 m modules overhang the chord by about
+7.23 mm along the track at a 300 m radius. Authored edge bevels and overlaps
+are preserved.
+
+### M3.2.2 — Spur portal and trackbed depth
+
+The [7,441 m view towards the buses](docs/m3_2-spur-concrete-slab.png) looks
+back at the final trough block, 7,400–7,425 m. Rail 7 rises from −0.3125 m
+to grade there. The buses are at 7,275 and 7,300 m. Two stale `crackR.b3d`
+dikes occupied the same five-metre strip at Y = −0.25 m. One survived a
+left-only update on rail 0. The other fell back to rail 0 after rail 4
+ended at 6,525 m. Each wall or dike update now replaces the direction on
+that rail, and `RailEnd` closes both runs. The final block contains no
+`Track.Crack`. Its slab, steel and gravel all use normal textured cutouts
+without colour keys.
+
+For cracks and centre panels, [StaticObject.Transform](https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/OpenBveApi/Objects/ObjectTypes/StaticObject.cs#L231-L415)
+uses signed X spacing at the two joints. The first four vertices define
+the reference edges when possible, with the full mesh as fallback. Only X
+changes. The opposite edge preserves the face inset from the second rail.
+
+The renderer clears reversed `Depth32Float` to zero and compares with
+`GreaterEqual`. Ground and fillers receive a small relative setback. When
+two rail surfaces coincide, the surface closer to its own centreline takes
+priority. Remaining ties follow rail index and builder order. Only adjacent
+compatible rail builders merge, accounting for the higher GPU mesh count.
+`headless_gpu` checks slab, steel and colour-keyed ballast pixels from
+10 to 3,000 m. `block_seams` checks the real rail heights and platform chains
+when `BVE_EAST_RAIL_ROUTE` is set.
+
+### M3.2.3 — Legacy CSV loading and diagnostics
+
+`RouteDocument::load` and `from_text` collect recoverable problems in
+`RouteIndex::warnings`. Each `RouteWarning` identifies the source file, one-based
+line, command and recovery. Clear the selection and open **解碼診斷 / Decoder
+diagnostics** in the Inspector. Hover over a row for the full path and message.
+Unsupported commands stay in the CST. The headless report counts route warnings
+separately from asset failures. For fail-fast checks use `load_strict`,
+`from_text_strict` or `RouteLoadOptions.strict`. Root read and lossless decoding
+errors remain fatal in both modes.
+
+- Disneyland line 519 declares `.Pole(0)`. The number specifies additional
+  rails and the omitted structure index is zero. Both `.Pole(0;3)` and
+  `.Pole(0,3)` select structure 3. On the track, `.Pole 0;0;-1;50` uses
+  structure zero every 50 m. Bare `.PoleEnd` ends the run on rail zero.
+  The editor defaults an omitted interval to one block. The
+  [upstream track parser](https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Route.CsvRw/Namespaces/Track/Track.cs)
+  can inherit a prior interval and initializes newly allocated rail slots to two blocks.
+- [OpenBVE number conversion](https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/OpenBveApi/Math/Math.cs)
+  accepts internal whitespace and leading numeric prefixes. Integer slots check
+  the signed 32-bit range before rounding ties to even. At TMLDN 20144 line
+  5882, rail 2 uses type 1 while the CST retains `0.9`. A bad type on a rail
+  update leaves the previous type and still applies valid offsets.
+- Ground cycles follow the absolute block number. Rail cycles restart on
+  explicit type changes. Position markers such as `41325;;DIH`, full-width
+  semicolons and one-sided L/R forms retain their source spelling.
+  Standalone fragments can infer a missing `With Track` or `With Structure`
+  context with a warning. Includes inherit the parent's active namespace.
+
+Run the read-only library check against a specific route directory in PowerShell.
+
+```powershell
+$env:BVE_ROUTE_LIBRARY = 'F:\openBVE UserData\LegacyContent\Railway\Route'
+cargo test --release -p bve-core --test legacy_routes read_only_route_library -- --nocapture
+```
+
+The local sweep covered **562/562 CSV files**, including hidden files and
+standalone configuration fragments. Every file loaded, integrated and found
+the sibling `Railway\Object`. All **1,341** root and include comparisons
+were byte-exact, counting repeat loads. The old checkout-local
+`F:\openBVE\UserData` directory was absent.
+
+Two TMLDN 20481 Evening variants reference missing `60C.csv` and `60S.csv`
+in `TMLTFO2025\20481`. The loader skips missing alternatives and reports them.
+The Kwun Tong 2016 variants use rail IDs 10000–10002. These exceed the
+`RailIndex(u8)` range and are skipped with diagnostics.
+
+The sweep recorded 22,882 diagnostics. Of these, 22,373 cover unsupported
+commands or unrecognized expressions retained in the CST, including repeated
+simulation commands. Another 398 describe inferred namespaces in standalone
+fragments. The remaining 111 cover numeric conversions, invalid fields and
+missing includes. See [the regression tests](crates/bve-core/tests/legacy_routes.rs).
+
+The 1280×720 release checks used an RTX 5070 Ti with Vulkan. Each check passed
+with zero asset failures, texture failures and GPU validation errors. Startup
+includes parsing, scene planning and the first skeleton frame on an initialized
+GPU. TMLDN exceeded the 200 ms startup target.
+
+| Route | Assets loaded | Textures uploaded | Route warnings | Startup |
+| --- | ---: | ---: | ---: | ---: |
+| Disneyland Resort Line for Depot (DIS-SHD) | 229 | 500 | 86 | 32.8 ms |
+| TMLDN 20144 | 2,958 | 7,581 | 505 | 355.9 ms |
+| East Rail TGMT-EX | 1,476 | 3,843 | 257 | 121.4 ms |
+
+Formatting, Clippy with warnings denied, workspace tests (388 passed, one
+ignored doctest) and rustdoc with warnings denied all passed.
 
 ## Real-content validation
 
@@ -560,7 +734,7 @@ parse error, root-discovery failure, integration failure, or survival at or belo
 cargo run -p bve-core --example smoke_real_route -- "<full path to route.csv>"
 ```
 
-Result for the supplied `MTR East Rail Line ver2024 - TGMT-EX` /
+Historical result before M3.2.3 for the supplied `MTR East Rail Line ver2024 - TGMT-EX` /
 `東鐵線南行 (羅湖→金鐘) [CBTC移動閉塞前車跟馳].csv`:
 
 | Check | Result |
@@ -584,25 +758,15 @@ discovery addition.
 - Milestone 3 stops at read-only visualisation, navigation, picking and inspection.
   No gizmo mutation, undo/redo, bitfield editing, vertex/UV/normal editing, `.animated`
   editing or lofting UI (M4/M5) is implemented.
-- The viewport renders the route track structures, free objects, ground, beacons,
-  signals, sections, limits, stops and stations, but not legacy cylindrical/background
-  skies, distant sound, train placement or scripted dynamic objects. Signal `.animated`
-  assets are shown in their deterministic zero-state snapshot; time-driven animation is
-  not played back.
-- `Track.Form` and `Track.Crack` assets fit the first rail's chord longitudinally.
-  Lateral deformation to match a changing gap between rails remains approximate.
-  The supplied MTR route has no `Track.Form` commands.
-- `Track.Ground` and `Track.Crack` are scanned from the lossless CST (they are not in
-  `RouteIndex`); the scanner mirrors per-file track-position state and does not evaluate
-  `$If` branches. This is sufficient for the supplied route and typical `With Track`
-  includes.
+- Animated objects use a deterministic preview snapshot. The editor does not
+  run a train simulation, play time-driven animations or reproduce distant audio.
+- Centre forms and cracks use a four-corner fit. Meshes with irregular edge
+  profiles may require manual inspection.
 - `.obj`/MTL mesh and OBJ texture paths resolve through `bve-formats`; `.x` assets and
-  DDS textures are not supported. On the supplied route all mesh assets loaded, one
-  corrupt PNG and one unresolved texture fell back to the checkerboard.
-- Texture uploads are single-mip, linear-filtered RGB(A) images (no mip chain,
-  anisotropy or gamma/sRGB conversion of material colours beyond the sRGB render
-  target/sRGB textures). Alpha-blend ordering is per-batch/per-instance back-to-front,
-  not an exact per-triangle global sort; additive work is depth-tested read-only.
+  DDS textures are not supported.
+- Texture uploads use a single mip level with linear filtering. Alpha-blended
+  batches use approximate back-to-front ordering. Animated parts retain authored
+  object order. Additive draws use read-only depth.
 - Culling is CPU AABB frustum + nearest-point draw-distance culling at placement/
   procedural granularity; the full-route alignment polyline is intentionally exempt
   from culling and always drawn as an editor overlay. FPS figures depend on GPU/driver

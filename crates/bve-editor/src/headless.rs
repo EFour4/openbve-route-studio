@@ -76,7 +76,10 @@ pub fn create_gpu_context() -> Result<GpuContext> {
     let device_descriptor = wgpu::DeviceDescriptor {
         label: Some("bve-headless-device"),
         required_features: wgpu::Features::empty(),
-        required_limits: wgpu::Limits::default(),
+        required_limits: wgpu::Limits {
+            max_texture_dimension_2d: adapter.limits().max_texture_dimension_2d,
+            ..Default::default()
+        },
         ..wgpu::DeviceDescriptor::default()
     };
     let (device, queue) = pollster::block_on(adapter.request_device(&device_descriptor))
@@ -216,6 +219,8 @@ pub struct HeadlessReport {
     pub textures_uploaded: usize,
     /// Number of textures that failed to decode/upload.
     pub texture_failures: usize,
+    /// Semantic route diagnostics, counted separately from asset failures.
+    pub route_warnings: usize,
     /// Asset warnings collected.
     pub warnings: usize,
     /// First few non-fatal decoder warnings (texture misses, failed states, ...).
@@ -288,7 +293,10 @@ pub fn run_headless_real_route(
     renderer.ensure_target(width.max(1), height.max(1));
     let gpu_init_ms = gpu_start.elapsed().as_secs_f64() * 1000.0;
 
-    let settings = RenderSettings {
+    // A full-screen sky would make the clear-colour coverage test pass
+    // even for an empty scene. Keep both measured frames geometry-only.
+    let mut settings = RenderSettings {
+        sky: false,
         draw_distance_m: draw_distance_m.clamp(MIN_DRAW_DISTANCE_M, 15_000.0),
         ..RenderSettings::default()
     };
@@ -381,6 +389,8 @@ pub fn run_headless_real_route(
         ) else {
             continue;
         };
+        // Exercise the sky pipeline on intermediate views under validation.
+        settings.sky = index + 1 < positions.len();
         let input = FrameInput {
             scene: &scene,
             library: &library,
@@ -446,6 +456,7 @@ pub fn run_headless_real_route(
         asset_failures,
         textures_uploaded: upload_stats.textures_uploaded,
         texture_failures: renderer.failed_texture_count(),
+        route_warnings: document.index().warnings.len(),
         warnings,
         warning_samples,
         failed_asset_samples,
@@ -482,6 +493,10 @@ pub fn format_report(report: &HeadlessReport) -> String {
     );
     push(
         &mut out,
+        &format!("  route warnings: {}", report.route_warnings),
+    );
+    push(
+        &mut out,
         &format!(
             "  scene: {} entities, {} placements, {} unique assets, {} procedural instances",
             report.scene_counts.entities,
@@ -493,10 +508,11 @@ pub fn format_report(report: &HeadlessReport) -> String {
     push(
         &mut out,
         &format!(
-            "  composition: rails={} walls={} dikes={} forms={} roofs={} cracks={} grounds={} freeobjs={} beacons={} sigf={} sections={} limits={} stops={} stations={}",
+            "  composition: rails={} walls={} dikes={} poles={} forms={} roofs={} cracks={} grounds={} freeobjs={} beacons={} sigf={} sections={} limits={} stops={} stations={}",
             report.scene_counts.rails,
             report.scene_counts.walls,
             report.scene_counts.dikes,
+            report.scene_counts.poles,
             report.scene_counts.forms,
             report.scene_counts.roofs,
             report.scene_counts.cracks,

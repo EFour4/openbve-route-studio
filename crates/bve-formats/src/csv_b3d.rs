@@ -12,27 +12,13 @@
 //! header flushes the previous builder into [`Mesh`] and opens a new one; a
 //! geometry command before the first header implicitly opens a builder. Each
 //! builder starts with one default [`Material`] and appends vertices and faces
-//! as commands are executed in source order. Faces remember the index of the
-//! material that was current when they were created.
+//! as commands are executed in source order.
+//! Colour, emissive, texture, key and blend commands update independent fields
+//! of one material shared by all faces, regardless of command order. Only
+//! explicit All commands affect previously flushed builders.
 //!
-//! The material commands follow openBVE's ordering semantics exactly:
-//!
-//! * `SetColor` / `Color` and `SetEmissiveColor` / `EmissiveColor` modify **all
-//!   materials already present in the current builder**, then append a fresh
-//!   default material for subsequent faces. A colour command therefore affects
-//!   only faces created before it; this is why the writer emits colour commands
-//!   after the vertices and faces of each builder.
-//! * `LoadTexture` / `Load`, `SetDecalTransparentColor` / `Transparent` and
-//!   `SetBlendMode` / `BlendMode` modify all materials currently in the
-//!   builder, so they also apply to faces created earlier.
-//! * Material changes never leak into previously flushed builders.
-//!
-//! When a builder is flushed it is split into one [`SubMesh`] per material
-//! that actually owns faces. Each submesh gets its own compact local vertex
-//! list containing only the referenced builder vertices (in builder-index
-//! order, never duplicated) and a [`BuilderProvenance`] record. The
-//! `material_index` is the index of the material batch inside the source
-//! builder (unused material slots keep their index), while `first_line` and
+//! Each nonempty builder produces one compact [`SubMesh`] in source vertex
+//! order. Its material index is zero. Provenance fields `first_line` and
 //! `last_line` delimit the whole source builder section (one-based, counting
 //! every physical line, including comments and blank lines before the last
 //! command).
@@ -123,9 +109,7 @@
 //! the default and are omitted. Empty meshes serialise to an empty string.
 //!
 //! Re-parsing writer output yields sequential `builder_index` values starting
-//! at zero and `material_index == 0` for every emitted builder (the colour
-//! commands follow the faces, so the faces remain bound to the initial
-//! material). `source_path` is set from the path passed to the reader or to
+//! at zero and `material_index == 0` for every emitted builder. `source_path` is set from the path passed to the reader or to
 //! `parse_*`. `SubMesh::name` and the provenance line numbers are not part of
 //! the wire format. The OBJ-only [`Material::emissive_texture`] and
 //! [`Material::opacity_texture`] fields cannot be expressed by CSV/B3D and are
@@ -826,7 +810,6 @@ fn parse_blend_mode(
 struct FaceRecord {
     indices: Vec<u32>,
     double_sided: bool,
-    material: usize,
 }
 
 struct Builder {
@@ -835,7 +818,7 @@ struct Builder {
     last_line: usize,
     vertices: Vec<Vertex>,
     faces: Vec<FaceRecord>,
-    materials: Vec<Material>,
+    material: Material,
 }
 
 struct Parser<'a> {
@@ -854,7 +837,7 @@ impl Parser<'_> {
             last_line: line,
             vertices: Vec::new(),
             faces: Vec::new(),
-            materials: vec![Material::default()],
+            material: Material::default(),
         });
         self.next_builder_index = self.next_builder_index.saturating_add(1);
     }
@@ -872,7 +855,7 @@ impl Parser<'_> {
         }
     }
 
-    /// Splits the current builder into one submesh per used material batch.
+    /// Compacts referenced vertices while preserving the source builder.
     fn flush_builder(&mut self) {
         let Some(builder) = self.builder.take() else {
             return;
@@ -880,78 +863,60 @@ impl Parser<'_> {
         if builder.faces.is_empty() {
             return;
         }
-        let mut used = vec![false; builder.materials.len()];
-        for face in &builder.faces {
-            if let Some(slot) = used.get_mut(face.material) {
-                *slot = true;
+        let batch_faces = &builder.faces;
+        let mut referenced = vec![false; builder.vertices.len()];
+        for face in batch_faces {
+            for index in &face.indices {
+                if let Some(slot) = referenced.get_mut(*index as usize) {
+                    *slot = true;
+                }
             }
         }
-        for (material_index, is_used) in used.iter().copied().enumerate() {
-            if !is_used {
+        let mut remap: Vec<Option<u32>> = vec![None; builder.vertices.len()];
+        let mut vertices = Vec::new();
+        for (old_index, is_referenced) in referenced.iter().copied().enumerate() {
+            if !is_referenced {
                 continue;
             }
-            let Some(material) = builder.materials.get(material_index).cloned() else {
+            let Some(vertex) = builder.vertices.get(old_index) else {
                 continue;
             };
-            let batch_faces: Vec<&FaceRecord> = builder
-                .faces
-                .iter()
-                .filter(|face| face.material == material_index)
-                .collect();
-            let mut referenced = vec![false; builder.vertices.len()];
-            for face in &batch_faces {
-                for index in &face.indices {
-                    if let Some(slot) = referenced.get_mut(*index as usize) {
-                        *slot = true;
-                    }
-                }
+            if let Some(slot) = remap.get_mut(old_index) {
+                *slot = Some(u32::try_from(vertices.len()).unwrap_or(u32::MAX));
             }
-            let mut remap: Vec<Option<u32>> = vec![None; builder.vertices.len()];
-            let mut vertices = Vec::new();
-            for (old_index, is_referenced) in referenced.iter().copied().enumerate() {
-                if !is_referenced {
-                    continue;
-                }
-                let Some(vertex) = builder.vertices.get(old_index) else {
-                    continue;
-                };
-                if let Some(slot) = remap.get_mut(old_index) {
-                    *slot = Some(u32::try_from(vertices.len()).unwrap_or(u32::MAX));
-                }
-                vertices.push(*vertex);
-            }
-            let faces: Vec<Face> = batch_faces
-                .iter()
-                .map(|face| Face {
-                    indices: face
-                        .indices
-                        .iter()
-                        .map(|index| {
-                            remap
-                                .get(*index as usize)
-                                .copied()
-                                .flatten()
-                                .unwrap_or_default()
-                        })
-                        .collect(),
-                    double_sided: face.double_sided,
-                })
-                .collect();
-            self.mesh.submeshes.push(SubMesh {
-                name: None,
-                vertices,
-                faces,
-                material,
-                provenance: BuilderProvenance {
-                    builder_index: builder.index,
-                    material_index,
-                    source_format: self.format,
-                    source_path: Some(self.path.to_path_buf()),
-                    first_line: builder.first_line,
-                    last_line: builder.last_line,
-                },
-            });
+            vertices.push(*vertex);
         }
+        let faces: Vec<Face> = batch_faces
+            .iter()
+            .map(|face| Face {
+                indices: face
+                    .indices
+                    .iter()
+                    .map(|index| {
+                        remap
+                            .get(*index as usize)
+                            .copied()
+                            .flatten()
+                            .unwrap_or_default()
+                    })
+                    .collect(),
+                double_sided: face.double_sided,
+            })
+            .collect();
+        self.mesh.submeshes.push(SubMesh {
+            name: None,
+            vertices,
+            faces,
+            material: builder.material,
+            provenance: BuilderProvenance {
+                builder_index: builder.index,
+                material_index: 0,
+                source_format: self.format,
+                source_path: Some(self.path.to_path_buf()),
+                first_line: builder.first_line,
+                last_line: builder.last_line,
+            },
+        });
     }
 
     fn execute(
@@ -988,11 +953,9 @@ impl Parser<'_> {
                 } else {
                     parse_face_indices(args, builder.vertices.len(), context)?
                 };
-                let material = builder.materials.len().saturating_sub(1);
                 builder.faces.push(FaceRecord {
                     indices,
                     double_sided,
-                    material,
                 });
             }
             CommandKind::Cube => {
@@ -1189,7 +1152,8 @@ impl Parser<'_> {
                     parse_blend_mode(args, context)?
                 {
                     let builder = self.builder_mut(context)?;
-                    for material in &mut builder.materials {
+                    {
+                        let material = &mut builder.material;
                         material.blend_mode = blend_mode;
                         material.glow_half_distance = glow_half_distance;
                         material.glow_attenuation = glow_attenuation;
@@ -1211,9 +1175,10 @@ impl Parser<'_> {
                     return Ok(());
                 }
                 let builder = self.builder_mut(context)?;
-                for material in &mut builder.materials {
-                    material.daytime_texture = daytime.clone();
-                    material.nighttime_texture = nighttime.clone();
+                {
+                    let material = &mut builder.material;
+                    material.daytime_texture = daytime;
+                    material.nighttime_texture = nighttime;
                 }
             }
             CommandKind::Transparent => {
@@ -1225,7 +1190,8 @@ impl Parser<'_> {
                 let green = context.byte_or(args, 1, "green", 0)?;
                 let blue = context.byte_or(args, 2, "blue", 0)?;
                 let builder = self.builder_mut(context)?;
-                for material in &mut builder.materials {
+                {
+                    let material = &mut builder.material;
                     material.transparent_color = Some([red, green, blue]);
                 }
             }
@@ -1284,14 +1250,14 @@ impl Parser<'_> {
         let color = parse_color_rgba(args, context)?;
         {
             let builder = self.builder_mut(context)?;
-            for material in &mut builder.materials {
+            {
+                let material = &mut builder.material;
                 if emissive {
                     material.emissive_color = [color[0], color[1], color[2]];
                 } else {
                     material.color = color;
                 }
             }
-            builder.materials.push(Material::default());
         }
         if all_builders {
             for submesh in &mut self.mesh.submeshes {
@@ -1461,14 +1427,12 @@ fn append_cube(builder: &mut Builder, size: DVec3) {
         [6, 7, 3, 2],
         [6, 2, 1, 5],
     ];
-    let material = builder.materials.len().saturating_sub(1);
     for quad in quads {
         builder.faces.push(FaceRecord {
             indices: quad
                 .map(|offset| vertex_index(base.saturating_add(offset)))
                 .to_vec(),
             double_sided: false,
-            material,
         });
     }
 }
@@ -1519,7 +1483,6 @@ fn append_cylinder(
         });
         angle += step;
     }
-    let material = builder.materials.len().saturating_sub(1);
     for i in 0..num_faces {
         let i0 = (2 * i + 2) % (2 * num_faces);
         let i1 = (2 * i + 3) % (2 * num_faces);
@@ -1529,7 +1492,6 @@ fn append_cylinder(
         builder.faces.push(FaceRecord {
             indices,
             double_sided: false,
-            material,
         });
     }
     // A two-sided "cylinder" (n=2) has only two vertices per cap, which cannot
@@ -1542,7 +1504,6 @@ fn append_cylinder(
         builder.faces.push(FaceRecord {
             indices,
             double_sided: false,
-            material,
         });
     }
     if upper_cap && num_faces >= 3 {
@@ -1552,7 +1513,6 @@ fn append_cylinder(
         builder.faces.push(FaceRecord {
             indices,
             double_sided: false,
-            material,
         });
     }
 }
@@ -1720,9 +1680,6 @@ fn write_submesh(writer: &mut MeshWriter, submesh: &SubMesh) {
         }
     }
 
-    // Colour commands must follow the faces: under openBVE's semantics they
-    // colour only materials that already exist and push a fresh default for
-    // any later faces.
     let default = Material::default();
     if material.color != default.color {
         let arguments = material.color.map(|channel| channel.to_string()).to_vec();

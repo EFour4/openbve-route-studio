@@ -42,7 +42,7 @@ pub struct PickResult {
 /// Geometry category of a pick hit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PickHitKind {
-    /// An asset mesh instance (static mesh or zero-state animated part).
+    /// An asset mesh instance (static mesh or preview animated part).
     Asset,
     /// A procedural marker (beacon, signal, gate, stop/limit/station marker).
     Marker,

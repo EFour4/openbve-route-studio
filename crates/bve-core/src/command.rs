@@ -201,17 +201,16 @@ fn gap_len(text: &str) -> usize {
 
 fn split_arguments(raw: &str, start: usize, end: usize) -> Vec<ArgToken> {
     let mut args = Vec::new();
-    let bytes = raw.as_bytes();
     let mut depth = 0_i32;
     let mut segment_start = start;
-    for (offset, byte) in bytes[start..end].iter().enumerate() {
+    for (offset, ch) in raw[start..end].char_indices() {
         let index = start + offset;
-        match byte {
-            b'(' => depth = depth.saturating_add(1),
-            b')' => depth = depth.saturating_sub(1),
-            b';' if depth == 0 => {
+        match ch {
+            '(' => depth = depth.saturating_add(1),
+            ')' => depth = depth.saturating_sub(1),
+            ';' | '；' if depth == 0 => {
                 args.push(arg_token(raw, segment_start, index));
-                segment_start = index + 1;
+                segment_start = index + ch.len_utf8();
             }
             _ => {}
         }
