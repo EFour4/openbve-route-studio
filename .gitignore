@@ -14,3 +14,7 @@
 /.codex/
 *.bak
 *.tmp
+
+# Local route backups & legacy agent notes
+/Backups/
+/GEMINI.md
