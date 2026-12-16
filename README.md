@@ -1,0 +1,607 @@
+# openBVE 3D Route & Asset Studio
+
+Native Rust workspace for a WYSIWYG openBVE route, signalling, beacon, and 3D asset editor.
+The work is delivered milestone by milestone. This checkout contains the verified
+**Milestone 1** foundation, **Milestone 2** data/asset layers, and **Milestone 3**
+3D viewport/rendering/picking. Milestones 4 and 5 (gizmo mutation, undo/redo, mesh
+vertex editing, lofting UI) have deliberately not been started.
+
+## Milestone status
+
+| Milestone | Scope | Status |
+| --- | --- | --- |
+| M1 | `bve-core`: lossless route CST/patcher, `$Include`, domain models, `f64` track spline | Complete |
+| M2 | Encoding/asset/block-grid hardening in `bve-core`; `bve-formats` (CSV MeshBuilder, B3D, OBJ/MTL, animated, textures); `bve-mesh-ops` (editing, lofting) | Complete |
+| M3 | `bve-editor`: `eframe`/`egui` + `wgpu` viewport, RTE camera, streaming instanced renderer, CPU BVH ray picking, read-only inspector, headless GPU verification | Complete |
+| M4 | Track/beacon/signal gizmos, bitfield inspector, section/link visualisation, undo/redo | Not started |
+| M5 | `Tab` local asset edit mode, mesh/UV/normal/colour-key tools, `.animated` and lofting UI | Not started |
+
+## Workspace layout
+
+- `Cargo.toml` — workspace manifest, shared lints, and pinned dependency set.
+- `.cargo/config.toml` — Windows `rust-lld` linker configuration for fast iteration.
+- `crates/bve-core/` — route CST, lossless encodings, asset dictionaries, route domain
+  models, exact openBVE block-grid integration, and the `f64` track spline.
+- `crates/bve-formats/` — openBVE MeshBuilder `.csv`, `.b3d`, Wavefront `.obj`/`.mtl`,
+  `.animated` documents/expressions, and colour-key texture processing.
+- `crates/bve-mesh-ops/` — in-editor mesh operations and track-spline lofting.
+- `crates/bve-editor/` — native `eframe`/`egui` workspace with an offscreen `wgpu`
+  route viewport, `f64` camera-relative-origin rendering, background asset streaming,
+  CPU BVH triangle picking, layer/outliner/inspector panels, and a headless GPU test.
+- `crates/bve-core/examples/smoke_real_route.rs` — read-only real-route compatibility
+  diagnostic CLI.
+
+## Domain invariants enforced in M2
+
+- **Native left-handed coordinates in the domain.** Positions use openBVE's
+  `+X` right, `+Y` up, `+Z` forward convention. No renderer Z-flip or winding reversal
+  exists in `bve-core`, `bve-formats`, or `bve-mesh-ops`. Wavefront `.obj` files are
+  read and written in the same native coordinates openBVE uses by default. M3's
+  renderer converts **only at the GPU boundary**: vertices/normals are mirrored once on
+  upload (`z -> -z`, winding reversed), and each frame computes
+  `M_rh_rel = S * T(-camera_lh) * M_lh_world * S` in `f64` before casting to `f32`.
+- **`f64` geometry.** Spline integration, route frames, mesh vertices/normals/UVs, and
+  lofting all use `f64` (`glam::DVec3`/`DVec2`). The route integration and 50 km loft
+  tests verify sub-micrometre frame fidelity. Conversion to `f32` happens only at the
+  GPU boundary, after subtracting the camera position in `f64`.
+- **Lossless source preservation.** Route files keep byte-exact CSTs (BOM, terminators,
+  comments, directives, unsupported commands) and their detected legacy encoding.
+  `.animated` keeps raw lines, terminators, comments, unknown keys, `[Sound]` and
+  `[StateChangeSound]` bodies, and its original encoding.
+- **No `unsafe`, `.unwrap()`, or `.expect()`** in workspace code, including tests.
+  `bve-editor` derives `bytemuck::Pod`/`Zeroable` for GPU structs without handwriting
+  any `unsafe`. Libraries use `thiserror` with path/line diagnostics; the editor uses
+  `anyhow::Result` where appropriate.
+
+## Milestone 2 — Part A: `bve-core` boundary hardening
+
+### Legacy route encoding round-trip
+
+- `RouteDocument::load` auto-detects UTF-8 with or without BOM, Big5 / Big5-HKSCS, and
+  Shift-JIS for the root route and every `$Include` file. `encoding_rs` provides the
+  WHATWG codecs; `chardetng` plus strict-codec validation resolves Big5 versus Shift-JIS.
+- Each loaded `CstFile` stores its detected `TextEncoding` (`file.encoding()`), including
+  `Utf8` versus `Utf8Bom`. File/token spans remain UTF-8 byte spans in the rendered CST.
+- `CstFile::render_bytes()` and `RouteDocument::save_file` / `save_all` write the original
+  encoding. `save_file_utf8` / `save_all_utf8` and `encode_file(id, encoding)` are explicit
+  exports. A legacy save that would need to replace an unrepresentable character returns
+  `CoreError::Encoding` instead of corrupting bytes.
+- `RouteLoadOptions { encoding, object_root }` supports an explicit root encoding
+  (`load_with_options`) and an explicit object root. Includes are auto-detected
+  individually, matching openBVE's per-file encoding handling; nested includes also fall
+  back to root-route-relative paths for real routes that rely on that layout.
+- `$Chr(n)` expands Unicode scalar values after decoding and `Options.*` are parsed from
+  decoded text — verified with Big5 and Shift-JIS routes and mixed-encoding includes.
+- Measured on eight real legacy CSV routes (6 Big5, 1 UTF-8, 1 UTF-8 BOM) plus one `.rw`
+  file preserved textually: every root file re-encodes **byte-for-byte identically** to its source.
+
+### Asset dictionaries and path resolution
+
+`RouteIndex::assets` exposes typed lookups for the tables openBVE routes use:
+
+- `StructureKind`: `Rail`, `FreeObj`, `WallL`, `WallR`, `DikeL`, `DikeR`, `FormL`,
+  `FormR`, `FormCL`, `FormCR`, `RoofL`, `RoofR`, `RoofCL`, `RoofCR`, `CrackL`, `CrackR`,
+  `Ground`, `Beacon` — including real-world `.Rail(0) path` / `With Structure` syntax and
+  canonical `Structure.Rail(0).Load path`.
+- Backgrounds from `Texture.Background(i)`, `Structure.Background(i)`/`Structure.Back(i)`,
+  and indexed `Track.Back(i).Load` (plain `Track.Back 0` selection remains untouched in
+  the CST). `Structure.Pole`/`Structure.Weather` lines are preserved losslessly but are
+  outside the exposed dictionary set.
+- `Signal(i).Load`: both `.animated` (mesh/animated signal) and legacy lamp-texture forms
+  (`Signal(i).Load base; glow`), classified by `SignalAssetForm`; the optional glow path
+  is resolved separately.
+- `AssetEntry` keeps the authored path, resolved path, existence, signal classification,
+  glow fields, and CST origin. Lookup uses `StructureId`, `SignalIndex`, or
+  `BackgroundIndex`; `RouteIndex::resolve_*` returns existing paths directly.
+- Resolution accepts `\` and `/`, collapses `.`/`..`, walks components case-insensitively
+  on every platform (so Windows-authored casing resolves on Linux/macOS), tries
+  `Railway/Object` roots before the route directory, discovers conventional object roots
+  from the route location, and retries extensionless paths with `.b3d`, `.csv`,
+  `.animated`, then `.obj`.
+- `AssetRoots::discover` walks parent directories from the route file and records both the
+  sibling `Railway/Object` root and the `Railway/Sound` root. `RouteDocument::asset_roots()`
+  exposes `object_roots()` and `sound_roots()` (the Sound roots are available for audio
+  tooling; object tables resolve against Object roots and the route directory).
+- Manual real-content check: across eight large current routes, **7,550 of 7,614**
+  declared asset entries resolved to real files; the two routes with missing entries
+  still loaded without error and report `exists = false` with candidate paths.
+
+### Exact openBVE block-grid integration
+
+- `IntegrationMode::OpenBveBlock` is now the default. It reproduces the official
+  `CsvRwRouteParser` block array and `TrackFollower`:
+  - commands snap to `floor(track_pos / block_length + 0.001)`, last authored field in a
+    block wins, state inherits forward, pitch and curve radius are constant per block;
+  - the reverse cant post-process (zero inherits previous, same-sign keeps larger
+    magnitude, opposite signs average) is applied before sampling;
+  - block boundaries use the official `c`/`h`/half-angle `a` closed forms; positions,
+    arbitrary `follow()` queries and direction/cant interpolation are evaluated directly
+    from the containing block start (zero-tangent cubic cant, block pitch);
+  - `RouteIndex::integrate` applies the route's `Options.BlockLength` (default 25 m).
+- `IntegrationMode::SmoothPchip` retains the M1 PCHIP profile as an explicit opt-in only.
+- Independent reference parity tests (their expected values do not call production
+  helpers) over 50 km with curves, pitch, cant, duplicates and non-block-aligned commands
+  report maximum **lateral drift 3.7e-10 m** and **vertical drift 5.6e-10 m** over 62,002
+  queries; boundaries agree to 3.7e-10 m in position. At sub-millimetre offsets the
+  literal C# `sqrt(2r²(1−cos b))` chord loses digits (~1e-7 m longitudinal residual);
+  production uses the algebraically identical stable half-angle chord inside a block
+  while boundaries use the literal official expression.
+- `Track.Height` stays a linearly interpolated ground reference (it does not add to world
+  Y), as established in M1.
+
+## Milestone 2 — Part B: `bve-formats`
+
+### Shared mesh model and encodings
+
+- `Mesh` = ordered `SubMesh` material batches. Each has `f64` vertices (position, normal,
+  UV), convex polygon faces with a double-sided flag, one `Material`, and
+  `BuilderProvenance` (source builder/material index, format, source path, line range).
+- `Material` stores RGBA diffuse, RGB emissive, blend/glow settings, daytime/nighttime
+  textures, exact RGB colour key, and OBJ-only emissive/opacity map paths.
+- Text readers/writers share `text.rs`: auto-detected UTF-8/Big5/Shift-JIS for every
+  asset format, original-encoding round-trip, and explicit-encoding export. Legacy
+  unrepresentable characters are errors, never replacement characters. Real legacy
+  assets saved as UTF-16LE/BE with a BOM are accepted on read (decoded to normal UTF-8
+  text; writes use the requested output encoding).
+- `Mesh::validate` checks finite attributes, polygon arity, and index bounds before writes.
+
+### `.csv` MeshBuilder and `.b3d`
+
+- Full builder execution in both syntaxes: `CreateMeshBuilder`/`[MeshBuilder]`,
+  `AddVertex`/`Vertex`, `AddFace`/`Face`, `AddFace2`/`Face2`, `Cube`, `Cylinder`,
+  `Translate[All]`, `Scale[All]`, `Rotate[All]`, `Shear[All]`, `Mirror[All]`,
+  `SetColor`/`Color`, `SetEmissiveColor`/`EmissiveColor`, `SetBlendMode`/`BlendMode`,
+  `LoadTexture`/`Load`, `SetDecalTransparentColor`/`Transparent`,
+  `SetTextureCoordinates`/`Coordinates`, and `GenerateNormals`/`Normals`.
+- Material ordering matches openBVE: faces bind to the current material; colour commands
+  affect already-created faces and then start a fresh material; `LoadTexture`,
+  transparency and blend commands update all materials in the current builder. Builder
+  sections become one `SubMesh` per used material batch, preserving source line ranges.
+- Transforms follow the official formulas: Rodrigues rotation (degrees, zero axis treated
+  as `(1,0,0)`), inverse-transpose normals and winding reversal for negative-determinant
+  scale, mirror flipping, and the quadratic shear map. `All` variants also transform
+  previously closed builders.
+- `Cube`/`Cylinder` reproduce openBVE's vertex/face layout, cap rules, sign handling and
+  face order. `GenerateNormals`/`Normals` are an editor extension: area-weighted smooth
+  normals over the faces present in the current builder (openBVE itself ignores the
+  command; the original normals remain zero until generated).
+- Writers emit canonical structured `.csv` or `.b3d`: one `CreateMeshBuilder` per
+  submesh, material commands, explicit vertex normals, UVs, and `AddFace`/`AddFace2`
+  (B3D `Face`/`Face2`). Transform state is baked, so a read→write→read cycle is
+  semantically stable. CSV/B3D cannot express OBJ-only emissive/opacity texture maps;
+  those fields are documented as not round-tripped through MeshBuilder formats.
+- `parse_csv`/`parse_b3d` stay strict and report the first path:line problem. File
+  readers (`read_csv`, `read_b3d`, `read_mesh_file`) retry with an internal compatibility
+  pass for real legacy content that openBVE tolerates: VB6-style longest numeric prefix
+  parsing (`25.2.` → 25.2), truncated vector/coordinate lists default to zero, invalid or
+  out-of-range face indices skip that face, colour channels are clamped, and incomplete
+  colour/transparency commands are ignored. The compatibility pass never weakens the
+  strict diagnostic API.
+- Tests cover CSV and B3D round-trips, Cube/Cylinder/cone and negative-height
+  orientation, quarter-turn rotation, `All` transforms, negative scale, shear, mirror
+  winding, material ordering, UV/normals and line-numbered malformed input, plus
+  Big5/Shift-JIS round-trip and the legacy-compatible read path. A real-content sweep
+  parsed **18,265 / 18,265** CSV/B3D files under `Railway/Object` using the file readers
+  (1,348 needed the compatibility pass; strict parsing alone rejects those malformed
+  legacy files), and **6,362 / 6,362** mesh files referenced by the eight large probe
+  routes.
+
+### Wavefront `.obj` + `.mtl`
+
+- Reads `v`/`vt`/`vn`, 1-based and negative indices, all `f` index forms, and fans any
+  polygon into triangles. `o`/`g` and `usemtl` split submeshes; provenance is retained.
+  Missing normals receive per-corner geometric normals.
+- MTL supports `newmtl`, `Kd`, `Ke`, `d`, legacy `Tr`, and `map_Kd`/`map_Ke`/`map_d`
+  (`map_D`), with option-token and quote handling. `mtllib` handles multiple names,
+  quoted/unquoted spaces, and case-insensitive lookup. Missing libraries/materials and
+  invalid indices produce path + line diagnostics.
+- Writes triangulated `.obj` + a sibling `<stem>.mtl` (or a supplied serialization pair),
+  one `material_N` per submesh, unique `vn` for zero normal corners, and no handedness or
+  UV flip. The header avoids exporter names that openBVE's heuristic would treat as a
+  request to flip axes/winding. MTL-only loss of blend/glow/colour-key/night fields is
+  documented.
+- Verified native `+X`/`+Z` and face winding survive round-trip; multiple objects, mixed
+  face forms, Unicode names, legacy encodings and zero-normal export are tested.
+
+### `.animated` documents and formulas
+
+- `AnimatedDocument` is a lossless line document with structured views:
+  `[Include]` (`Position`, file list), `[Object]` (`Position`, `States`, all ten required
+  `*Function` formulas with parsed `FunctionExpr` + source text, `RefreshRate`), and
+  verbatim `PreservedBlock`s for `[Sound]`, `[StateChangeSound]`, unknown sections and
+  leading comments. `FunctionKey` addresses each formula.
+- Patchers rewrite only the selected value bytes (`set_object_position`,
+  `set_object_states`, `set_object_refresh_rate`, `set_object_function`, generic
+  `set_object_value`, `set_include_position`), preserving key casing, spacing, inline
+  comments, terminators (CRLF/LF/CR/EOF), untouched lines and encoding. Missing keys are
+  inserted at section end; all patches validate on a scratch copy and are atomic.
+- RPN/`*Script` and legacy direction/damping keys are preserved raw and never validated as
+  infix formulas. `.animated` also has a local UTF-16LE/BE-with-BOM fallback so 3 real
+  UTF-16 assets load/save losslessly; UTF-16 is outside the required encoding set.
+- `function.rs` provides `tokenize_function`, `parse_function`, `validate_function`, and
+  `FunctionExpr::{evaluate, evaluate_zero, evaluate_state, evaluate_state_zero}` with
+  `FunctionContext` variable overrides (including indexed variables and `pi`).
+  - Infix operators follow openBVE precedence (`unary -`, `/`, `*`, `+ -`, comparisons,
+    `!`, `&`, `^` as XOR, `|`) and functional notation (`Plus[...]`, `If[...]`, `Min[...]`,
+    `Mod[...]`, `Power[...]`, …). All 36 documented functions are implemented.
+  - Comparisons/logicals return `1`/`0`; non-finite/indeterminate results become `0`;
+    divide/modulo/quotient by zero become `0`; `Power` and ties-to-even `Round` follow the
+    documented rules; `If` evaluates only the selected branch.
+  - The static evaluator defaults every variable to `0` (`Random` returns its minimum for
+    deterministic static values), and state evaluation rounds ties-to-even and returns an
+    index only for `0 <= index < state_count`.
+  - Syntax errors carry byte position; animated parsing maps them to `FormatError::Parse`
+    with exact file and 1-based line. Real-content validation parsed **3,283 / 3,283**
+    `.animated` files (34,807 objects, 513 includes).
+
+### Texture loader and exact colour-key cutout
+
+- `load_texture`/`decode_texture` decode PNG, BMP, JPEG, GIF (first frame) and other
+  enabled `image` formats to contiguous top-left row-major **RGBA8** plus a per-pixel
+  `cutout_mask` (`255` opaque, `0` keyed) and `uses_cutout` flag — ready for M3 upload.
+- `ColorKey(R,G,B)` is an exact byte comparison on RGB, ignoring alpha. Matching pixels
+  get `Alpha = 0`; all other bytes, including existing PNG/GIF alpha, are untouched.
+  `load_texture_with_key`, `load_texture_with_transparent`, and
+  `apply_color_key_rgba`/`TextureImage::apply_color_key` expose the operation; applying
+  the same key is idempotent. Replacing a different key is documented as non-reversible
+  (previously keyed alpha cannot be restored). 21 texture tests cover all four formats,
+  alpha preservation, channel-edge near misses, masks, and error paths.
+
+## Milestone 2 — Part C: `bve-mesh-ops`
+
+### In-editor editing primitives
+
+- `Selection` tracks explicit submesh, `FaceId`, and `VertexId` sets; selected submeshes
+  imply their faces/vertices and selected faces imply their vertices. Every operation
+  validates all indices before mutating.
+- `translate`, `rotate` (axis + radians + pivot), and `scale` (pivot, inverse-transpose
+  normals, negative-determinant winding reversal) transform exactly the selected
+  geometry and leave everything else untouched.
+- `face_normal` (Newell), `recompute_normals` (area-weighted smooth normals over selected
+  submeshes/faces/vertex-adjacent faces, no double weighting), and `flip_faces` (reverse
+  winding + negate referenced normals). `set_double_sided`/`toggle_double_sided` map to
+  `AddFace` ↔ `AddFace2` serialization.
+- UV editing: `offset_uv`, `scale_uv` (pivot), `set_uv`, `project_planar_uv` (exact
+  X/Y/Z mappings), and `project_box_uv` (dominant-normal axis with orientation-aware
+  mappings). Shared-vertex UV limitations are documented.
+- Procedural primitives: `create_box` (24 verts / 6 quads, per-face flat normals and
+  0..1 UVs), `create_plane` (XY plane, +Z front, optional double-sided), and
+  `create_cylinder` (upright Y, smooth normals, seamless side UVs, optional cap fans).
+  All carry `Generated` provenance and outward winding.
+- 57 edit tests cover selection resolution, pivot math, normal transforms/reflection,
+  normals/flip, both UV projections, primitives and validation errors.
+
+### Track-spline lofting
+
+- `LoftOptions::new(rail, start, end, profile, material)` plus `with_step`,
+  `with_closed_profile`, `with_caps`, `with_double_sided`, `with_v_scale`, `with_name`.
+  `profile` is `Vec<(Vec2, f32)>` where `Vec2 = glam::DVec2` is local `(x right, y up)` in
+  the rail frame and the scalar is the profile `u` coordinate. Material carries texture
+  information.
+- `loft_track_spline(&TrackSpline, &LoftOptions)` samples start + `step` grid + end, plus
+  openBVE block boundaries (default mode) or curvature-change samples (PCHIP mode), so
+  the step really controls ring density while state breaks stay exact. Each ring uses
+  `spline.follow` (rail 0) or `spline.secondary_rail_at` (any secondary rail); profile
+  points map to `origin + side*x + up*y`, following exact curve, cant and pitch frames
+  including secondary-rail offsets.
+- Side quads use smooth analytic profile normals and per-profile-point `u`;
+  `v = (track_pos − start) × v_scale`. Closed CCW profiles are expected for outward
+  normals; open profiles run bottom→top and face right of the profile tangent. Optional
+  start/end caps use dedicated vertices with ±direction normals, normalized 0..1 planar
+  UVs, and fan triangulation (profiles must be convex/simple).
+- Output is one `Generated` `SubMesh` in a `bve-formats::Mesh`, directly writable as
+  `.obj` or `.csv`. Tests cover straight walls, curved + canted + pitched tubes, caps,
+  secondary rails, sampling/step behavior, validation errors, OBJ and CSV export
+  round-trips, and **50 km `f64` precision** (every ring vertex compared with the exact
+  frame; coordinates exceed `f32` accuracy by a large margin).
+
+## Milestone 3 — 3D viewport, `wgpu` renderer and CPU ray picking
+
+`crates/bve-editor` is a native `eframe`/`egui` application with a real depth-tested
+`wgpu` viewport, `f64` cameras and RTE transforms, background asset streaming, CPU BVH
+picking, and a read-only inspector. M4/M5 mutation, gizmos, undo/redo and vertex
+editing are intentionally not implemented.
+
+![Release GUI at LOW station: platform, canopy, running rails, track alignment overlay and station Inspector](docs/m3-low-station.png)
+
+*Release build on the supplied MTR East Rail Line route, LOW station (4.275 km):
+13,688 visible instances, 2,506 draw calls, ~82–88 FPS on the RTX 5070 Ti.*
+
+### Launch
+
+```powershell
+cargo run --release -p bve-editor -- --route "F:\openBVE\UserData\LegacyContent\Railway\Route\港鐵東鐵線 MTR East Rail Line ver2024 - TGMT-EX\東鐵線南行 (羅湖→金鐘) [CBTC移動閉塞前車跟馳].csv"
+```
+
+Without `--route` the window opens the in-app **Open Route…** dialog; a route can also
+be dropped onto the window. `--help` lists options. The headless GPU smoke check is:
+
+```powershell
+cargo run --release -p bve-editor -- --route "<same route.csv>" --headless-check --width 1280 --height 720
+```
+
+### Dependency discipline
+
+- `eframe 0.35.0` with its `wgpu` backend is the only source of `wgpu`; the renderer
+  imports `eframe::wgpu` (`egui_wgpu::wgpu`) directly. `cargo tree -p bve-editor -i wgpu`
+  shows exactly **one** `wgpu v29.0.4`, and `cargo tree -p bve-editor -i glam` shows
+  exactly one `glam v0.34.3` shared with `bve-core`, `bve-formats` and `bve-mesh-ops`.
+  There is no standalone `wgpu` dependency.
+- `glam 0.34` removed the old inherent `look_to_rh` / `perspective_rh` helpers; the
+  camera uses their exact replacements `glam::dcamera::rh::view::look_to_mat4` and
+  `glam::camera::rh::proj::directx::perspective` (right-handed, Y-up, NDC depth 0..1).
+- No `.unwrap()`, `.expect()` or hand-written `unsafe` exists in `crates/bve-editor`;
+  `bytemuck::Pod`/`Zeroable` are derived for GPU vertex/instance/uniform structs only.
+
+### RTE and handedness
+
+- Camera eye, forward/up/right basis, orbit target, `TrackSpline` followers and all
+  placed world transforms stay in `f64` (`DVec3`/`DMat4`). No global `f32` world
+  position is uploaded.
+- Asset vertices are converted once at upload: `pos_rh = [x, y, -z]`,
+  `normal_rh = [nx, ny, -nz]`, and triangle winding is reversed
+  `[i0, i1, i2] -> [i0, i2, i1]`. Procedural geometry uses the same rule.
+- Per frame, each visible instance matrix is computed in `f64` as
+  `M_rh_rel = S * T(-camera_lh) * M_lh_world * S` (`S = diag(1, 1, -1)`) and only then
+  cast to `Mat4` for the instance buffer. The GPU view is the rotation-only part of the
+  camera view matrix, because instances are already camera-relative; the full world-space
+  view-projection stays in the camera/picking API. A test verifies that the
+  camera-relative path and the world-space `view_projection_rh` path agree in NDC at
+  45 km (within f32 world-space precision).
+- Unit tests cover right-hand curves (yaw `+90° -> +X`), positive pitch climbing
+  (`+Z -> +Y`), cant roll preserving the track frame's up/side, view-space forward
+  `-Z`, pixel-ray round-trips, and 45 km precision (`pixel_ray_roundtrip_at_45_km_is_sub_micrometre`).
+
+### Renderer and streaming architecture
+
+- **Pipelines:** eight instanced mesh pipelines — Opaque / Cutout / AlphaBlend /
+  Additive × Single-sided (`FrontFace::Ccw`, `CullMode::Back`) / Double-sided
+  (`AddFace2` -> `CullMode::None`). Cutout discards `alpha < 0.5` and writes depth;
+  alpha-blended draws are depth-tested without depth writes and sorted far-to-near
+  within each batch and by batch; additive draws use `One/One` with read-only depth.
+  The WGSL shader supplies diffuse colour, emissive colour, texture sampling with
+  repeating UVs, directional sun + hemisphere ambient lighting, and double-sided normal
+  flipping via `front_facing`.
+- **Batching and culling:** CPU view-frustum + nearest-point draw-distance culling
+  (configurable 500–15,000 m, default 3,000 m) feeds instanced `draw_indexed` batches
+  keyed by `(GpuMeshId, SubMeshPipelineKey)`. The full-route Track 0 alignment polyline
+  and the selected-entity wireframe AABB are rendered as always-visible overlays; the
+  grid is depth-tested and toggleable.
+- **Textures:** deduplicated by `(canonical_path, Option<TransparentColorKey>)`; exact
+  RGB colour keys are applied with `bve-formats`; untextured geometry binds a 1x1 white
+  texture and missing/failed textures bind a generated checkerboard. A corrupt or
+  missing real texture therefore never blocks geometry rendering.
+- **Scene coverage:** `Track.FreeObj`; 25 m block `Rail` structures on primary and
+  secondary rails (with a procedural two-rail ribbon fallback, or overlay when toggled);
+  `WallL/R`, `DikeL/R`, `FormL/R/CL/CR`, `RoofL/R/CL/CR`, `CrackL/R`, and `Ground`
+  blocks; zero-state `.animated` assemblies (recursive `[Include]`, `[Object]`,
+  `StateFunction` state selection, zero-state translate/rotate functions) for all
+  `SigF` assets and referenced objects; procedural 3D markers for every `Beacon`
+  (on-rail balise boxes, including `StructureIndex == -1`), `SigF`, `FunctionalSignal`,
+  `Section` block gates, `Limit`, `Stop`, and `Sta`.
+  `Track.Ground` and `Track.Crack` are not in `RouteIndex`, so the scene builder scans
+  the lossless CST with a per-file position walk; `.ground` is stateful, while cracks
+  persist per rail pair and get a procedural gap slab plus a rigid `CrackL/R` asset
+  where declared.
+- **Startup path:** route load, spline integration, scene planning and the skeleton
+  frame (full-route alignment + procedural rails/markers, no meshes) happen
+  synchronously; asset parsing then runs on a background `rayon` pool and results are
+  delivered over crossbeam channels. GPU uploads are progressive with a ~6 ms/frame
+  budget. In `bve-core`, case-insensitive asset resolution now caches directory
+  listings for the duration of one dictionary build, deduplicates dictionary entries
+  through a hash map instead of an O(n²) scan, and avoids both a redundant metadata
+  stat and `GetFullPathName` on absolute candidates. That reduced resolution of the
+  route's 1,703 asset declarations from ~300 ms (uncached walk) to ~30 ms and brought
+  the measured release skeleton path to ~140 ms.
+- **Asset scale on the real route:** 1,446 background jobs produce 59,553 GPU meshes
+  and 3,832 uploaded textures; 1,111,793 triangles are loaded (more than the 2,275
+  referenced source files because `.animated` assemblies expand to multiple states and
+  submeshes).
+
+### Cameras, picking and UI
+
+- **Track-Follow:** `TrackPos` slider, `RailIndex` selector, Cab / Chase toggle, and a
+  Station Jump dropdown (teleports to the station's edited start and selects its
+  marker; current Cab/Chase mode is preserved).
+- **Free-Fly:** `W/A/S/D` move, `Q/E` down/up, right-mouse drag look (left-drag also
+  accepted as a trackpad-friendly alternative; a click still picks), wheel adjusts
+  fly speed from 5 m/s fine detail to 500 m/s, hold `Shift` for a 4× boost.
+- **Orbit:** `F` frames the selected entity/marker and switches to Orbit; Alt+left drag
+  (or plain left drag) rotates; wheel zooms; clicking another object in Orbit re-targets
+  and frames it.
+- **Picking:** a BVH over one world-space AABB per placement plus procedural marker is
+  queried with a `f64` world ray, pruned by exact distance, then refined with
+  Möller–Trumbore in native local coordinates after inverse-transforming the ray by the
+  placement (and animated part) transform. Both triangle sides are accepted. The
+  selected entity is highlighted by a yellow 3D wireframe AABB.
+- **Panels:** top toolbar (Open Route, Reload, camera modes, station jump, TrackPos
+  readout, FPS / visible instances / draw calls, streaming progress, draw distance,
+  layer checkboxes, Grid, procedural rail overlay); left filterable Route Outliner
+  (Stations, Sections, Signals, Beacons, Nearby objects around the current TrackPos);
+  right read-only Inspector (kind/label, TrackPos, RailIndex, pose X/Y/Yaw/Pitch/Roll,
+  beacon Type/Section/Data in decimal+hex, section aspects, station fields, resolved
+  asset path + table/index, mesh vertex/triangle/submesh/part counts, load status, and
+  exact source path, 1-based line, command and raw CST expression); center offscreen
+  viewport with an `egui` native texture and HUD.
+
+### Real-route headless wgpu smoke check
+
+Run with `--headless-check` against the supplied `MTR East Rail Line ver2024 - TGMT-EX`
+route. Final result: **PASS (exit 0), 0 wgpu validation errors**, on
+`NVIDIA GeForce RTX 5070 Ti (Vulkan, DiscreteGpu)`.
+
+| Metric | Result |
+| --- | --- |
+| Adapter / encoding | NVIDIA GeForce RTX 5070 Ti (Vulkan, DiscreteGpu) · Big5-HKSCS |
+| Scene | **20,695 entities**, **20,621 placements**, **1,446 unique asset jobs**, 5,472 procedural instances |
+| Composition | rails 4,486 · walls 1,390 · dikes 6,623 · forms 0 · roofs 0 · cracks 417 · ground 1,697 · FreeObj 5,662 · beacons 331 · `SigF` 29 · sections 30 · limits 0 · stops 15 · stations 15 |
+| Startup (release, GUI-equivalent with GPU already initialised) | route load **59.8 ms** + scene plan **73.1 ms** + skeleton frame **5.5 ms** = **138.4 ms**; repeat run **149.2 ms** (< 200 ms) |
+| Headless harness one-time cost | adapter/device init 470.7 ms; total time-to-skeleton-frame 620.7 ms (not part of route-open in an already-running GUI) |
+| Skeleton frame | 8,339 / 921,600 non-background pixels (0.905% coverage), 16 colour buckets; full-route alignment + procedural rails/markers only |
+| Assets | **1,446 / 1,446 loaded, 0 failed**, 1,111,793 triangles, 59,553 GPU meshes; worker decode 1,092 ms, GPU upload 1,164 ms; textures uploaded 3,832, 1 failed |
+| Decoder warnings | 2: corrupt PNG CRC (`TAP-UNI\cu_staff_front.png`) and one unresolved texture (`...\road\cement_001.png` in `LOW-SHS\swhsewege1b.b3d`); both render with checkerboard fallback, no mesh failures |
+| Last rendered frame | 1280×720; 483 visible instances (120 placements + 4 markers), 58 draw calls, 2,304 submitted triangles; CPU cull 3.8 ms, CPU total 5.39 ms; 24.041% non-background coverage |
+| Culling (last frame) | 1,524 frustum-culled, 19,524 distance-culled, 449 empty, 0 hidden-layer, 0 pending upload |
+| Picking | **25,644 shapes**, build **14.1 ms**, BVH 25,644 items / 8,191 nodes / 4,096 leaves / depth 12; initial centre pick: `FreeObj #553` (`low_013n.b3d`) at 431.30 m, asset-mesh hit |
+| wgpu validation | **0 errors** (scope captured, none) |
+
+Interactive GUI verification (release binary, 1482×952 window, real route):
+
+- at the initial 4.165 km cab view: **82–90 FPS**, 13,424 visible instances, 2,460 draw
+  calls, last-frame CPU ~9–12 ms; at LOW station (4.275 km): **~84 FPS**, 13,688 visible
+  instances, 2,506 draws;
+- after framing a beacon in Orbit at LOW: **156 FPS**, 704 visible instances, 464 draws;
+- checked interactively: station jump/teleport, platform and `FreeObj` picking, beacon
+  picking through the outliner, Inspector fields (including raw CST and provenance),
+  `F` framing, Orbit drag/zoom, Free-Fly switching and `W` movement. FPS is
+  GPU/view-dependent and is reported as observed on the RTX 5070 Ti above.
+
+### Mandatory headless GPU integration test
+
+`crates/bve-editor/tests/headless_gpu.rs::headless_wgpu_multimaterial_render_and_picking_at_45km`
+creates a temporary route at **45,000 m** containing an opaque cube, a colour-keyed
+cutout quad, an `AddFace2` double-sided panel, a zero-state `.animated` object, and a
+`Track.Beacon` with `StructureIndex = -1`. It initialises a real `wgpu` device/queue
+(skipping only if no adapter exists), renders offscreen with the production
+`RouteRenderer`, checks zero validation errors, asserts non-background pixels and
+multiple material colours, then builds the BVH and verifies:
+
+- a pixel ray through the `AddFace2` panel centre hits the correct entity with world
+  point and distance errors below 2 mm at 45 km;
+- opaque and animated-assembly hits resolve to their correct entities;
+- the procedural beacon balise at exactly 45,000 m is pickable as a marker;
+- a miss ray returns `None`.
+
+It **ran and passed on this machine** on the RTX 5070 Ti/Vulkan adapter. The test is
+part of the normal `cargo test --workspace` run.
+
+### Verification
+
+```powershell
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+cargo run --release -p bve-editor -- --route "<real route.csv>" --headless-check
+```
+
+Final M3 verification results:
+
+| Gate | Result |
+| --- | --- |
+| `cargo fmt --all -- --check` | Pass |
+| `cargo clippy --workspace --all-targets -- -D warnings` | Pass, zero warnings |
+| `cargo test --workspace` | **362 passed, 0 failed**, 1 ignored doc-test (includes the headless GPU integration test) |
+| `RUSTDOCFLAGS=-D warnings cargo doc --workspace --no-deps` | Pass |
+| `cargo build --release -p bve-editor` | Pass (exit 0) |
+| Real-route `--headless-check` | **PASS**, 0 wgpu validation errors, route-open-equivalent **138.4 ms** (repeat 149.2 ms) |
+| 60 km @ 1 m release rebuild (carried from M2) | Curved + grade **1.53 ms**, straight **1.21 ms** average (repeated runs 1.5–1.8 / 1.1–1.4 ms) |
+| Source / tests (non-blank Rust lines) | 41 library source files / **32,485** lines + smoke example 978 = **33,463**; 15 test files / **17,841** lines; **51,304** lines total |
+
+Test breakdown: `bve-core` 79, `bve-editor` **83** (82 unit tests + 1 headless GPU
+integration test), `bve-formats` 130 (including 2 doc-tests), `bve-mesh-ops` 70
+(including 1 passing doc-test; 1 long example doc-test ignored). The two release
+performance tests are part of `bve-core`'s 79.
+
+## Real-content validation
+
+Read-only checks against the checkout's `UserData/LegacyContent` were run with
+temporary probe tests (not shipped, so the workspace suite has no dependency on
+local content):
+
+- **Routes:** 8 real CSV routes loaded and integrated with zero failures
+  (9.7–57.5 km extents, 6 Big5 / 1 UTF-8 / 1 UTF-8 BOM; 4 routes exercise
+  includes, up to 12 files). All 8 roots re-encoded byte-for-byte identically.
+  **7,550 / 7,614** declared asset entries resolved to files. A legacy `.rw`
+  file also round-tripped byte-exactly as text (preserved only).
+- **Mesh assets:** **18,265 / 18,265** CSV/B3D files under `Railway/Object` read
+  and validated; **6,362 / 6,362** meshes referenced by the eight probe routes
+  read and validated (1,348 of the full library needed the compatibility read
+  pass; strict parse diagnostics remain available separately).
+- **Animated assets:** **3,283 / 3,283** `.animated` files parsed and validated,
+  covering 34,807 `[Object]` blocks and 513 `[Include]` blocks.
+
+## Read-only real-route diagnostic (`smoke_real_route`)
+
+`crates/bve-core/examples/smoke_real_route.rs` is a read-only compatibility CLI. It snapshots
+the route directory metadata before/after the run (and re-reads the root bytes) to prove no
+writes occurred, checks byte-exact CST round-trip for the root and every loaded include,
+reports syntax/index stress metrics, verifies object/Sound root discovery, and parses every
+resolved `.csv`, `.b3d`, `.obj`, and `.animated` asset reachable from the route, including
+transitive `.animated` States/Include references. It exits non-zero on any byte mismatch,
+parse error, root-discovery failure, integration failure, or survival at or below 99%.
+
+```powershell
+cargo run -p bve-core --example smoke_real_route -- "<full path to route.csv>"
+```
+
+Result for the supplied `MTR East Rail Line ver2024 - TGMT-EX` /
+`東鐵線南行 (羅湖→金鐘) [CBTC移動閉塞前車跟馳].csv`:
+
+| Check | Result |
+| --- | --- |
+| Read-only safety | 149 route-directory files / 27,373,325 bytes unchanged; root bytes unchanged; 0 writes |
+| Lossless CST | 188,990 bytes → 188,990 bytes; root **PASS**; loaded files **12/12** byte-exact; no differing byte |
+| Index | **42.425 km**, 15 stations, 30 sections, 331 beacons, 8,437 commands, 5,662 free objects, 29 `SigF`, 15 stops |
+| Stateful syntax | 1 `With Structure` + 5 `With Track` blocks; **430** included-file Structure assets and **3,664** included-file Track commands parsed under inherited `With` context; 9,037 space-form commands (all **5,662** `.FreeObj` commands use the parenthesis-free form); **59** `;;;` sequences; 619 full-line comment expressions, 0 inline-after-comma comment expressions; 0 errors/warnings |
+| Roots and assets | sibling `Railway/Object` and `Railway/Sound` found; `Structure.*` **1663/1663**, `Signal` **35/35** (all `.animated`), backgrounds 5/5; 0 missing |
+| Batch mesh/animated | direct refs 1,677 (468 `.csv`, 1,021 `.b3d`, 188 `.animated`); closure **2,275** (823 `.csv`, 1,262 `.b3d`, 190 `.animated`); **2,275 parsed, 0 failed**, 0 unresolved; **100.00% survival** |
+| Block-grid integration | 42,426 samples; end `(-3589.186, -21.261, 32606.462)` |
+| CLI result | **PASS** (exit 0) |
+
+The route has no comma-separated inline comment expressions (all 619 comments are full-line);
+the comma-comment form (`25, Track.Pitch(10), ; note`) is covered by the `route_cst` tests.
+No parser, path-resolution, or mesh-command discrepancy remained after the Sound-root
+discovery addition.
+
+## Scope notes and known limitations
+
+- Milestone 3 stops at read-only visualisation, navigation, picking and inspection.
+  No gizmo mutation, undo/redo, bitfield editing, vertex/UV/normal editing, `.animated`
+  editing or lofting UI (M4/M5) is implemented.
+- The viewport renders the route track structures, free objects, ground, beacons,
+  signals, sections, limits, stops and stations, but not legacy cylindrical/background
+  skies, distant sound, train placement or scripted dynamic objects. Signal `.animated`
+  assets are shown in their deterministic zero-state snapshot; time-driven animation is
+  not played back.
+- `Track.Form` platform/roof deformation and `Track.Crack` stretching are approximated
+  rigid placements (form/roof assets at rail 1; a procedural gap slab plus rigid
+  `CrackL/R` asset). The supplied MTR route has no `Track.Form` commands; its
+  `Track.Crack` commands are rendered through the procedural slab path.
+- `Track.Ground` and `Track.Crack` are scanned from the lossless CST (they are not in
+  `RouteIndex`); the scanner mirrors per-file track-position state and does not evaluate
+  `$If` branches. This is sufficient for the supplied route and typical `With Track`
+  includes.
+- `.obj`/MTL mesh and OBJ texture paths resolve through `bve-formats`; `.x` assets and
+  DDS textures are not supported. On the supplied route all mesh assets loaded, one
+  corrupt PNG and one unresolved texture fell back to the checkerboard.
+- Texture uploads are single-mip, linear-filtered RGB(A) images (no mip chain,
+  anisotropy or gamma/sRGB conversion of material colours beyond the sRGB render
+  target/sRGB textures). Alpha-blend ordering is per-batch/per-instance back-to-front,
+  not an exact per-triangle global sort; additive work is depth-tested read-only.
+- Culling is CPU AABB frustum + nearest-point draw-distance culling at placement/
+  procedural granularity; the full-route alignment polyline is intentionally exempt
+  from culling and always drawn as an editor overlay. FPS figures depend on GPU/driver
+  and are measured on the RTX 5070 Ti; no lower-end GPU benchmark is claimed.
+- `cargo build --release -p bve-editor` exits 0. (PowerShell wrappers that pipe cargo's
+  stderr can surface a `NativeCommandError` wrapper message even on a successful
+  build; check `$LASTEXITCODE`, which is 0.) A running GUI locks
+  `target\release\bve-editor.exe`: stop the process before rebuilding, otherwise cargo
+  reports `Access is denied. (os error 5)` while replacing the executable.
+- Route loading semantically parses CSV/`With`-style routes (including `[Track]`-free
+  legacy CSV). Old INI-style `.rw` files are preserved byte-for-byte as CST text but their
+  legacy `[Track]` semantics are not converted in M2; the one real `.rw` probe therefore
+  has zero recognized commands. `.csv` is the supported route syntax.
+- UTF-16 with a BOM is accepted on read for mesh and `.animated` assets, but the recorded
+  encoding model and route pipeline remain the required UTF-8/Big5/Shift-JIS set.
+- CSV/B3D material fields are a subset of the shared `Material`; OBJ-only emissive/opacity
+  maps are not expressible in MeshBuilder formats and are documented as such.
+- Track cap triangulation assumes convex/simple closed profiles; shared-vertex UV
+  projections use last-writer-wins per vertex; the procedural box uses 24 vertices to
+  keep per-face normals/UVs.
+- Legacy type-1 `Transparent` colour keys are exact RGB only; fuzzy/compatible transparency
+  modes are an openBVE runtime option and not part of M2.
+- `RouteIndex` stably sorts Track commands by track position before building the
+  alignment (as in M1). For routes authored out of position order, block-grid "last command
+  in a block wins" therefore follows sorted order rather than file order; no validated
+  real route depends on this edge case.

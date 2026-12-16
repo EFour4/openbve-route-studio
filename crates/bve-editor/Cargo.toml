@@ -1,0 +1,24 @@
+[package]
+name = "bve-editor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "openBVE 3D route viewport: eframe/wgpu renderer, RTE camera, streaming assets, BVH picking, and read-only inspector"
+
+[dependencies]
+anyhow.workspace = true
+bve-core = { path = "../bve-core" }
+bve-formats = { path = "../bve-formats" }
+bytemuck.workspace = true
+crossbeam-channel.workspace = true
+eframe.workspace = true
+glam.workspace = true
+pollster.workspace = true
+rayon.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
