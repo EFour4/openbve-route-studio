@@ -255,7 +255,17 @@ impl Table {
     }
 
     fn label(&self, i: usize, l: Locale) -> String {
-        let (_, _, s) = &self.services[i];
+        let (_, reference, s) = &self.services[i];
+        // Route references may use either separator on every host.
+        let file = reference
+            .trim_matches(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ';'))
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or_default();
+        let name = file
+            .rsplit_once('.')
+            .filter(|(_, ext)| ext.eq_ignore_ascii_case("xml"))
+            .map_or(file, |(stem, _)| stem);
         let stop = s.stops.first();
         let rail = stop.map_or(0, |p| p.rail.0);
         let dir = if stop.is_some_and(|w| w.direction < 0) {
@@ -276,7 +286,7 @@ impl Table {
             .next()
             .unwrap_or("");
         format!(
-            "#{} [{} {rail} · {dir}] {}–{} ({folder})",
+            "{name} · #{} [{} {rail} · {dir}] {}–{} ({folder})",
             i + 1,
             tr(l, "Rail", "軌道"),
             hm(s.start),
@@ -342,6 +352,7 @@ impl Table {
         for dt in &self.interval {
             lines.push((1, format!("{} −{dt} s", cats[1]), &self.player, *dt))
         }
+        let first_service = lines.len();
         for ((_, _, s), (points, name)) in
             self.services.iter().zip(self.graph_cache.iter().zip(names))
         {
@@ -364,7 +375,7 @@ impl Table {
             ui.separator();
             let all = t("All services", "全部班次");
             egui::ComboBox::from_id_salt("diagram-filter")
-                .width(170.)
+                .width(400.)
                 .selected_text(
                     d.selected
                         .and_then(|id| lines.get(id))
@@ -373,14 +384,12 @@ impl Table {
                 .show_ui(ui, |ui| {
                     ui.selectable_value(&mut d.selected, None, all);
                     for (i, (cat, name, _, _)) in lines.iter().enumerate() {
-                        if ui
-                            .selectable_value(
-                                &mut d.selected,
-                                Some(i),
-                                format!("{} · {}", i + 1, name),
-                            )
-                            .clicked()
-                        {
+                        let row = ui.selectable_value(&mut d.selected, Some(i), name.as_str());
+                        let clicked = row.clicked();
+                        if let Some(index) = i.checked_sub(first_service) {
+                            row.on_hover_text(&self.services[index].1);
+                        }
+                        if clicked {
                             d.visible[*cat] = true;
                             picked = Some(i);
                         }
@@ -1437,6 +1446,11 @@ fn included_services_select_and_patch_one_sibling() -> Result<()> {
     let mut tab = Table::default();
     tab.refresh(&d, &files);
     assert_eq!(tab.services.len(), 3);
+    assert!(tab.label(0, Locale::En).starts_with("both · #1 [Rail 3"));
+    assert!(tab.label(2, Locale::En).starts_with("extra · #3 "));
+    let reference = std::mem::replace(&mut tab.services[2].1, r#""Config\R/YH.0147.XML";"#.into());
+    assert!(tab.label(2, Locale::En).starts_with("YH.0147 · #3 "));
+    tab.services[2].1 = reference;
     assert_eq!(tab.draft.directory, "EMU");
     // Exercise real egui pointer hit testing on the second service.
     tab.graph_cache[1] = vec![
@@ -1484,7 +1498,7 @@ fn included_services_select_and_patch_one_sibling() -> Result<()> {
     assert_eq!(tab.draft.directory, "B");
     assert!(tab
         .label(1, Locale::ZhHantHk)
-        .contains("#2 [軌道 3 · 逆行]"));
+        .starts_with("both · #2 [軌道 3 · 逆行]"));
     assert!(!tab.pending_service());
     tab.draft.directory = "Edited".into();
     assert!(tab.pending_service());

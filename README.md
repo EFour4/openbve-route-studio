@@ -63,8 +63,10 @@ CPU picking and a camera-relative wgpu renderer through eframe.
   to balance the graph and table. Use Ctrl+wheel to zoom, drag an axis to
   scale it, or pan with the middle or right button.
 - Click a train line or pick a [service](docs/m4_2_1-timetable-tfo-selector.png)
-  to open its waypoints. The selector includes each train in referenced XML
-  documents. Applying an edit preserves other services in the same file.
+  to open its waypoints. The [graph filter and 班次 selector](docs/m4_2_1-timetable-cbtc-names.png)
+  show the TFO filename first, for example **YH0147 · #4**. The number
+  distinguishes trains sharing an XML file. Hover over a dropdown entry
+  for its route reference. Applying an edit preserves other services in the same file.
   The [stop and timetable page](docs/m4_2_1-timetable-tfo-stops.png) previews
   day and night images and shows the original CSV command on hover.
 
@@ -244,7 +246,9 @@ Set `BVE_EAST`, `BVE_TML` and `BVE_KW` to the respective CSV file paths and run
 to refresh the screenshots in `docs/`. The test loads the routes read-only.
 It checks the rendered frames for checkerboard draws at Sha Tin and Lok Ma Chau,
 opens the service popup, selects the second train and exercises the live
-bridge while the console and timetable are visible.
+bridge while the console and timetable are visible. Optionally set
+`BVE_CBTC` to `東鐵線南行 (羅湖→金鐘) [CBTC移動閉塞前車跟馳].csv` to verify
+that selecting YH0147 in the graph filter displays it in both controls.
 
 The moving test measures the complete offscreen workspace with playback
 active. The camera advances 0.35 m per frame. Each run measures 120 frames

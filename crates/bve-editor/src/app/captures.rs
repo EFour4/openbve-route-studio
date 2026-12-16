@@ -1,4 +1,4 @@
-//! Optional read-only fixture checks. Set BVE_EAST, BVE_TML and BVE_KW to
+//! Optional read-only fixture checks. Set BVE_EAST, BVE_TML, BVE_KW and BVE_CBTC to
 //! route files. Captures are always written into the workspace's docs directory.
 use super::*;
 use anyhow::ensure;
@@ -88,13 +88,20 @@ fn draw_ui(
     Ok(labels)
 }
 
-fn timetable(output: &RouteRenderer, app: &mut EditorApp, ctx: &egui::Context) -> Result<()> {
+fn timetable(
+    output: &RouteRenderer,
+    app: &mut EditorApp,
+    ctx: &egui::Context,
+    cbtc: bool,
+) -> Result<()> {
     app.workspace(3);
     app.studio.table.page = 3;
     for _ in 0..4 {
         draw_ui(output, app, ctx, vec![])?;
     }
-    capture(output, "timetable-tfo-stops")?;
+    if !cbtc {
+        capture(output, "timetable-tfo-stops")?;
+    }
     app.studio.table.page = 2;
     for _ in 0..3 {
         draw_ui(output, app, ctx, vec![])?;
@@ -102,8 +109,14 @@ fn timetable(output: &RouteRenderer, app: &mut EditorApp, ctx: &egui::Context) -
     let labels = draw_ui(output, app, ctx, vec![])?;
     let pos = labels
         .iter()
-        .find(|(s, _)| s.starts_with("#1 ["))
-        .context("first service")?
+        .find(|(s, _)| {
+            if cbtc {
+                s == "全部班次"
+            } else {
+                s.starts_with("TT0141L · #1 [")
+            }
+        })
+        .context("service dropdown")?
         .1;
     let click = |app: &mut EditorApp, pos| -> Result<()> {
         for pressed in [true, false] {
@@ -129,10 +142,35 @@ fn timetable(output: &RouteRenderer, app: &mut EditorApp, ctx: &egui::Context) -
         draw_ui(output, app, ctx, vec![])?;
     }
     let labels = draw_ui(output, app, ctx, vec![])?;
+    if cbtc {
+        let fourth = labels
+            .iter()
+            .find(|(s, _)| s.starts_with("YH0147 · #4 ["))
+            .context("CBTC graph filter service #4")?
+            .1;
+        click(app, fourth)?;
+        for _ in 0..5 {
+            draw_ui(output, app, ctx, vec![])?;
+        }
+        let labels = draw_ui(output, app, ctx, vec![])?;
+        ensure!(
+            labels
+                .iter()
+                .filter(|(s, _)| s.starts_with("YH0147 · #4 ["))
+                .count()
+                == 2,
+            "graph and editor must show the selected TFO name"
+        );
+        click(app, pos)?;
+        for _ in 0..10 {
+            draw_ui(output, app, ctx, vec![])?;
+        }
+        return capture(output, "timetable-cbtc-names");
+    }
     capture(output, "timetable-tfo-selector")?;
     let second = labels
         .iter()
-        .find(|(s, _)| s.starts_with("#2 ["))
+        .find(|(s, _)| s.starts_with("YH0143 · #2 ["))
         .context("service #2")?
         .1;
     click(app, second)?;
@@ -174,7 +212,7 @@ fn capture_real() -> Result<()> {
     app.studio.distance = 5.;
     app.locale = Locale::ZhHantHk;
     app.locale.select(&ctx);
-    for var in ["BVE_EAST", "BVE_TML", "BVE_KW"] {
+    for var in ["BVE_EAST", "BVE_TML", "BVE_KW", "BVE_CBTC"] {
         let Some(path) = std::env::var_os(var) else {
             continue;
         };
@@ -200,6 +238,11 @@ fn capture_real() -> Result<()> {
         ensure!(app.asset_events == app.planned_jobs && r.library.failed_count() == 0);
         app.settings.alignment = false;
         ensure!(app.renderer.uploaded_asset_count() == r.library.loaded_count());
+        if var == "BVE_CBTC" {
+            ensure!(app.studio.table.services.len() == 22);
+            timetable(&output, &mut app, &ctx, true)?;
+            continue;
+        }
         let views = match var {
             "BVE_EAST" => vec![
                 ("ver2022-sht-textures", 27047., -3.55, 3.15, 0.055),
@@ -320,7 +363,7 @@ fn capture_real() -> Result<()> {
         }
         if var == "BVE_EAST" {
             ensure!(app.studio.table.services.len() == 19);
-            timetable(&output, &mut app, &ctx)?;
+            timetable(&output, &mut app, &ctx, false)?;
             // Verify the studio console through its public shortcut.
             let modifiers = egui::Modifiers {
                 ctrl: true,
