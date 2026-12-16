@@ -8,6 +8,26 @@ Explore, edit and preview openBVE routes in a native bilingual 3D editor.
 Inspect assets, lay out track, test platform doors and compare services on a
 time–distance diagram. Review the changed source lines before saving.
 
+## Milestone status
+
+**M4.2.1 is implemented and ready for review.** The latest fix shows the
+TrackFollowingObject (TFO) filename in both timetable selectors. Selecting **YH0147 · #4** in the
+[Lo Wu → Admiralty graph](docs/m4_2_1-timetable-cbtc-names.png) also opens
+that service’s waypoints in the editor.
+
+| Milestone | Scope | Status |
+| --- | --- | --- |
+| M1–M2 | Lossless route editing, track geometry, asset formats and mesh operations | Complete |
+| M3–M3.2.3 | 3D viewport, picking, rail joints, lighting, route browser and legacy CSV diagnostics | Complete |
+| M4 | Placement tools, signalling, beacon payloads and undo history | Ready for review |
+| M4.1 | Authoring workspaces, playback, import, splines and traffic | In review |
+| [M4.2.1](#milestone-421) | Rigid instancing, curve previews, turnouts, texture recovery, timetable, diagnostics and MCP | Verified locally |
+| M5 | Local mesh, UV, normal, colour-key and animation editing in the GUI | Planned, not started |
+
+[Build](#build-and-run) · [Studio Console](#studio-console-and-terminal) ·
+[MCP setup](#connect-an-mcp-client) · [Verification](#verification) ·
+[Route results](#real-route-checks) · [Known limitations](#scope-notes-and-known-limitations)
+
 ## Build and run
 
 On Windows install stable Rust 1.96+ with the MSVC target, Visual Studio
@@ -21,8 +41,11 @@ cargo run --release -p bve-editor
 cargo run --release -p bve-editor -- --route "path/to/route.csv" --headless-check
 ```
 
-Open your own CSV or RW file from **File → Open route**. Use a copy for
-experiments. The route and train libraries are separate from the application.
+Start the editor with the first two commands. The third runs a separate
+offscreen check after you replace the example path with a local CSV.
+Use **File → Open route…** to load a route for editing. The file picker also
+accepts `.rw` files, but legacy INI-style `[Track]` sections are preserved
+as text only. Route and train libraries are supplied separately.
 
 **Architecture** — `bve-core` maintains the lossless route syntax tree and
 track geometry. `bve-formats` reads meshes, materials and animation formulas.
@@ -64,9 +87,9 @@ CPU picking and a camera-relative wgpu renderer through eframe.
   scale it, or pan with the middle or right button.
 - Click a train line or pick a [service](docs/m4_2_1-timetable-tfo-selector.png)
   to open its waypoints. The [graph filter and 班次 selector](docs/m4_2_1-timetable-cbtc-names.png)
-  show the TFO filename first, for example **YH0147 · #4**. The number
+  show the XML filename without its extension. The service number
   distinguishes trains sharing an XML file. Hover over a dropdown entry
-  for its route reference. Applying an edit preserves other services in the same file.
+  for its route reference. Applying an edit preserves the other trains in that file.
   The [stop and timetable page](docs/m4_2_1-timetable-tfo-stops.png) previews
   day and night images and shows the original CSV command on hover.
 
@@ -114,7 +137,8 @@ Review them before sharing.
 ```
 
 `--log-file` appends to the named session file and creates a fresh sibling
-`latest.log`. Custom filenames are outside automatic rotation. The default
+`latest.log`. Reserve `latest.log` and the automatic `session-…` naming
+pattern for the logger. Other custom names are outside rotation. The default
 level is `info`. Other choices are `trace`, `debug`, `warn` and `error`.
 Warnings and errors are flushed immediately. The live proxy uses the GUI log
 unless a proxy log path is supplied.
@@ -129,7 +153,7 @@ or 2024-11-05. After `initialize`, send `notifications/initialized` before
 listing tools or reading resources.
 
 - **Independent workspace** uses `--mcp`. Add `--route` and an absolute
-  CSV or RW filename to open a route at startup. A wgpu adapter is required.
+  CSV path to load a route at startup. A wgpu adapter is required.
   Asset search and capture wait for decoding. Closing stdin ends the session.
 - **Live desktop** uses `--mcp --connect-gui`. In the GUI open **Edit →
   Preferences → System & MCP** (編輯 → 偏好設定 → 系統與 MCP), then enable
@@ -168,7 +192,8 @@ Change the executable path for another checkout. For direct mode use
 
 #### Inspect, preview and save
 
-The five resources are `bve://logs/latest`, `bve://route/summary`,
+The server exposes 14 tools and five resources. The resource URIs are
+`bve://logs/latest`, `bve://route/summary`,
 `bve://route/warnings`, `bve://route/stations` and `bve://editor/selection`.
 
 | Tools | Arguments and results |
@@ -178,12 +203,16 @@ The five resources are `bve://logs/latest`, `bve://route/summary`,
 | `query_track_frame`, `teleport_camera` | Pass `track_pos` in metres. Query returns native f64 pose, radius, pitch, cant and active rails. Teleport accepts an optional `rail`. |
 | `inspect_block_entities` | Pass inclusive `start_m` and `end_m` for scene entities and source commands. |
 | `search_assets` | Filter decoded and missing meshes and textures by `keyword`, `missing_only` and `limit`. |
-| `capture_viewport_png` | Current viewport or optional `track_pos` and `rail`. Optional `width`, `height`, new PNG `path` and `thumbnail`. Without a path it returns a base64 PNG image. Wait for `route.streaming` to be false in the GUI. |
+| `capture_viewport_png` | Render the current camera or supply `track_pos` and optional `rail` for a cab view. Set `width` and `height` from 1 to 4,096 pixels. Provide a new `path` to save the full PNG. Without a path the result is a base64 PNG thumbnail up to 480×270. Set `thumbnail: true` to get both. |
 | `decode_or_pack_beacon` | Pass a 32-bit `payload`, optional `schema` array of fields with `name`, `lsb`, `msb`, optional `scale`, `offset`, `labels`, and optional `values` keyed by field name. |
 | `apply_route_cst_edit`, `undo`, `redo` | Preview a numeric Track argument edit or commit to the shared undo stack. |
 | `save_route_copy` | Pass `path` naming a new directory outside protected UserData. Includes and referenced TFO XML must fit inside the route package. |
 
-For example, inspect a small range first. Use the returned **command node ID**
+In live mode, wait for `route.streaming` to be `false` before capturing.
+Logs, warnings and asset searches default to 100 results and accept a
+`limit` up to 4,096.
+
+For a route edit, inspect a small range first. Use the returned **command node ID**
 and a zero-based argument index. For a Curve command the first argument is
 the radius. Replace the example ID with the one from the current document.
 
@@ -207,6 +236,30 @@ objects is not implemented. The draw distance stays unchanged during playback.
 
 ### Verification
 
+The Windows check on **2026-12-17** used Rust 1.98.1 and editor commit
+`81fd80d`. Formatting, Clippy, documentation and the release build passed.
+The workspace suite reported **445 passed, 0 failed, 2 ignored** with the
+Lo Wu fixture enabled. The two exclusions were the opt-in GPU screenshot
+test and a lofting example. The screenshot test passed separately, including
+the 22-service CBTC route. Older counts and timings in the milestone notes
+describe those earlier builds.
+
+A separate [read-only library check](#m323--legacy-csv-loading-and-diagnostics)
+loaded and integrated **562 CSV files**, including standalone fragments.
+All **1,341** comparisons of route and include files with their original
+bytes passed. The parser reported 22,381 warnings across the library.
+
+Run these checks in PowerShell from the workspace root.
+
+```powershell
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+$env:RUSTDOCFLAGS = '-D warnings'
+cargo doc --workspace --no-deps
+cargo build --release --locked -p bve-editor
+```
+
 Run `cargo test -p bve-editor --test mcp_stdio` for the executable's JSON-RPC
 handshake, resources, route editing, copy, undo and capture. Run
 `cargo test -p bve-editor --lib repl_and_gui_dispatch_share_history` for
@@ -228,29 +281,43 @@ offset, grade, curve and rotated FreeObj.
 
 The release `--headless-check` runs used Vulkan on an RTX 5070 Ti with a
 1600×900 target and a 3,000 m draw distance. All planned jobs completed.
-All three runs had zero asset failures, texture decode failures and wgpu
+All four runs had zero failed asset jobs, texture decode failures and wgpu
 validation errors. Route diagnostics include unsupported commands kept in the CST.
 
-| Route | Completed jobs | Uploaded textures | TFO services | Route diagnostics |
-| --- | ---: | ---: | ---: | ---: |
-| East Rail southbound ver2022 R | 1,381 / 1,381 | 4,279 | 19 | 247 |
-| TMLDN 20144 | 2,957 / 2,957 | 7,581 | 36 | 505 |
-| Kwun Tong Line (2016) | 324 / 324 | 986 | 0 | 205 |
+| Route | Completed jobs | Uploaded textures | TFO services | Route diagnostics | Startup |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| East Rail, Lok Ma Chau → Hung Hom ver2022 R | 1,381 / 1,381 | 4,279 | 19 | 247 | 123.3 ms |
+| East Rail, Lo Wu → Admiralty CBTC | 1,471 / 1,471 | 3,835 | 22 | 257 | 128.8 ms |
+| TMLDN 20144 | 2,957 / 2,957 | 7,581 | 36 | 505 | 312.6 ms |
+| Kwun Tong Line (2016) | 324 / 324 | 986 | 0 | 205 | 32.5 ms |
+
+Startup measures parsing, scene planning and the first skeleton frame with
+the GPU already initialized. Background asset loading continues afterward.
+TMLDN exceeded the 200 ms startup target. Service counts come from the
+separate timetable capture runs.
 
 Kwun Tong also reports 17 missing texture references on its C-Train models.
 These references have no matching file in the route pack. The loader keeps
 the diagnostic and avoids substituting artwork from other rolling stock.
 
-Set `BVE_EAST`, `BVE_TML` and `BVE_KW` to the respective CSV file paths and run
+Set `BVE_EAST` to the Lok Ma Chau CSV, `BVE_TML` to `TMLDN 20144.csv` and
+`BVE_KW` to `Kwun Tong Line(2016).csv`. Run
 `cargo test --release -p bve-editor --lib capture_real -- --ignored --nocapture`
-to refresh the screenshots in `docs/`. The test loads the routes read-only.
-It checks the rendered frames for checkerboard draws at Sha Tin and Lok Ma Chau,
-opens the service popup, selects the second train and exercises the live
-bridge while the console and timetable are visible. Optionally set
+to refresh the screenshots in `docs/`. Only configured routes run. With no
+fixture paths set, this test can pass without loading a route. Check the
+output for the expected job and service counts. The routes are read-only.
+
+With `BVE_EAST` set, the test checks for checkerboard draws at Sha Tin and
+Lok Ma Chau, selects the second service and exercises the live bridge with
+the console and timetable visible. Optionally set
 `BVE_CBTC` to `東鐵線南行 (羅湖→金鐘) [CBTC移動閉塞前車跟馳].csv` to verify
 that selecting YH0147 in the graph filter displays it in both controls.
 
-The moving test measures the complete offscreen workspace with playback
+### Viewport benchmarks
+
+These uncapped offscreen measurements are from the M4.2.1 performance
+pass (`fd01780`). Display refresh, streaming and scene complexity affect
+interactive frame rates. The moving test measures the full workspace with playback
 active. The camera advances 0.35 m per frame. Each run measures 120 frames
 after 30 warm-up frames. The renderer now reuses instance batches and
 skips redundant animation and picking work.
@@ -260,13 +327,13 @@ skips redundant animation and picking work.
 | Sha Tin 27.047 km | 77.2 FPS | 108.1 FPS |
 | Tai Wai 47.000 km | 64.0 FPS | 83.1 FPS |
 
-The following measurements are from one isolated, uncapped offscreen run.
+The fixed-camera tests measure two different workloads.
 Full redraws include culling, per-frame instance uploads and GPU rendering
 at a fixed camera with the clock paused. The renderer reuses wgpu commands
 when the draw list matches. Each sample uses 120 frames after 90 warm-up
 frames. CPU time covers the renderer only. The paused workspace column
 measures 60 complete egui frames compositing a retained 3D target.
-Camera movement, playback, streaming and display refresh can change these rates.
+It measures UI compositing speed while the viewport image stays unchanged.
 
 | Location | Full redraw FPS | Mean CPU ms | Paused workspace FPS |
 | --- | ---: | ---: | ---: |
@@ -276,28 +343,6 @@ Camera movement, playback, streaming and display refresh can change these rates.
 | Sha Tin 27.047 km | 272.5 | 3.61 | 2,189.0 |
 | Lok Ma Chau 0.340 km | 1,354.7 | 0.71 | 2,060.2 |
 | Whampoa 0.840 km | 856.4 | 1.14 | 1,734.0 |
-
-## License
-
-The code is available under [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE)
-at your option. Third-party routes, trains and artwork remain with their
-respective owners. See [Contributing](CONTRIBUTING.md) and [CI](.github/workflows/ci.yml).
-
-## Milestone status
-
-| Milestone | Scope | Status |
-| --- | --- | --- |
-| M1 | `bve-core`: lossless route CST/patcher, `$Include`, domain models, `f64` track spline | Complete |
-| M2 | Encoding/asset/block-grid hardening in `bve-core`; `bve-formats` (CSV MeshBuilder, B3D, OBJ/MTL, animated, textures); `bve-mesh-ops` (editing, lofting) | Complete |
-| M3 | `bve-editor`: `eframe`/`egui` + `wgpu` viewport, RTE camera, streaming instanced renderer, CPU BVH ray picking, read-only inspector, headless GPU verification | Complete |
-| M3.1 | Rail-specific 3D chords, secondary offset interpolation and 25 m joint checks | Complete |
-| M3.2 | Track fillers, overhead line equipment, materials, daylight, PIDS preview and bilingual route browser | Complete |
-| M3.2.1–3.2.2 | Curved platform attachments, wall and dike lifetimes, filler geometry and trackbed depth | Complete |
-| M3.2.3 | Legacy CSV defaults, VB6 numbers, recoverable indexing and Inspector diagnostics | Complete |
-| M4 | Track/beacon/signal gizmos, bitfield inspector, section/link visualisation, undo/redo | Ready for review |
-| M4.1 | Authoring workspaces, route protection, playback, alignment, imports, splines and traffic | In review with limitations below |
-| M4.2.1 | Rigid rail instancing, edited-curve preview, turnouts, animation bench, full timetable, DPI scaling, Studio Console, rotating logs, MCP and viewport performance | In review |
-| M5 | `Tab` local asset edit mode, mesh/UV/normal/colour-key tools and animated file editing | Not started |
 
 ## Workspace layout
 
@@ -310,7 +355,7 @@ respective owners. See [Contributing](CONTRIBUTING.md) and [CI](.github/workflow
 - `crates/bve-mesh-ops/` — in-editor mesh operations and track-spline lofting.
 - `crates/bve-editor/` — native `eframe`/`egui` workspace with an offscreen `wgpu`
   route viewport, `f64` camera-relative-origin rendering, background asset streaming,
-  CPU BVH triangle picking, layer/outliner/inspector panels, and a headless GPU test.
+  CPU BVH picking, editing panels, logging, Studio commands, MCP and GPU checks.
 - `crates/bve-core/examples/smoke_real_route.rs` — read-only real-route compatibility
   diagnostic CLI.
 
@@ -364,12 +409,13 @@ respective owners. See [Contributing](CONTRIBUTING.md) and [CI](.github/workflow
 
 - `StructureKind`: `Rail`, `FreeObj`, `WallL`, `WallR`, `DikeL`, `DikeR`, `FormL`,
   `FormR`, `FormCL`, `FormCR`, `RoofL`, `RoofR`, `RoofCL`, `RoofCR`, `CrackL`, `CrackR`,
-  `Ground`, `Beacon` — including real-world `.Rail(0) path` / `With Structure` syntax and
-  canonical `Structure.Rail(0).Load path`.
+  `Ground`, `Beacon` and `Pole(RailIndex)`. The parser accepts both
+  `.Rail(0) path` under `With Structure` and `Structure.Rail(0).Load path`.
+  Pole tables use the number of additional rails and a structure index.
 - Backgrounds from `Texture.Background(i)`, `Structure.Background(i)`/`Structure.Back(i)`,
   and indexed `Track.Back(i).Load` (plain `Track.Back 0` selection remains untouched in
-  the CST). `Structure.Pole`/`Structure.Weather` lines are preserved losslessly but are
-  outside the exposed dictionary set.
+  the CST).
+  `Structure.Weather` is preserved outside the exposed dictionary set.
 - `Signal(i).Load`: both `.animated` (mesh/animated signal) and legacy lamp-texture forms
   (`Signal(i).Load base; glow`), classified by `SignalAssetForm`; the optional glow path
   is resolved separately.
@@ -380,12 +426,12 @@ respective owners. See [Contributing](CONTRIBUTING.md) and [CI](.github/workflow
   on every platform (so Windows-authored casing resolves on Linux/macOS), tries
   `Railway/Object` roots before the route directory, discovers conventional object roots
   from the route location, and retries extensionless paths with `.b3d`, `.csv`,
-  `.animated`, then `.obj`.
+  `.animated`, `.x`, then `.obj`.
 - `AssetRoots::discover` walks parent directories from the route file and records both the
   sibling `Railway/Object` root and the `Railway/Sound` root. `RouteDocument::asset_roots()`
   exposes `object_roots()` and `sound_roots()` (the Sound roots are available for audio
   tooling; object tables resolve against Object roots and the route directory).
-- Manual real-content check: across eight large current routes, **7,550 of 7,614**
+- Manual real-content check: across eight routes in the M2 sample, **7,550 of 7,614**
   declared asset entries resolved to real files; the two routes with missing entries
   still loaded without error and report `exists = false` with candidate paths.
 
@@ -393,8 +439,9 @@ respective owners. See [Contributing](CONTRIBUTING.md) and [CI](.github/workflow
 
 - `IntegrationMode::OpenBveBlock` is now the default. It reproduces the official
   `CsvRwRouteParser` block array and `TrackFollower`:
-  - commands snap to `floor(track_pos / block_length + 0.001)`, last authored field in a
-    block wins, state inherits forward, pitch and curve radius are constant per block;
+  - Commands snap to `floor(track_pos / block_length + 0.001)`. After stable
+    mileage sorting, the last value for each field in a block wins. State
+    carries forward. Pitch and curve radius are constant per block.
   - the reverse cant post-process (zero inherits previous, same-sign keeps larger
     magnitude, opposite signs average) is applied before sampling;
   - block boundaries use the official `c`/`h`/half-angle `a` closed forms; positions,
@@ -519,16 +566,19 @@ respective owners. See [Contributing](CONTRIBUTING.md) and [CI](.github/workflow
 
 ### Texture loader and exact colour-key cutout
 
-- `load_texture`/`decode_texture` decode PNG, BMP, JPEG, GIF (first frame) and other
-  enabled `image` formats to contiguous top-left row-major **RGBA8** plus a per-pixel
-  `cutout_mask` (`255` opaque, `0` keyed) and `uses_cutout` flag — ready for M3 upload.
+- `load_texture` and `decode_texture` inspect file contents so a JPEG named
+  `.png` can load correctly. Supported formats include PNG, BMP, JPEG, GIF
+  (first frame), TGA, TIFF and a subset of DDS. Recovery paths handle some
+  malformed BMP headers and PNG checksums. The output is top-left row-major
+  **RGBA8** with a per-pixel `cutout_mask` (`255` opaque, `0` keyed) and a
+  `uses_cutout` flag.
 - `ColorKey(R,G,B)` is an exact byte comparison on RGB, ignoring alpha. Matching pixels
   get `Alpha = 0`; all other bytes, including existing PNG/GIF alpha, are untouched.
   `load_texture_with_key`, `load_texture_with_transparent`, and
   `apply_color_key_rgba`/`TextureImage::apply_color_key` expose the operation; applying
   the same key is idempotent. Replacing a different key is documented as non-reversible
-  (previously keyed alpha cannot be restored). 21 texture tests cover all four formats,
-  alpha preservation, channel-edge near misses, masks, and error paths.
+  (previously keyed alpha cannot be restored). Tests cover misnamed files, legacy BMP and DDS,
+  alpha preservation, channel-edge near misses, masks and error paths.
 
 ## Milestone 2 — Part C: `bve-mesh-ops`
 
@@ -696,15 +746,11 @@ cargo run --release -p bve-editor -- --route "<same route.csv>" --headless-check
   Möller–Trumbore in native local coordinates after inverse-transforming the ray by the
   placement (and animated part) transform. Both triangle sides are accepted. The
   selected entity is highlighted by a yellow 3D wireframe AABB.
-- **Panels:** top toolbar (Open Route, Reload, camera modes, station jump, TrackPos
-  readout, FPS / visible instances / draw calls, streaming progress, draw distance,
-  layer checkboxes, Grid, procedural rail overlay); left filterable Route Outliner
-  (Stations, Sections, Signals, Beacons, Nearby objects around the current TrackPos);
-  right read-only Inspector (kind/label, TrackPos, RailIndex, pose X/Y/Yaw/Pitch/Roll,
-  beacon Type/Section/Data in decimal+hex, section aspects, station fields, resolved
-  asset path + table/index, mesh vertex/triangle/submesh/part counts, load status, and
-  exact source path, 1-based line, command and raw CST expression); center offscreen
-  viewport with an `egui` native texture and HUD.
+- Open and reload routes from **File**. The 3D toolbar contains
+  camera controls, station jumps and **Overlays**. Filter the Route Outliner
+  by stations, sections, signals, beacons or nearby objects. The Inspector
+  shows the source path, line, raw command, asset status and mesh counts.
+  Supported commands have [editable fields](#milestone-4--interactive-route-editing).
 
 ### Original M3 real-route headless wgpu smoke check
 
@@ -757,15 +803,9 @@ multiple material colours, then builds the BVH and verifies:
 It **ran and passed on this machine** on the RTX 5070 Ti/Vulkan adapter. The test is
 part of the normal `cargo test --workspace` run.
 
-### Verification
+### Historical M3 verification
 
-```powershell
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
-cargo run --release -p bve-editor -- --route "<real route.csv>" --headless-check
-```
+See the [current PowerShell checks](#verification) for the latest build.
 
 Final M3 verification results:
 
@@ -774,7 +814,7 @@ Final M3 verification results:
 | `cargo fmt --all -- --check` | Pass |
 | `cargo clippy --workspace --all-targets -- -D warnings` | Pass, zero warnings |
 | `cargo test --workspace` | **362 passed, 0 failed**, 1 ignored doc-test (includes the headless GPU integration test) |
-| `RUSTDOCFLAGS=-D warnings cargo doc --workspace --no-deps` | Pass |
+| Rustdoc with warnings denied | Pass |
 | `cargo build --release -p bve-editor` | Pass (exit 0) |
 | Real-route `--headless-check` | **PASS**, 0 wgpu validation errors, route-open-equivalent **138.4 ms** (repeat 149.2 ms) |
 | 60 km @ 1 m release rebuild (carried from M2) | Curved + grade **1.53 ms**, straight **1.21 ms** average (repeated runs 1.5–1.8 / 1.1–1.4 ms) |
@@ -813,7 +853,7 @@ to reveal the tunnel surfaces. This CSV includes `NSL2023.csv` at +3,900 m.
 
 ## Milestone 3.2 — Visual checks and route browser
 
-The editor starts in 繁體中文. Use Edit → Preferences → Interface to switch to English.
+The default language is 繁體中文. Use Edit → Preferences → Interface to switch to English.
 **開啟路線… / Open Route…** offers the system picker, a folder browser, known
 `Railway/Route` folders and ten recent routes. Paste a quoted or unquoted path
 and press Enter to load it. Recent paths are stored in the user's local state
@@ -949,7 +989,7 @@ $env:BVE_ROUTE_LIBRARY = 'path/to/Railway/Route'
 cargo test --release -p bve-core --test legacy_routes read_only_route_library -- --nocapture
 ```
 
-The local sweep covered **562/562 CSV files**, including hidden files and
+The historical M3.2.3 sweep covered **562/562 CSV files**, including hidden files and
 standalone configuration fragments. Every file loaded, integrated and found
 the sibling `Railway\Object`. All **1,341** root and include comparisons
 were byte-exact, counting repeat loads. The old checkout-local
@@ -960,13 +1000,13 @@ in `TMLTFO2025\20481`. The loader skips missing alternatives and reports them.
 The Kwun Tong 2016 variants use rail IDs 10000–10002. The M3.2.3 sweep skipped
 those IDs. Milestone 4 widens the type and removes that limitation.
 
-The sweep recorded 22,882 diagnostics. Of these, 22,373 cover unsupported
+The M3.2.3 sweep recorded 22,882 diagnostics. Of these, 22,373 cover unsupported
 commands or unrecognized expressions retained in the CST, including repeated
 simulation commands. Another 398 describe inferred namespaces in standalone
 fragments. The remaining 111 cover numeric conversions, invalid fields and
 missing includes. See [the regression tests](crates/bve-core/tests/legacy_routes.rs).
 
-The 1280×720 release checks used an RTX 5070 Ti with Vulkan. Each check passed
+The M3.2.3 release checks at 1280×720 used an RTX 5070 Ti with Vulkan. Each check passed
 with zero asset failures, texture failures and GPU validation errors. Startup
 includes parsing, scene planning and the first skeleton frame on an initialized
 GPU. TMLDN exceeded the 200 ms startup target.
@@ -1004,13 +1044,15 @@ The editor never auto-saves. In-place saves preflight all modified sources for
 external changes and encoding errors, keep the first sibling `.bak` by default,
 and replace each file via a temporary file in its own directory. Replacement
 is atomic per file. A disk failure partway through a multi-file save can leave
-the remaining files dirty. A copy exports the root and loaded includes into a
-**new folder** you name, preserving relative paths. By default the editor opens
-the saved package with a fresh history. Clear **Switch active route to saved copy**
+the remaining files dirty. A copy exports the root, loaded includes
+and referenced TFO XML into a **new folder** you name, preserving relative
+paths. By default the editor opens the saved package with a fresh history.
+Clear **Switch active route to saved copy**
 to stay on the original with its unsaved changes.
 Includes outside the route folder require separate handling. Object and sound
-libraries stay in their existing locations. The two local UserData trees on F:
-are protected by default. See the M4.1 save controls below.
+libraries stay in their existing locations. The GUI protects
+`F:\openBVE UserData` and `F:\openBVE\UserData`
+by default. MCP route saves require a new folder outside both trees.
 
 Patches retain original encodings, comments and untouched tokens such as
 `0.9`. Relocation emits a self-contained Track command in the root file.
@@ -1072,7 +1114,7 @@ glam (0.34.3). The UI opens in 繁體中文 unless the saved language is English
   and rail slide. The top tabs switch between 路線佈局, 線形與換軌, 信號與應答器,
   時間表與 AI 列車, 連續樣條 and 物件與轉檔. The viewport header contains the
   camera, station jumps and overlays.
-- **Ctrl+,** opens 偏好設定. Search the seven categories and choose **Apply &
+- **Ctrl+,** opens 偏好設定. Search the eight categories and choose **Apply &
   save preferences**. On Windows the file is `%APPDATA%/openBVE Studio/preferences.json`.
   **Save & Load** controls the UserData lock, first backup and copy switching.
 - **Ctrl+S** opens a review of changed route lines and newly referenced traffic
@@ -1144,7 +1186,7 @@ Pass-through speed transitions and train signalling are approximations.
 
 ### Verification scope
 
-The East Rail read-only check on an RTX 5070 Ti loaded 1,476 assets with
+The M4.1 East Rail read-only check on an RTX 5070 Ti loaded 1,476 assets with
 zero failed uploads and zero wgpu validation errors. The route reported 257
 non-fatal parser diagnostics. The release 42 km fixture averaged about 0.11 ms
 for integration alone. Full scene rebuild, BVH and sustained playback across
@@ -1156,7 +1198,7 @@ compatibility checks.
 
 ## Real-content validation
 
-Read-only checks against the checkout's `UserData/LegacyContent` were run with
+The original M2 checks against `UserData/LegacyContent` used
 temporary probe tests (not shipped, so the workspace suite has no dependency on
 local content):
 
@@ -1213,7 +1255,7 @@ discovery addition.
 - Centre forms and cracks use a four-corner fit. Meshes with irregular edge
   profiles may require manual inspection.
 - `.obj`/MTL mesh and OBJ texture paths resolve through `bve-formats`; DirectX X also loads natively.
-  The native texture decoder has no general DDS support.
+  DDS support covers DXT1/3/5 and selected 16-, 24- and 32-bit RGB layouts.
 - Texture uploads use a single mip level with linear filtering. Alpha-blended
   batches use approximate back-to-front ordering. Animated parts retain authored
   object order. Additive draws use read-only depth.
@@ -1221,14 +1263,11 @@ discovery addition.
   procedural granularity; the full-route alignment polyline is intentionally exempt
   from culling and always drawn as an editor overlay. FPS figures depend on GPU/driver
   and are measured on the RTX 5070 Ti; no lower-end GPU benchmark is claimed.
-- `cargo build --release -p bve-editor` exits 0. (PowerShell wrappers that pipe cargo's
-  stderr can surface a `NativeCommandError` wrapper message even on a successful
-  build; check `$LASTEXITCODE`, which is 0.) A running GUI locks
-  `target\release\bve-editor.exe`: stop the process before rebuilding, otherwise cargo
-  reports `Access is denied. (os error 5)` while replacing the executable.
+- On Windows, close any running copy of `target\release\bve-editor.exe` before
+  rebuilding it. Windows can deny access when Cargo replaces the executable.
 - Route loading semantically parses CSV/`With`-style routes (including `[Track]`-free
   legacy CSV). Old INI-style `.rw` files are preserved byte-for-byte as CST text but their
-  legacy `[Track]` semantics are not converted in M2; the one real `.rw` probe therefore
+  legacy `[Track]` semantics are not converted; the one real `.rw` probe therefore
   has zero recognized commands. `.csv` is the supported route syntax.
 - UTF-16 with a BOM is accepted on read for mesh and `.animated` assets, but the recorded
   encoding model and route pipeline remain the required UTF-8/Big5/Shift-JIS set.
@@ -1243,3 +1282,9 @@ discovery addition.
   alignment (as in M1). For routes authored out of position order, block-grid "last command
   in a block wins" therefore follows sorted order rather than file order; no validated
   real route depends on this edge case.
+
+## License
+
+The code is available under [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE)
+at your option. Third-party routes, trains and artwork remain with their
+respective owners. See [Contributing](CONTRIBUTING.md) and [CI](.github/workflows/ci.yml).
