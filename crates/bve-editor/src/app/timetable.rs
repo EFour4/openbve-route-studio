@@ -1,5 +1,6 @@
 //! Clock, train graph and traffic transactions.
 use super::*;
+mod announcements;
 use bve_core::{
     traffic::{preceding, Service, Waypoint},
     CstNodeId, RouteIndex, Seconds,
@@ -20,6 +21,7 @@ pub(super) struct Table {
     pub floating: bool,
     texture_index: u32,
     thumbnails: BTreeMap<String, Option<egui::TextureHandle>>,
+    announcements: announcements::Panel,
     stop_fields: std::collections::HashMap<(CstNodeId, usize), String>,
     pub draft: Service,
     pub services: Vec<(Option<CstNodeId>, String, Service)>,
@@ -60,7 +62,7 @@ fn time_arg(s: &str, c: Clock) -> String {
         c.csv()
     }
 }
-fn shift(idx: &RouteIndex, start: usize, seconds: i64) -> Vec<Patch> {
+pub(super) fn shift(idx: &RouteIndex, start: usize, seconds: i64) -> Vec<Patch> {
     let mut ops = vec![];
     for s in idx.stations.iter().skip(start) {
         for (i, v) in [(1, &s.arrival_time), (2, &s.departure_time)] {
@@ -84,7 +86,73 @@ fn travel(idx: &RouteIndex, a: f64, b: f64) -> f64 {
     }
     total + (b - x) * 3.6 / limit
 }
+pub(super) fn estimate(idx: &RouteIndex, fallback: Clock) -> Vec<Patch> {
+    let mut ops = Vec::new();
+    let mut prev = None;
+    for s in &idx.stations {
+        if let Some((p, clock)) = prev {
+            let arrival: Clock = Clock(clock).shift(travel(idx, p, s.track_pos.0).ceil() as i64);
+            let departure = arrival.shift(s.stop_duration.map_or(20., |v| v.0) as i64);
+            ops.push(Patch::Set(s.origin.node, 1, arrival.csv()));
+            ops.push(Patch::Set(s.origin.node, 2, departure.csv()));
+            prev = Some((s.track_pos.0, departure.0))
+        } else {
+            prev = Some((
+                s.track_pos.0,
+                token(&s.departure_time)
+                    .or_else(|| token(&s.arrival_time))
+                    .unwrap_or(fallback)
+                    .0,
+            ))
+        }
+    }
+
+    ops
+}
+pub(super) fn generate_pretrain(idx: &RouteIndex, seconds: i64) -> Vec<Patch> {
+    let mut ops = Vec::new();
+    for d in &idx.traffic {
+        if d.name == "track.pretrain" {
+            ops.push(Patch::Delete(d.origin.node))
+        }
+    }
+    for s in &idx.stations {
+        if let Some(c) = token(&s.arrival_time).or_else(|| token(&s.departure_time)) {
+            ops.push(Patch::Insert(
+                Some(s.track_pos),
+                format!("Track.PreTrain {}", c.shift(seconds).csv()),
+            ))
+        }
+    }
+
+    ops
+}
+pub(super) fn next_xml_name(doc: &RouteDocument, companions: &BTreeMap<String, String>) -> String {
+    let mut i = 1;
+    loop {
+        let name = format!("traffic-{i}.xml");
+        if !companions.contains_key(&name)
+            && !doc.asset_roots().route_dir().join(&name).exists()
+            && !doc.index().traffic.iter().any(|d| {
+                d.name.ends_with(".tfoxml")
+                    && d.values
+                        .first()
+                        .is_some_and(|v| v.eq_ignore_ascii_case(&name))
+            })
+        {
+            return name;
+        }
+        i += 1;
+    }
+}
 impl Table {
+    #[cfg(test)]
+    pub(super) fn select_first_announcement(&mut self, doc: &RouteDocument) {
+        self.announcements.select_first(doc);
+    }
+    pub(super) fn pending_announcement(&self) -> bool {
+        self.announcements.pending()
+    }
     pub(super) fn pending_service(&self) -> bool {
         let default = Service::default();
         let original = self
@@ -143,19 +211,36 @@ impl Table {
         // transactions must not re-open trains or resample their full graphs.
         // A token edit before a traffic directive may shift its byte range.
         // Only semantic changes require replacing the active service draft.
-        if self.directives.len() == idx.traffic.len()
-            && self.directives.iter().zip(&idx.traffic).all(|(a, b)| {
-                a.origin.node == b.origin.node
-                    && a.origin.span.file == b.origin.span.file
-                    && a.name == b.name
-                    && a.values == b.values
-                    && a.position == b.position
-            })
+        // Announcement changes should not discard the active train draft or
+        // resample every service graph.
+        self.announcements.refresh();
+        let train_directives = idx.traffic.iter().filter(|d| !d.is_announcement());
+        if self.directives.len() == train_directives.clone().count()
+            && self
+                .directives
+                .iter()
+                .zip(train_directives.clone())
+                .all(|(a, b)| {
+                    a.origin.node == b.origin.node
+                        && a.origin.span.file == b.origin.span.file
+                        && a.name == b.name
+                        && a.values == b.values
+                        && a.position == b.position
+                })
         {
             return false;
         }
+        // An unrelated edit (such as a new PreTrain) can invalidate the graph
+        // while a service is being authored. Identify its XML sibling by source,
+        // never by a row number that might have shifted since the last refresh.
+        let pending = self.pending_service();
+        let previous = self.selected_service.and_then(|i| {
+            let (id, file, _) = self.services.get(i)?;
+            let ordinal = self.services[..i].iter().filter(|s| s.0 == *id).count();
+            Some((*id, file.clone(), ordinal))
+        });
         self.graph.selected = None;
-        self.directives.clone_from(&idx.traffic);
+        self.directives = train_directives.cloned().collect();
         self.services.clear();
         self.pre.clear();
         self.pre_mileage.clear();
@@ -226,11 +311,36 @@ impl Table {
                 points
             })
             .collect();
+        let retained = previous.and_then(|(id, file, ordinal)| {
+            self.services
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.0 == id && s.1 == file)
+                .nth(ordinal)
+                .map(|(i, _)| i)
+        });
+        if pending {
+            if self.editing.is_some() && retained.is_none() {
+                // The source reference has disappeared (e.g. Undo). A draft can
+                // still be inserted as a new service, but must not replace a peer.
+                self.draft.detach();
+            }
+            self.selected_service = retained;
+            self.editing = retained.and_then(|i| self.services[i].0);
+        } else {
+            self.selected_service = retained;
+            self.discard_service_draft();
+        }
+        true
+    }
+
+    fn discard_service_draft(&mut self) {
+        let i = self.selected_service.unwrap_or(0);
         self.editing = None;
         self.selected_service = None;
         self.draft = Service::default();
-        self.select_service(0, false);
-        true
+        self.select_service(i, false);
+        self.graph.selected = None;
     }
 
     fn select_service(&mut self, i: usize, focus: bool) {
@@ -250,6 +360,11 @@ impl Table {
 
     fn select_graph_line(&mut self, id: usize) {
         if let Some(i) = id.checked_sub(2 + self.interval.len()) {
+            if self.pending_service() {
+                self.graph.selected = self.selected_service.map(|i| 2 + self.interval.len() + i);
+                self.page = 2;
+                return;
+            }
             self.select_service(i, true)
         }
     }
@@ -666,6 +781,7 @@ impl EditorApp {
         let mut jump = None;
         let mut moved = None;
         let mut applied_xml = None;
+        let mut announcement = None;
         let mut open = true;
         let mut locate = None;
         let floating = tab.floating;
@@ -691,6 +807,7 @@ impl EditorApp {
                     t("Preceding trains", "前車跟馳"),
                     t("Track-following trains", "沿線 AI 列車"),
                     t("Stop markers & textures", "停車標與時間表貼圖"),
+                    t("Next station announcements", "下一站廣播"),
                 ]
                 .into_iter()
                 .enumerate()
@@ -698,6 +815,13 @@ impl EditorApp {
                     ui.selectable_value(&mut tab.page, i, name);
                 }
             });
+            if tab.page == 4 {
+                ui.separator();
+                announcement =
+                    tab.announcements
+                        .show(ui, l, &r.history.doc, TrackPos(self.track_pos));
+                return;
+            }
             tab.graph(ui, &mut self.studio.time, l, idx);
             ui.separator();
             if tab.page == 0 {
@@ -725,26 +849,7 @@ impl EditorApp {
                         .button(t("Calculate from limits", "依限速推算行車時間"))
                         .clicked()
                     {
-                        let mut prev = None;
-                        for s in &idx.stations {
-                            if let Some((p, clock)) = prev {
-                                let arrival: Clock =
-                                    Clock(clock).shift(travel(idx, p, s.track_pos.0).ceil() as i64);
-                                let departure =
-                                    arrival.shift(s.stop_duration.map_or(20., |v| v.0) as i64);
-                                ops.push(Patch::Set(s.origin.node, 1, arrival.csv()));
-                                ops.push(Patch::Set(s.origin.node, 2, departure.csv()));
-                                prev = Some((s.track_pos.0, departure.0))
-                            } else {
-                                prev = Some((
-                                    s.track_pos.0,
-                                    token(&s.departure_time)
-                                        .or_else(|| token(&s.arrival_time))
-                                        .unwrap_or(Clock(self.studio.time as u32))
-                                        .0,
-                                ))
-                            }
-                        }
+                        ops = estimate(idx, Clock(self.studio.time as u32));
                     }
                     if ui.button(t("+ Station", "＋新增車站")).clicked() {
                         ops.push(Patch::Insert(
@@ -968,21 +1073,7 @@ impl EditorApp {
                         .button(t("Generate from player", "按玩家時間表產生前車"))
                         .clicked()
                     {
-                        for d in &idx.traffic {
-                            if d.name == "track.pretrain" {
-                                ops.push(Patch::Delete(d.origin.node))
-                            }
-                        }
-                        for s in &idx.stations {
-                            if let Some(c) =
-                                token(&s.arrival_time).or_else(|| token(&s.departure_time))
-                            {
-                                ops.push(Patch::Insert(
-                                    Some(s.track_pos),
-                                    format!("Track.PreTrain {}", c.shift(tab.headway).csv()),
-                                ))
-                            }
-                        }
+                        ops = generate_pretrain(idx, tab.headway);
                     }
                     if ui.button(t("+ Waypoint", "＋行車點")).clicked() {
                         ops.push(Patch::Insert(
@@ -1022,7 +1113,8 @@ impl EditorApp {
                     .id_salt("pre-scroll")
                     .show(ui, |ui| {
                         for d in &idx.traffic {
-                            if d.name.ends_with("tfoxml")
+                            if d.is_announcement()
+                                || d.name.ends_with("tfoxml")
                                 || d.name.contains("timetable") != (tab.page == 3)
                             {
                                 continue;
@@ -1068,7 +1160,26 @@ impl EditorApp {
                     });
             }
             if tab.page == 2 {
+                if tab.pending_service() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.colored_label(
+                            Color32::GOLD,
+                            t(
+                                "Apply or discard this draft before switching services.",
+                                "切換班次前，請先套用或捨棄這份草稿。",
+                            ),
+                        );
+                        if ui.button(t("Discard draft", "捨棄草稿")).clicked() {
+                            tab.discard_service_draft();
+                            self.studio.pick_stop = false;
+                        }
+                    });
+                }
+                let pending = tab.pending_service();
                 ui.horizontal_wrapped(|ui| {
+                    if pending {
+                        ui.disable();
+                    }
                     if ui.button(t("New", "新增")).clicked() {
                         tab.selected_service = None;
                         tab.draft = Service::default();
@@ -1225,16 +1336,7 @@ impl EditorApp {
                         )
                         .clicked()
                     {
-                        let mut i = 1;
-                        let name = loop {
-                            let name = format!("traffic-{i}.xml");
-                            if !r.history.companions.contains_key(&name)
-                                && !r.history.doc.asset_roots().route_dir().join(&name).exists()
-                            {
-                                break name;
-                            }
-                            i += 1
-                        };
+                        let name = next_xml_name(&r.history.doc, &r.history.companions);
                         let xml = draft.xml();
                         if Service::parse(&xml).is_err() {
                             tab.message = t("Invalid XML", "XML 格式無效").into();
@@ -1255,9 +1357,14 @@ impl EditorApp {
                         });
                     }
                     if let Some(n) = tab.editing {
-                        if ui.button(t("Remove reference", "刪除引用")).clicked() {
+                        if ui
+                            .add_enabled(
+                                !pending,
+                                egui::Button::new(t("Remove reference", "刪除引用")),
+                            )
+                            .clicked()
+                        {
                             ops.push(Patch::Delete(n));
-                            tab.editing = None
                         }
                     }
                 });
@@ -1278,6 +1385,10 @@ impl EditorApp {
             contents(parent);
         }
         tab.open = open;
+        if let Some(action) = announcement {
+            self.announcement_action(action);
+            return;
+        }
         if locate.is_some() || jump.is_some() {
             tab.floating = true
         }
@@ -1317,7 +1428,13 @@ impl EditorApp {
                 self.last_error = Some(e.to_string())
             }
         }
-        self.apply(ops);
+        if let Err(err) = self.try_apply(&ops) {
+            if let (Some((name, _)), Some(route)) = (applied_xml, self.route.as_mut()) {
+                route.history.companions.remove(&name);
+            }
+            self.last_error = Some(err.to_string());
+            return;
+        }
         if let Some((name, ordinal)) = applied_xml {
             let tab = &mut self.studio.table;
             if let Some((i, _)) = tab
@@ -1504,6 +1621,16 @@ fn included_services_select_and_patch_one_sibling() -> Result<()> {
     assert!(tab.pending_service());
     assert_eq!(tab.draft.xml(), xml.replace(">B<", ">Edited<"));
     tab.select_graph_line(4);
+    assert_eq!(tab.draft.directory, "Edited");
+    assert_eq!(tab.selected_service, Some(1));
+    d.batch(&[Patch::Insert(None, "Train.Interval 120".into())])?;
+    assert!(tab.refresh(&d, &files));
+    assert_eq!(tab.draft.directory, "Edited");
+    assert_eq!(tab.selected_service, Some(1));
+    tab.discard_service_draft();
+    assert_eq!(tab.draft.directory, "B");
+    assert!(!tab.pending_service());
+    tab.select_graph_line(5);
     d.batch(&[Patch::Set(
         tab.editing.context("direct XML")?,
         0,

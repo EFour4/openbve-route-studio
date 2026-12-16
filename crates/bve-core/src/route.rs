@@ -222,6 +222,9 @@ pub struct RouteIndex {
     /// Authored traffic and timetable references, including expanded includes.
     #[serde(default)]
     pub traffic: Vec<crate::traffic::Directive>,
+    /// Active setting names and their source expressions, in evaluation order.
+    #[serde(default)]
+    pub settings: Vec<(String, CommandOrigin)>,
     /// Pole run changes in track order.
     pub poles: Vec<crate::PoleCommand>,
     /// Route-level interpretation options.
@@ -284,7 +287,7 @@ impl RouteIndex {
             .chain(
                 self.traffic
                     .iter()
-                    .filter(|v| v.name == "track.pretrain")
+                    .filter(|v| v.name == "track.pretrain" || v.is_announcement())
                     .map(|v| v.position),
             )
             .max_by(|left, right| left.0.total_cmp(&right.0))
@@ -1021,6 +1024,7 @@ impl RouteDocument {
         use crate::traffic::Patch;
         let mut next = self.clone();
         let mut inserts = Vec::new();
+        let mut announcements = Vec::new();
         for op in ops {
             match op {
                 Patch::Insert(p, s) => {
@@ -1036,6 +1040,29 @@ impl RouteDocument {
                     inserts.push((*p, s));
                 }
                 Patch::Set(id, _, _) | Patch::Delete(id) => {
+                    if let Some(announcement) = self
+                        .index
+                        .traffic
+                        .iter()
+                        .find(|v| v.origin.node == *id && v.is_announcement())
+                    {
+                        if self
+                            .index
+                            .traffic
+                            .iter()
+                            .filter(|v| v.origin.node == *id)
+                            .count()
+                            != 1
+                        {
+                            return Err(self.syntax_for_node(
+                                *id,
+                                "ambiguous announcement in repeated include",
+                            ));
+                        }
+                        if matches!(op, Patch::Set(..)) {
+                            announcements.push((*id, announcement.position));
+                        }
+                    }
                     let file = next
                         .files
                         .values_mut()
@@ -1093,6 +1120,14 @@ impl RouteDocument {
                         "invalid track command",
                     ));
                 }
+                if parse_invocation(s).is_some_and(|v| {
+                    matches!(
+                        v.name.to_ascii_lowercase().as_str(),
+                        "track.announce" | "track.announceall"
+                    )
+                }) {
+                    announcements.push((ids[1], pos));
+                }
             } else {
                 let f = next
                     .files
@@ -1102,6 +1137,17 @@ impl RouteDocument {
             }
         }
         next.reindex()?;
+        for (node, position) in announcements {
+            if !next.index.traffic.iter().any(|v| {
+                v.origin.node == node
+                    && v.is_announcement()
+                    && (v.position.0 - position.0).abs() < 1e-7
+            }) {
+                return Err(
+                    next.syntax_for_node(node, "announcement missing at the requested position")
+                );
+            }
+        }
         *self = next;
         Ok(())
     }
@@ -1720,18 +1766,23 @@ impl RouteDocument {
             .iter()
             .map(|v| (v.track_pos, v.origin))
             .find_map(locate);
-        let train = self
+        let mut traffic = self
             .index
             .traffic
             .iter()
             .filter(|v| {
-                v.name == "track.pretrain"
+                (v.name == "track.pretrain" || v.is_announcement())
                     && v.position > track_pos
                     && v.origin.span.file == self.root
             })
-            .min_by(|a, b| a.position.0.total_cmp(&b.position.0))
-            .and_then(|v| locate((v.position, v.origin)));
-        command.into_iter().chain(train).min()
+            .collect::<Vec<_>>();
+        // A move has already removed the old expression from the CST.
+        // Skip that stale anchor while retaining the next active marker.
+        traffic.sort_by(|a, b| a.position.0.total_cmp(&b.position.0));
+        let marker = traffic
+            .into_iter()
+            .find_map(|v| locate((v.position, v.origin)));
+        command.into_iter().chain(marker).min()
     }
 
     /// Checks whether the next semantic expression in a file explicitly sets a
@@ -2020,6 +2071,7 @@ struct IndexBuilder {
     asset_roots: AssetRoots,
     environment: Environment,
     traffic: Vec<crate::traffic::Directive>,
+    settings: Vec<(String, CommandOrigin)>,
     assets: Vec<(AssetDeclaration, CommandOrigin)>,
 }
 
@@ -2045,6 +2097,7 @@ impl Default for IndexBuilder {
             asset_roots: AssetRoots::default(),
             environment: Environment::default(),
             traffic: Vec::new(),
+            settings: Vec::new(),
             assets: Vec::new(),
         }
     }
@@ -2248,7 +2301,13 @@ impl IndexBuilder {
 
         if matches!(
             effective.as_str(),
-            "train.folder" | "train.interval" | "track.pretrain" | "route.tfoxml" | "track.tfoxml"
+            "train.folder"
+                | "train.interval"
+                | "track.pretrain"
+                | "track.announce"
+                | "track.announceall"
+                | "route.tfoxml"
+                | "track.tfoxml"
         ) || effective.starts_with("train.timetable")
             || effective.starts_with("timetable.")
         {
@@ -2282,6 +2341,19 @@ impl IndexBuilder {
             return Ok(());
         }
 
+        let setting = match effective.as_str() {
+            "light.ambient" | "route.ambientlight" => Some("route.ambientlight"),
+            "light.diffuse" | "route.directionallight" => Some("route.directionallight"),
+            "light.direction" | "route.lightdirection" => Some("route.lightdirection"),
+            "route.gauge"
+            | "options.blocklength"
+            | "options.cantbehavior"
+            | "options.sectionbehavior" => Some(effective.as_str()),
+            _ => None,
+        };
+        if let Some(key) = setting {
+            self.settings.push((key.to_owned(), origin));
+        }
         if effective.starts_with("options.") {
             self.handle_option(&effective, expanded, &invocation, source)?;
             return Ok(());
@@ -2920,6 +2992,7 @@ impl IndexBuilder {
             warnings: self.warnings,
             environment: self.environment,
             traffic: self.traffic,
+            settings: self.settings,
             options: options.clone(),
             ..RouteIndex::default()
         };

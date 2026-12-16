@@ -1,5 +1,10 @@
 //! Domain operations shared by the interactive command line and MCP.
 //! Neither surface accepts operating-system commands.
+mod announcements;
+mod route;
+mod settings;
+mod timetable;
+mod view;
 use super::*;
 use anyhow::{bail, ensure};
 use bve_core::CstNodeId;
@@ -144,6 +149,10 @@ impl EditorApp {
             !self.studio.table.pending_service(),
             "apply or discard the pending train service first"
         );
+        ensure!(
+            !self.studio.table.pending_announcement(),
+            "apply or reset the announcement draft first"
+        );
         let preview = self.work.current.as_ref().is_some_and(|draft| {
             self.route.as_ref().is_some_and(|r| {
                 crate::tools::Draft::read(&r.history.doc, draft.node).as_ref() != Some(draft)
@@ -189,7 +198,7 @@ impl EditorApp {
         });
         json!({
             "route":route,"selection":self.selection(),"track_pos":self.track_pos,"rail":self.track_rail,
-            "camera":pose,"mode":format!("{:?}",self.mode),"time_seconds":self.studio.time,"playing":self.studio.play,
+            "fps":self.fps, "route_load_ms":self.route_load_ms,"scene_build_ms":self.scene_build_ms, "camera":pose,"mode":format!("{:?}",self.mode),"time_seconds":self.studio.time,"playing":self.studio.play,
             "draw_distance_m":self.settings.draw_distance_m,
             "last_frame":{"draw_calls":self.last_stats.draw_calls,"visible_instances":self.last_stats.visible_instances,
                 "distance_culled":self.last_stats.distance_culled,"frustum_culled":self.last_stats.frustum_culled,
@@ -499,6 +508,8 @@ impl EditorApp {
         self.poll_stream();
         match name {
             "get_editor_status" => Ok(self.status()),
+            "get_route_settings" => self.route_settings(),
+            "edit_route_settings" => self.edit_settings(a),
             "selection" => Ok(self.selection()),
             "stations" => Ok(json!(self
                 .loaded()?
@@ -561,6 +572,44 @@ impl EditorApp {
             "capture_viewport_png" => self.capture_png(a),
             "decode_or_pack_beacon" => crate::payload::transform(a),
             "apply_route_cst_edit" => self.edit_cst(a),
+            "list_announcements" => self.list_announcements(),
+            "edit_announcement" => self.edit_announcement(a),
+            "select_entity" => {
+                self.require_idle()?;
+                let id = usize::try_from(a["id"].as_u64().context("id")?)?;
+                self.loaded()?.scene.entity(id).context("unknown entity")?;
+                self.selected = Some(id);
+                self.selected_hit = None;
+                self.select_entity();
+                Ok(self.selection())
+            }
+            "set_playback" => self.playback_settings(a),
+            "set_camera"
+            | "pick_viewport"
+            | "configure_view"
+            | "configure_workspace"
+            | "preview_signal"
+            | "animation_bench"
+            | "review_changes"
+            | "clear_selection"
+            | "get_diagnostics"
+            | "jump_to_source" => self.view_operation(name, a),
+            "list_track_tools" | "edit_track_command" | "edit_alignment" | "create_crossover" => {
+                self.route_operation(name, a)
+            }
+            "get_timetable" | "edit_timetable" | "edit_train_service" => {
+                self.traffic_operation(name, a)
+            }
+            "list_object_declarations"
+            | "register_object"
+            | "convert_object_pack"
+            | "preview_object_import"
+            | "edit_spline_run" => {
+                if name != "list_object_declarations" {
+                    self.require_idle()?;
+                }
+                self.object_operation(name, a)
+            }
             "undo" | "redo" => {
                 self.require_idle()?;
                 self.loaded()?;
@@ -632,10 +681,7 @@ impl EditorApp {
                 let id = id.parse()?;
                 let e = self.loaded()?.scene.entity(id).context("unknown entity")?;
                 ensure!(e.kind.label().eq_ignore_ascii_case(kind), "kind mismatch");
-                self.selected = Some(id);
-                self.selected_hit = None;
-                self.select_entity();
-                self.selection()
+                self.operation("select_entity", &json!({"id":id}))?
             }
             ("inspect-block", [m]) => {
                 let m = m.parse::<f64>()?;
@@ -653,18 +699,9 @@ impl EditorApp {
                     .unwrap_or(20);
                 self.operation("list_route_warnings", &json!({"limit":limit}))?
             }
-            ("set-time", [t]) => {
-                let valid = t.len() == 8
-                    && t.split(':').count() == 3
-                    && t.split(':')
-                        .all(|part| part.len() == 2 && part.bytes().all(|b| b.is_ascii_digit()));
-                ensure!(valid, "use HH:MM:SS");
-                self.studio.time = Clock::parse(t).context("invalid time")?.0 as f64;
-                json!({"time_seconds":self.studio.time})
-            }
+            ("set-time", [t]) => self.operation("set_playback", &json!({"time":t}))?,
             ("play" | "pause", []) => {
-                self.studio.play = cmd == "play";
-                json!({"playing":self.studio.play})
+                self.operation("set_playback", &json!({"playing":cmd=="play"}))?
             }
             ("snap", [_, ..]) => self.capture_png(&json!({"path":tail}))?,
             _ => bail!("Invalid command or arguments. Type help."),

@@ -48,10 +48,13 @@ impl LoadedRoute {
     }
 }
 impl EditorApp {
+    fn pending_timetable_draft(&self) -> bool {
+        self.studio.table.pending_announcement() || self.studio.table.pending_service()
+    }
     pub(super) fn is_dirty(&self) -> bool {
         self.route
             .as_ref()
-            .is_some_and(|r| !r.history.dirty.is_empty())
+            .is_some_and(|r| !r.history.dirty.is_empty() || self.pending_timetable_draft())
     }
     pub(super) fn dirty_label(&self, ui: &mut egui::Ui) {
         if let Some(r) = &self.route {
@@ -513,6 +516,7 @@ impl EditorApp {
 
     pub(super) fn edit_dialogs(&mut self, ctx: &egui::Context) {
         let lang = self.locale;
+        let pending = self.pending_timetable_draft();
         let Some(r) = &mut self.route else { return };
         let name = r
             .scene
@@ -529,7 +533,7 @@ impl EditorApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.work.dirty_title = title;
         }
-        if !r.history.dirty.is_empty()
+        if (!r.history.dirty.is_empty() || pending)
             && !self.work.allow_close
             && ctx.input(|i| i.viewport().close_requested())
         {
@@ -748,14 +752,20 @@ impl EditorApp {
                 let mut backup = !self.work.no_backup;
                 ui.checkbox(&mut backup, lang.tr("Keep first .bak"));
                 self.work.no_backup = !backup;
-                ui.checkbox(
-                    &mut self.studio.switch_copy,
-                    tr(
-                        lang,
-                        "Switch active route to saved copy",
-                        "儲存後立即切換至此副本繼續編輯",
-                    ),
-                );
+                if pending{
+                    ui.colored_label(egui::Color32::GOLD,tr(lang,
+                    "Unapplied timetable or announcement drafts stay in the editor. This save excludes them and keeps the current route open.",
+                    "尚未套用的時間表或廣播草稿會保留在編輯器中。本次儲存不含草稿，亦不會切換至副本。"));
+                }else{
+                    ui.checkbox(
+                        &mut self.studio.switch_copy,
+                        tr(
+                            lang,
+                            "Switch active route to saved copy",
+                            "儲存後立即切換至此副本繼續編輯",
+                        ),
+                    );
+                }
                 let locked = self.studio.prefs.protect
                     && r.history
                         .doc
@@ -797,7 +807,7 @@ impl EditorApp {
                         ) {
                             Ok(()) => {
                                 done = true;
-                                if self.studio.switch_copy {
+                                if self.studio.switch_copy && !pending {
                                     switch = copy.as_ref().map(|p| {
                                         p.join(r.scene.route_path.file_name().unwrap_or_default())
                                     });
@@ -838,6 +848,16 @@ impl EditorApp {
             let mut discard = false;
             egui::Modal::new("discard".into()).show(ctx, |ui| {
                 ui.heading(lang.tr("Discard unsaved changes?"));
+                if pending {
+                    ui.colored_label(
+                        egui::Color32::GOLD,
+                        tr(
+                            lang,
+                            "This will also discard unapplied timetable or announcement drafts.",
+                            "尚未套用的時間表或廣播草稿也會一併捨棄。",
+                        ),
+                    );
+                }
                 ui.label(r.history.names());
                 ui.horizontal(|ui| {
                     if ui.button(lang.tr("Cancel")).clicked() {
@@ -852,11 +872,14 @@ impl EditorApp {
                     self.work.allow_close = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 } else if let Some((path, preserve)) = self.work.discard.take() {
-                    let dirty = std::mem::take(&mut r.history.dirty);
-                    if let Err(e) = self.load_route(&path, preserve) {
-                        if let Some(r) = &mut self.route {
-                            r.history.dirty = dirty;
-                        }
+                    // The user confirmed discard. Keep the original history and
+                    // drafts intact until the replacement route loads successfully.
+                    if let Err(e) = self.read_route(&path, preserve) {
+                        logging::record(
+                            Level::Error,
+                            "route",
+                            format!("{}: {e:#}", path.display()),
+                        );
                         self.last_error = Some(e.to_string());
                     }
                 }

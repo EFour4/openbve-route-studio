@@ -1,5 +1,7 @@
 # openBVE 3D Route & Asset Studio
 
+**English** · [繁體中文（香港）](README.zh-Hant.md) · Author [rtxrwomsiaddon](https://www.facebook.com/rtxrwomsiaddon/)
+
 ![Rust](https://img.shields.io/badge/Rust-1.96%2B-934b25)
 ![Platform](https://img.shields.io/badge/Windows-wgpu-126687)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-34794b)](#license)
@@ -17,6 +19,13 @@ short directory names when resolving assets. It also shows the
 TrackFollowingObject (TFO) filename in both timetable selectors. Selecting **YH0147 · #4** in the
 [Lo Wu → Admiralty graph](docs/m4_2_1-timetable-cbtc-names.png) also opens
 that service’s waypoints in the editor.
+
+The rebuilt v4.2.1 adds [next station announcements](#next-station-announcements),
+static 3DS import, automatic O3D conversion and [43 MCP tools](#inspect-preview-and-save). See the
+[examples](#mcp-examples) for timetables, AI traffic, object conversion and
+placement, animation, route settings, transitions and splines.
+If the fifth timetable tab is missing, update the executable or
+[build from source](#build-and-run).
 
 | Milestone | Scope | Status |
 | --- | --- | --- |
@@ -95,6 +104,33 @@ CPU picking and a camera-relative wgpu renderer through eframe.
   for its route reference. Applying an edit preserves the other trains in that file.
   The [stop and timetable page](docs/m4_2_1-timetable-tfo-stops.png) previews
   day and night images and shows the original CSV command on hover.
+
+### Next station announcements
+
+Open **Timetable & Traffic → Next station announcements** (時間表與 AI 列車 → 下一站廣播).
+This fifth tab edits active `Track.Announce` and `Track.AnnounceAll` commands.
+Station arrival and departure sounds are separate. Commented-out cues stay
+in the source. The editor changes the references and trigger points. Listen
+to the result in openBVE.
+
+For example, the East Rail TGMT-EX Lok Ma Chau → Hung Hom route
+(`ver2022 R.csv`) loads its active announcements through
+`$Include` from `RInfo_LMC-HUH2.csv`. The `.announce` lines in the main
+file are comments. Use `list_announcements` to check each cue's source file
+and line number.
+
+1. Choose **New announcement** or select an existing cue. Set the **Next
+   station** and **Distance before station** in metres. For example, 300 m
+   before a station at 27,000 m places the cue at 26,700 m. Alternatively,
+   choose **Absolute mileage** or **Use camera position**.
+2. Choose **Browse sounds…** or enter a path relative to `Railway/Sound`.
+   Set **Reference speed** in km/h. Zero keeps playback pitch fixed. Select
+   **All cars** when creating an `AnnounceAll` cue. Existing commands retain
+   their original variant.
+3. Use **View in 3D** to check the location. Choose **Insert announcement**,
+   **Apply changes** or **Delete announcement**. Use **Reset draft** to
+   discard pending input. Applied changes share the route's undo history.
+   Review the diff with **Ctrl+S** before saving.
 
 ### Studio Console and Terminal
 
@@ -195,22 +231,39 @@ Change the executable path for another checkout. For direct mode use
 
 #### Inspect, preview and save
 
-The server exposes 14 tools and five resources. The resource URIs are
+The rebuilt v4.2.1 exposes 43 tools and five resources. The resource URIs are
 `bve://logs/latest`, `bve://route/summary`,
 `bve://route/warnings`, `bve://route/stations` and `bve://editor/selection`.
 
 | Tools | Arguments and results |
 | --- | --- |
-| `get_editor_status`, `open_route` | Read selection, native camera, GPU and stream progress. Pass `path` to open. |
+| `get_editor_status`, `open_route`, `reload` | Read selection, native camera, GPU and stream progress. Pass `path` to open. Opening and reloading refuse to discard unsaved changes. |
 | `get_recent_logs`, `list_route_warnings` | Optional `limit`. Logs also accept `level` and `keyword`. |
+| `get_diagnostics`, `jump_to_source` | Read the diagnostic report or jump to a loaded source by exact `file` and one-based `line`. |
+| `get_route_settings`, `edit_route_settings` | Read units, gauge, block length, cant and section modes and lighting. Change gauge, block length, modes or lighting. |
 | `query_track_frame`, `teleport_camera` | Pass `track_pos` in metres. Query returns native f64 pose, radius, pitch, cant and active rails. Teleport accepts an optional `rail`. |
 | `inspect_block_entities` | Pass inclusive `start_m` and `end_m` for scene entities and source commands. |
+| `select_entity`, `clear_selection`, `pick_viewport` | Select by scene entity `id`, clear the Inspector, or pick a pixel using `x`, `y`, `width` and `height`. A miss clears the selection. |
+| `set_camera` | Choose `mode` from `free`, `orbit`, `cab`, `chase`, `focus` (selection) or `station` (name). Free and orbit positions use native left-handed metres and angles in degrees. |
+| `configure_view`, `configure_workspace` | Adjust draw distance, exposure, overlays or layers. Switch workspace, timetable tab, console, snapping or Outliner settings. Changes apply to this session. |
+| `set_playback`, `animation_bench`, `preview_signal` | Set time, play state, speed or doors. Override a selected animation's inputs. Preview an `aspect` on a zero-based `section`, using 0 to reset the aspect. |
+| `get_timetable`, `edit_timetable` | Inspect schedules, stop points, train directives and services. Apply an array of `edits` as one transaction. |
+| `edit_train_service` | Insert, update or duplicate a TrackFollowingObject (TFO) service. `remove_reference` removes the route's entire XML reference, including all services using that reference. |
+| `list_announcements` | List active cues with `node_id`, `sound`, `track_pos`, `speed_kph`, `all_cars` and `next_station`. |
+| `edit_announcement` | Preview or commit an `insert`, `update` or `delete` action. Updates and deletions require a cue's `node_id`. |
 | `search_assets` | Filter decoded and missing meshes and textures by `keyword`, `missing_only` and `limit`. |
+| `list_object_declarations`, `register_object` | Filter Structure entries by `kind` and `keyword`, page with `offset` and `limit`, or register an existing Object library `path` as a new FreeObj. |
+| `preview_object_import` | Inspect a static model, open the temporary turntable in live mode and optionally return CSV or B3D text. |
+| `convert_object_pack` | Convert and re-parse a model. Supplying `output_dir` immediately creates a new pack with `model.b3d` or `model.csv` and sidecar textures. |
+| `list_track_tools`, `edit_track_command` | Discover supported commands and fields. Insert by `kind` and `track_pos` or update, duplicate or delete by `node_id`. |
+| `edit_alignment`, `create_crossover` | Edit an alignment range or fit a crossover to `target_rail` over whole blocks. |
+| `edit_spline_run` | Preview or commit a FreeObj, Wall, Dike, Pole or Rail run. Loft returns a preview of the local mesh slices. |
 | `capture_viewport_png` | Render the current camera or supply `track_pos` and optional `rail` for a cab view. Set `width` and `height` from 1 to 4,096 pixels. Provide a new `path` to save the full PNG. Without a path the result is a base64 PNG thumbnail up to 480×270. Set `thumbnail: true` to get both. |
 | `decode_or_pack_beacon` | Pass a 32-bit `payload`, optional `schema` array of fields with `name`, `lsb`, `msb`, optional `scale`, `offset`, `labels`, and optional `values` keyed by field name. |
 | `apply_route_cst_edit`, `undo`, `redo` | Preview a numeric Track argument edit or commit to the shared undo stack. |
-| `save_route_copy` | Pass `path` naming a new directory outside protected UserData. Includes and referenced TFO XML must fit inside the route package. |
+| `review_changes`, `save_route_copy` | Inspect all pending diffs and companion names. Save to a new directory at `path` outside protected UserData. Includes and referenced TFO XML must fit inside the route package. |
 
+The client can request the installed build's schemas with `tools/list`.
 In live mode, wait for `route.streaming` to be `false` before capturing.
 Logs, warnings and asset searches default to 100 results and accept a
 `limit` up to 4,096.
@@ -226,7 +279,106 @@ the radius. Replace the example ID with the one from the current document.
 Review the returned diff. Repeat with `dry_run: false` to commit in memory.
 Use **Ctrl+Z** in the GUI or the `undo` tool to reverse it. Only an explicit
 `save_route_copy` writes route files. It leaves the active document and
-original files in place. Finish pending inspector or train service edits first.
+original files in place. Finish pending Inspector, service or announcement
+drafts first. Review all pending changes with `review_changes`.
+
+MCP cannot run shell commands, launch Blender, disable the UserData lock,
+write arbitrary files or overwrite a route. In addition to a new route copy,
+you can explicitly request a new viewport PNG or an object pack outside
+protected UserData. Studio maintains its own logs
+and temporary previews. Changing the view or workspace through MCP does
+not automatically save GUI preferences.
+
+For a new announcement, use a route station name and optional `before_m`,
+or pass an absolute `track_pos` instead. Replace the example sound with a
+file under the route's `Railway/Sound` folder. The optional `speed_kph`
+sets the reference speed. Use `all_cars` only when inserting.
+
+```json
+{"name":"edit_announcement","arguments":{"action":"insert","station":"SHT","before_m":300,"sound":"announcements/SHT.wav","speed_kph":0,"all_cars":true,"dry_run":true}}
+```
+
+The default is a dry run. Review the diff before setting `dry_run` to
+`false`. Run `list_announcements` again after moving a cue to get its
+current node ID.
+
+#### MCP examples
+
+Each example shows the `params` object for one `tools/call` request.
+Replace the sample paths, IDs and mileages with values from your route.
+Route edits default to a dry run. Camera, playback and workspace controls
+take effect immediately. Object pack exports are separate from route history.
+
+**1. Timetable**
+
+Use `get_timetable` to check the station order. This shifts arrivals and departures by 45 seconds from the third station onward. Other batch actions include `estimate` and `generate_pretrain`. Insert, update or delete individual `station`, `stop`, `pretrain`, `interval`, `folder`, `day` or `night` entries using `kind` and `action`. To update a specific interval, supply its zero-based `interval_index` alongside `node_id`.
+
+```json
+{"name":"edit_timetable","arguments":{"edits":[{"action":"shift","start_index":2,"seconds":45}],"dry_run":true}}
+```
+
+**2. AI train**
+
+Choose a zero-based `service_index` from `get_timetable`. Duplicate a service with a new start time while keeping its consist and waypoints. A supplied `service.stops` array replaces the full waypoint list. Use `update` to revise one service within a shared XML file.
+
+```json
+{"name":"edit_train_service","arguments":{"action":"duplicate","service_index":0,"service":{"start":"10:42:30"},"dry_run":true}}
+```
+
+**3. Object import and export**
+
+Convert an unencrypted OMSI O3D model and verify the result by parsing it again.
+`units` accepts `m`, `cm` or `mm`. Use `flip_z` only if an extra reflection is
+needed. `mesh_format` defaults to `b3d` and also accepts `csv`. Without
+`output_dir` the result includes `mesh_text` up to 512 KiB. Larger outputs
+set `inline_limit_exceeded`. For a pack with textures, add
+`"output_dir":"F:/Models/ShelterPack"`. Its parent folder must already exist
+and the destination must be new. For a temporary preview of a model such as
+a static 3DS, use `preview_object_import` instead.
+
+```json
+{"name":"convert_object_pack","arguments":{"path":"F:/Models/shelter.o3d","units":"m","mesh_format":"b3d"}}
+```
+
+**4. Object placement**
+
+Find a FreeObj ID with `list_object_declarations`. To use a new model already in `Railway/Object`, commit `register_object` first. The example places the object 2 m to the right of rail 0 with 20° yaw. Use `list_track_tools` for the other fields and `inspect_block_entities` to find the new node after committing.
+
+```json
+{"name":"edit_track_command","arguments":{"action":"insert","kind":"FreeObj","track_pos":25,"fields":{"rail":0,"structure":7,"x":2,"yaw":20},"dry_run":true}}
+```
+
+**5. Animation**
+
+Pause at a known time with the doors open, then call `capture_viewport_png`. Use `doors` set to `auto` to restore scheduled behaviour. To test a specific animated placement, select it and call `animation_bench` with no arguments, then use the returned `names` in `variables`. Send `reset` set to `true` to remove overrides. Playback advances on live GUI frames only. Direct mode renders static frames.
+
+```json
+{"name":"set_playback","arguments":{"time":"10:54:42","playing":false,"doors":"open","speed_kph":0}}
+```
+
+**6. Route settings**
+
+Read `get_route_settings` first. This previews a 1,435 mm gauge and signed cant. Other settings include `block_length_m`, `simplified_sections`, RGB triplets `ambient` and `diffuse`, and `light_direction` as pitch and yaw in degrees.
+
+```json
+{"name":"edit_route_settings","arguments":{"gauge_mm":1435,"signed_cant":true,"dry_run":true}}
+```
+
+**7. Track transition**
+
+Align both endpoints to the route's block grid. On a 25 m grid this previews four blocks with a 300 m radius, 20 mm cant and 5‰ grade. Use `hard` set to `true` to skip easing. For a crossover, call `create_crossover` with `start_m`, `end_m` and an active secondary `target_rail`. Check the rail IDs with `query_track_frame` first.
+
+```json
+{"name":"edit_alignment","arguments":{"start_m":25,"end_m":125,"radius":300,"cant":20,"pitch":5,"hard":false,"dry_run":true}}
+```
+
+**8. Spline and loft**
+
+Place a FreeObj every 5 m with a gradual lateral offset. For Wall, Dike, Pole or Rail runs supply the matching `structure_id`. Only FreeObj and Pole take `step_m`. For a preview-only loft, use `kind` set to `loft`, omit `structure_id` and choose `profile` from `box`, `trough`, `barrier`, `slab`, `platform` or 3–64 `x,y` pairs separated by semicolons. Each preview spans at most 2,000 m and 512 slices. Optional `mesh_format` returns local mesh text within the shared 512 KiB limit.
+
+```json
+{"name":"edit_spline_run","arguments":{"kind":"freeobj","start_m":25,"end_m":125,"rail":0,"structure_id":7,"step_m":5,"x0":2,"x1":3,"tangent":true,"dry_run":true}}
+```
 
 ### Draw distance and performance
 
@@ -241,18 +393,38 @@ objects is not implemented. The draw distance stays unchanged during playback.
 
 The Windows check for v4.2.1 on **2026-12-17** used Rust 1.98.1.
 Formatting, Clippy, documentation and the release build passed.
-The workspace suite reported **446 passed, 0 failed, 2 ignored** with the
-Lo Wu fixture enabled. The two exclusions were the opt-in GPU screenshot
-test and a lofting example. The screenshot test passed separately, including
-the 22-service CBTC route. Older counts and timings in the milestone notes
-describe those earlier builds.
+**468 tests passed**, with zero failures and three exclusions by default.
+The optional loopback MCP test passed separately. The screenshot test was
+also run separately on the 22-service CBTC route. The remaining exclusion
+is a lofting example. Earlier milestones report their own build results.
+
+The [MCP smoke test](crates/bve-editor/tests/mcp_smoke.py) exercises all
+43 tools and five resources through stdio and the isolated GUI bridge.
+It checks that saving to an existing folder fails. A separate Save As test
+on the Lo Wu → Admiralty CBTC route reopened a fresh copy and checked an
+announcement, Sha Tin dwell time, AI train start time and ambient light.
+All 22 services matched the edited session. The original route package's
+132 CSV and XML files retained their SHA-256 hashes.
+
+Of 120 locally sampled OMSI 2 models, 114 imported through MCP. Six encrypted
+O3D files were rejected. Five plaintext O3D models were also converted to
+both CSV and B3D, parsed again and checked for missing texture references.
+No game content is bundled.
 
 A separate [read-only library check](#m323--legacy-csv-loading-and-diagnostics)
 loaded and integrated **562 CSV files**, including standalone fragments.
 All **1,341** comparisons of route and include files with their original
 bytes passed. The parser reported 22,381 warnings across the library.
 
-Run these checks in PowerShell from the workspace root.
+Run these checks in PowerShell from the workspace root. The optional MCP
+checks require Python 3 and a built editor.
+
+```powershell
+cargo build --release --locked -p bve-editor
+$env:BVE_SMOKE_EXE = (Resolve-Path target/release/bve-editor.exe).Path
+python crates/bve-editor/tests/mcp_smoke.py $env:BVE_SMOKE_EXE
+cargo test -p bve-editor --lib all_tools_over_gui_bridge -- --ignored --nocapture
+```
 
 ```powershell
 cargo fmt --all -- --check
@@ -1145,13 +1317,21 @@ glam (0.34.3). The UI opens in 繁體中文 unless the saved language is English
   rotate the ghost by wheel or **[ / ]**, offset it with **Shift+drag**, then
   click repeatedly to stamp. **Esc** ends placement.
 - **File → Import / Convert 3D Object** reads static DirectX X, glTF/GLB,
-  FBX, OBJ/MTL, USD, OMSI O3D v1–3 and native CSV/B3D. Select metres, centimetres
+  3DS, FBX, OBJ/MTL, USD, unencrypted OMSI O3D and native CSV/B3D. Select metres, centimetres
   or millimetres, check orientation in the turntable, then export to a new pack
   as B3D, CSV or text X. Enable registration to start placing. For complex FBX,
   USD or Blend input, configure Blender in **File Paths** and enable the CLI
   bridge. It runs in the background with auto-execution disabled.
   Conversion flattens rest geometry and base-colour textures. Rigs, animation
-  tracks and full PBR materials do not round-trip. Encrypted O3D is rejected.
+  tracks and full PBR materials do not round-trip. The O3D reader accepts
+  v1–3 and unencrypted v4, v5 and v7 with the key field `FF FF FF FF`.
+  Other keys, including zero, are rejected before geometry is read.
+  **Auto-convert O3D on Browse** is enabled by default. Browse to a model,
+  then enter a new folder name in the destination prompt. Choose B3D or CSV.
+  The prompt offers `UserData\LegacyContent\Railway\Object\<folder name>`
+  when available. Check the full path before choosing **Allow once and export**.
+  This creates one new folder with the model and available textures. Cancel
+  to keep the preview without exporting. MCP cannot confirm this prompt.
   The [OMSI format reference](https://openomsi.org/docs/formats/models-cfg-and-o3d/)
   describes the local pivot and parent-space vertex coordinates.
 - In **Spline**, pick two rail blocks or type the start and end. FreeObj

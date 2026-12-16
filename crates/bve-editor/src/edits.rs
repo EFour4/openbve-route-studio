@@ -77,6 +77,24 @@ impl History {
         selection: Option<CstNodeId>,
         moved: &[CstNodeId],
     ) -> Result<bool> {
+        self.apply_transaction(next, selection, moved, true)
+    }
+
+    /// Validate a proposed edit against the current in-memory document, including
+    /// any unsaved changes. No new entry in the undo stack or commit log.
+    pub fn preview(&self, next: RouteDocument, moved: &[CstNodeId]) -> Result<Vec<String>> {
+        let mut scratch = Self::new(self.doc.clone());
+        scratch.apply_transaction(next, None, moved, false)?;
+        Ok(scratch.diff())
+    }
+
+    fn apply_transaction(
+        &mut self,
+        next: RouteDocument,
+        selection: Option<CstNodeId>,
+        moved: &[CstNodeId],
+        record: bool,
+    ) -> Result<bool> {
         // Moving or inserting a position marker must never change a
         // neighbour's inherited position, including repeated include nodes.
         let mut positions = std::collections::HashSet::new();
@@ -94,11 +112,11 @@ impl History {
                 );
             }
         }
-        let pre_positions: std::collections::HashSet<_> = next
+        let traffic_positions: std::collections::HashSet<_> = next
             .index()
             .traffic
             .iter()
-            .filter(|d| d.name == "track.pretrain")
+            .filter(|d| d.name == "track.pretrain" || d.is_announcement())
             .map(|d| (d.origin.node, d.position.0.to_bits()))
             .collect();
         for d in self
@@ -106,12 +124,12 @@ impl History {
             .index()
             .traffic
             .iter()
-            .filter(|d| d.name == "track.pretrain")
+            .filter(|d| d.name == "track.pretrain" || d.is_announcement())
         {
             ensure!(
                 moved.contains(&d.origin.node)
-                    || pre_positions.contains(&(d.origin.node, d.position.0.to_bits())),
-                "Would move a preceding train / 會移動前車行車點"
+                    || traffic_positions.contains(&(d.origin.node, d.position.0.to_bits())),
+                "Would move a train or announcement / 會移動前車行車點或廣播"
             );
         }
         let files = self
@@ -133,7 +151,9 @@ impl History {
         self.redo.clear();
         self.doc = next;
         self.mark();
-        logging::record(Level::Info, "cst", format!("commit {}", self.names()));
+        if record {
+            logging::record(Level::Info, "cst", format!("commit {}", self.names()));
+        }
         Ok(true)
     }
 

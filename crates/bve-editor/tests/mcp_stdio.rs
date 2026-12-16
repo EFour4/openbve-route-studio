@@ -10,7 +10,8 @@ use std::{
 fn stdio_round_trip() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("fixture.csv");
-    let src = "; preserved\r\nWith Track\r\n0,.Curve 500;0\r\n50,.Pitch 2\r\n100,.Curve 0\r\n";
+    let src =
+        "; preserved\r\nWith Track\r\n0,.Curve 500;0\r\n50,.Pitch 2\r\n100,.Curve 0,.Sta SHT\r\n";
     fs::write(&path, src)?;
     let log = dir.path().join("mcp.log");
     let mut child = Command::new(env!("CARGO_BIN_EXE_bve-editor"))
@@ -53,7 +54,7 @@ fn stdio_round_trip() -> Result<()> {
     assert_eq!(init["protocolVersion"], "2025-03-26");
     send("notifications/initialized", Value::Null)?;
     let tools = send("tools/list", json!({}))?;
-    assert_eq!(tools["tools"].as_array().map(Vec::len), Some(14));
+    assert_eq!(tools["tools"].as_array().map(Vec::len), Some(43));
     let mut call = |name: &str, args: Value| -> Result<Value> {
         let r = send("tools/call", json!({"name":name,"arguments":args}))?;
         ensure!(r["isError"] == false, "{name} failed: {r}");
@@ -99,12 +100,64 @@ fn stdio_round_trip() -> Result<()> {
         call("query_track_frame", json!({"track_pos":10}))?["radius"],
         500.
     );
+    let stations = call("inspect_block_entities", json!({"start_m":100,"end_m":100}))?;
+    let id = &stations["entities"][0]["id"];
+    assert_eq!(call("select_entity", json!({"id":id}))?["id"], *id);
+    let clock = call("set_playback", json!({"time":"10:30:09","playing":true}))?;
+    assert_eq!(clock["time_seconds"], 37809.);
+    assert_eq!(
+        call("set_playback", json!({"playing":false}))?["playing"],
+        false
+    );
+    let mut insert = json!({"action":"insert","station":"SHT","before_m":25,"sound":"eal\\sht.wav","all_cars":true});
+    assert_eq!(call("edit_announcement", insert.clone())?["dry_run"], true);
+    assert_eq!(call("list_announcements", json!({}))?, json!([]));
+    insert["dry_run"] = json!(false);
+    call("edit_announcement", insert)?;
+    let cues = call("list_announcements", json!({}))?;
+    assert_eq!(cues[0]["track_pos"], 75.);
+    assert_eq!(cues[0]["all_cars"], true);
+    assert_eq!(cues[0]["next_station"], "SHT");
+    let cue = &cues[0]["node_id"];
+    call(
+        "edit_announcement",
+        json!({"action":"update","node_id":cue,"speed_kph":35,"dry_run":false}),
+    )?;
+    assert_eq!(call("list_announcements", json!({}))?[0]["speed_kph"], 35.);
+    call(
+        "edit_announcement",
+        json!({"action":"delete","node_id":cue,"dry_run":false}),
+    )?;
+    assert_eq!(call("list_announcements", json!({}))?, json!([]));
+    call("undo", json!({}))?;
+    assert_eq!(call("list_announcements", json!({}))?[0]["speed_kph"], 35.);
+    call("redo", json!({}))?;
+    assert_eq!(call("list_announcements", json!({}))?, json!([]));
+    for _ in 0..3 {
+        call("undo", json!({}))?;
+    }
+    assert_eq!(
+        call("get_editor_status", json!({}))?["route"]["dirty"],
+        false
+    );
     let png = dir.path().join("new.png");
     call(
         "capture_viewport_png",
         json!({"width":257,"height":128,"track_pos":5,"path":png}),
     )?;
     assert_eq!(image::image_dimensions(&png)?, (257, 128));
+    for arguments in [
+        json!({"action":"delete","node_id":block["commands"][0]["node_id"],"dry_run":false}),
+        json!({"action":"insert","station":"SHT","sound":"../outside.wav","dry_run":false}),
+    ] {
+        assert_eq!(
+            send(
+                "tools/call",
+                json!({"name":"edit_announcement","arguments":arguments})
+            )?["isError"],
+            true
+        );
+    }
     let thumb = send(
         "tools/call",
         json!({"name":"capture_viewport_png","arguments":{"width":257,"height":128}}),

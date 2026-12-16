@@ -889,31 +889,32 @@ impl EditorApp {
         self.object_windows(ctx);
     }
     pub(super) fn apply(&mut self, ops: Vec<Patch>) {
-        if !ops.is_empty() {
-            if let Err(e) = (|| -> Result<()> {
-                let Some(r) = self.route.as_mut() else {
-                    return Ok(());
-                };
-                let moved = ops
-                    .iter()
-                    .filter_map(|op| {
-                        if let Patch::Delete(n) = op {
-                            Some(*n)
-                        } else {
-                            None
-                        }
-                    })
-                    .collect::<Vec<_>>();
-                let mut doc = r.history.doc.clone();
-                doc.batch(&ops)?;
-                let scene = RouteScene::build(&doc)?;
-                r.history.transaction(doc, None, &moved)?;
-                self.present(scene, None);
-                Ok(())
-            })() {
-                self.last_error = Some(e.to_string())
-            }
+        if let Err(e) = self.try_apply(&ops) {
+            self.last_error = Some(e.to_string());
         }
+    }
+    pub(super) fn try_apply(&mut self, ops: &[Patch]) -> Result<()> {
+        if !ops.is_empty() {
+            let Some(r) = self.route.as_mut() else {
+                return Ok(());
+            };
+            let moved = ops
+                .iter()
+                .filter_map(|op| {
+                    if let Patch::Delete(n) = op {
+                        Some(*n)
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<_>>();
+            let mut doc = r.history.doc.clone();
+            doc.batch(ops)?;
+            let scene = RouteScene::build(&doc)?;
+            r.history.transaction(doc, None, &moved)?;
+            self.present(scene, None);
+        }
+        Ok(())
     }
 }
 pub(super) fn clock_ui(ui: &mut egui::Ui, time: &mut f64) -> egui::Response {

@@ -1,7 +1,7 @@
 //! Timetable arithmetic and along-route traffic in native track coordinates.
 use crate::{
-    CommandOrigin, CstNodeId, Meters, RailIndex, Seconds, Section, SectionIndex, SpeedKph,
-    TrackPos, TrackSpline,
+    parse_invocation, replace_argument, CommandOrigin, CstNodeId, Meters, RailIndex, RouteDocument,
+    Seconds, Section, SectionIndex, SpeedKph, TrackPos, TrackSpline,
 };
 use glam::{DMat4, DVec3};
 use serde::{Deserialize, Serialize};
@@ -28,6 +28,144 @@ pub enum Patch {
     /// Insert a header declaration or a command at mileage.
     Insert(Option<TrackPos>, String),
 }
+
+impl Directive {
+    /// Active Track.Announce or Track.AnnounceAll expression.
+    #[must_use]
+    pub fn is_announcement(&self) -> bool {
+        matches!(self.name.as_str(), "track.announce" | "track.announceall")
+    }
+
+    /// Reference speed in km/h. Omitted or zero means fixed playback pitch.
+    #[must_use]
+    pub fn announcement_speed(&self, doc: &RouteDocument) -> Option<SpeedKph> {
+        if !self.is_announcement() {
+            return None;
+        }
+        let speed = match self.values.get(1).map(String::as_str) {
+            Some("") | None => 0.,
+            Some(s) => s.parse::<f64>().ok()? * doc.index().options.unit_of_speed,
+        };
+        (speed.is_finite() && speed >= 0.).then_some(SpeedKph(speed))
+    }
+}
+
+/// Absolute announcement mileage given a distance before the station.
+pub fn announcement_position(station: TrackPos, before: Meters) -> Result<TrackPos, String> {
+    if !station.0.is_finite() || !before.0.is_finite() || before.0 < 0. || before.0 > station.0 {
+        return Err("Announcement distance must be between zero and the station mileage".into());
+    }
+    Ok(TrackPos(station.0 - before.0))
+}
+
+/// Validate a relative Railway/Sound path for use as a single CSV argument.
+pub fn check_sound_path(sound: &str) -> Result<(), String> {
+    // Interpret both separators on every platform. Parentheses occur in
+    // legacy asset folders such as eal(south), but must not hide a delimiter.
+    let mut depth = 0usize;
+    for c in sound.chars() {
+        match c {
+            '(' => depth += 1,
+            ')' if depth > 0 => depth -= 1,
+            ')' | ',' | ';' | '；' | '$' | ':' | '"' | '<' | '>' | '|' | '*' | '?' => {
+                return Err("Invalid character in announcement path".into());
+            }
+            _ if c.is_control() => return Err("Control character in announcement path".into()),
+            _ => {}
+        }
+    }
+    if depth != 0
+        || sound.starts_with('(')
+        || sound.trim() != sound
+        || sound
+            .split(['/', '\\'])
+            .any(|part| part.trim_end_matches([' ', '.']).is_empty())
+    {
+        return Err("Expected a relative path under Railway/Sound".into());
+    }
+    Ok(())
+}
+
+/// Create or edit one announcement with a single RouteDocument::batch.
+/// Pass no source node for creation. Existing expressions retain their command
+/// variant, call style, and any trailing fields. Moving uses an explicit
+/// Track command in the root so that the With namespace cannot change it.
+pub fn announcement_patches(
+    doc: &RouteDocument,
+    node: Option<CstNodeId>,
+    position: TrackPos,
+    sound: &str,
+    speed: SpeedKph,
+    all: bool,
+) -> Result<Vec<Patch>, String> {
+    check_sound_path(sound)?;
+    let options = &doc.index().options;
+    if !position.0.is_finite()
+        || position.0 < 0.
+        || (position.0 / options.block_length.0).floor() > 2_000_000.
+    {
+        return Err("Invalid announcement track position".into());
+    }
+    let route_speed = speed.0 / options.unit_of_speed;
+    if !route_speed.is_finite() || speed.0 < 0. || (speed.0 != 0. && route_speed == 0.) {
+        return Err("Expected a finite non-negative announcement speed".into());
+    }
+    let kind = if all {
+        "Track.AnnounceAll"
+    } else {
+        "Track.Announce"
+    };
+    let Some(id) = node else {
+        let mut text = format!("{kind} {sound}");
+        if route_speed != 0. {
+            text.push_str(&format!(";{route_speed}"));
+        }
+        return Ok(vec![Patch::Insert(Some(position), text)]);
+    };
+    let mut matches = doc
+        .index()
+        .traffic
+        .iter()
+        .filter(|d| d.origin.node == id && d.is_announcement());
+    let d = matches.next().ok_or("Announcement source not found")?;
+    if matches.next().is_some() {
+        return Err("Announcement source occurs in multiple includes".into());
+    }
+    if !d.name.eq_ignore_ascii_case(kind) {
+        return Err("Cannot change announcement variant while editing".into());
+    }
+    let mut ops = Vec::new();
+    if d.values.first().is_none_or(|v| v != sound) {
+        ops.push(Patch::Set(id, 0, sound.into()));
+    }
+    if d.announcement_speed(doc) != Some(speed) {
+        ops.push(Patch::Set(id, 1, route_speed.to_string()));
+    }
+    // An unchanged station-relative distance can round by a few ULPs
+    // after subtracting it twice. Keep the original file and node in place.
+    if (position.0 - d.position.0).abs() < 1e-7 {
+        return Ok(ops);
+    }
+    let raw = doc
+        .file(d.origin.span.file)
+        .and_then(|f| f.expr(id))
+        .ok_or("Missing announcement expression")?
+        .raw();
+    let invocation = parse_invocation(raw).ok_or("Cannot move a computed announcement")?;
+    let mut text = format!("{kind}{}", &raw[invocation.name_end..]);
+    for op in ops {
+        if let Patch::Set(_, arg, value) = op {
+            text = parse_invocation(&text)
+                .and_then(|inv| replace_argument(&text, &inv, arg, &value))
+                .ok_or("Cannot patch announcement")?;
+        }
+    }
+    if text.contains('$') {
+        return Err("Cannot move a computed announcement".into());
+    }
+    Ok(vec![Patch::Delete(id), Patch::Insert(Some(position), text)])
+}
+
 /// Whole seconds since service midnight. Hours can exceed 23.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Ord, PartialOrd)]
 pub struct Clock(pub u32);

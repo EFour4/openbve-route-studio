@@ -510,7 +510,7 @@ impl EditorApp {
             }
         }
     }
-    fn jump_to_log(&mut self, loc: logging::Location) -> Result<()> {
+    pub(super) fn jump_to_log(&mut self, loc: logging::Location) -> Result<()> {
         let route = self
             .route
             .as_ref()

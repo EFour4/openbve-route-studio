@@ -37,16 +37,9 @@ fn phase(t: f64) -> f64 {
     k * k * (3. - 2. * k)
 }
 impl Bench {
-    pub fn ui(
-        &mut self,
-        ui: &mut egui::Ui,
-        l: Locale,
-        key: &AssetKey,
-        live: &Playback,
-        vars: [f64; 5],
-    ) {
+    fn bind(&mut self, key: &AssetKey, live: &Playback) -> bool {
         let Some(layers) = live.programs.get(key) else {
-            return;
+            return false;
         };
         if self.key.as_ref() != Some(key) {
             *self = Self {
@@ -58,6 +51,63 @@ impl Bench {
                     .collect(),
                 ..Default::default()
             };
+        }
+        true
+    }
+
+    pub(super) fn operation(
+        &mut self,
+        key: &AssetKey,
+        live: &Playback,
+        time: f64,
+        a: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        anyhow::ensure!(
+            self.bind(key, live),
+            "no loaded animation on selected asset"
+        );
+        let mut manual = if a["reset"] == true {
+            Controls::new()
+        } else {
+            self.manual.clone()
+        };
+        if let Some(variables) = a["variables"].as_object() {
+            for (name, raw) in variables {
+                anyhow::ensure!(
+                    self.names.contains(name),
+                    "unknown animation variable {name}"
+                );
+                let value = raw.as_f64().context("numeric animation input required")?;
+                anyhow::ensure!(
+                    value.is_finite() && value.abs() <= 3_600_000.,
+                    "animation input outside range"
+                );
+                manual.insert(name.clone(), value);
+            }
+        }
+        self.manual = manual;
+        if a["reset"] == true || a.get("variables").is_some() {
+            self.cycle = false;
+        }
+        if let Some(on) = a["cycle"].as_bool() {
+            self.cycle = on;
+            self.elapsed = 0.;
+        }
+        Ok(
+            serde_json::json!({"names":self.names,"cycle":self.cycle,"values":self.values(key,time)}),
+        )
+    }
+
+    pub fn ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        l: Locale,
+        key: &AssetKey,
+        live: &Playback,
+        vars: [f64; 5],
+    ) {
+        if !self.bind(key, live) {
+            return;
         }
         let t = |a, b| tr(l, a, b);
         ui.group(|ui| {

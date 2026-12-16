@@ -19,11 +19,18 @@ pub(super) struct Panel {
     pub at: f64,
     pub end: f64,
     pub rail: u32,
-    values: [f64; 4],
+    pub(super) values: [f64; 4],
     pub target: u32,
     pub active: bool,
 }
 impl Panel {
+    pub(super) fn span(at: f64, end: f64) -> Self {
+        Self {
+            at,
+            end,
+            ..Self::default()
+        }
+    }
     pub fn crossing(&self) -> bool {
         self.phase != Step::Off
     }
@@ -43,7 +50,7 @@ impl Panel {
         }
     }
 }
-fn state(idx: &RouteIndex, p: f64, spline: &TrackSpline) -> [f64; 4] {
+pub(super) fn state(idx: &RouteIndex, p: f64, spline: &TrackSpline) -> [f64; 4] {
     let a = &idx.alignment;
     let c = a.curves.iter().rev().find(|c| c.track_pos.0 <= p);
     [
@@ -135,7 +142,12 @@ fn eased(p: &Panel, first: [f64; 4], last: [f64; 4], i: usize, count: usize) -> 
     }
     v
 }
-fn transition(idx: &RouteIndex, s: &TrackSpline, p: &Panel, mask: [bool; 3]) -> Vec<Patch> {
+pub(super) fn transition(
+    idx: &RouteIndex,
+    s: &TrackSpline,
+    p: &Panel,
+    mask: [bool; 3],
+) -> Vec<Patch> {
     let step = idx.options.block_length.0;
     if p.hard || p.end - p.at < 75. {
         return range(idx, s, p.at, p.end, p.values, mask);
@@ -176,7 +188,7 @@ fn ideal(s: &TrackSpline, p: &Panel, x: f64) -> Option<DVec3> {
 // Fit the native constant-radius blocks to the desired heading field.
 // Solve one amplitude for the S component. This keeps the two boundary
 // headings fixed, including across the middle block of an odd-length run.
-fn swap(doc: &mut RouteDocument, p: &Panel) -> Result<()> {
+pub(super) fn swap(doc: &mut RouteDocument, p: &Panel) -> Result<()> {
     let idx = doc.index();
     let step = idx.options.block_length.0;
     let extent = idx.extent();

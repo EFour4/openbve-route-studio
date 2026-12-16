@@ -91,6 +91,151 @@ const TOOLS: &[Tool] = &[
         args: &[("node_id", "integer"), ("argument_index", "integer"), ("value", "numeric"), ("dry_run", "boolean?")],
     },
     Tool {
+        name: "select_entity",
+        description: "Select an entity by numeric id from inspect_block_entities or the stations resource.",
+        args: &[("id", "integer")],
+    },
+    Tool {
+        name: "set_playback",
+        description: "Read or set HH:MM:SS, playback, rate, doors (auto/closed/open), distance and speeds. Time advances on GUI frames only.",
+        args: &[("time","string?"),("playing","boolean?"),("rate","number?"),("doors","string?"),("distance_m","number?"),("speed_kph","number?"),("cruise_kph","number?"),("section","integer?")],
+    },
+    Tool {
+        name: "list_announcements",
+        description: "List active Track.Announce and Track.AnnounceAll cues and the station at or after each trigger.",
+        args: &[],
+    },
+    Tool {
+        name: "edit_announcement",
+        description: "Insert, update or delete an announcement. Use action insert with a Railway/Sound relative sound and track_pos or station (optional before_m). For update/delete use node_id from list_announcements. all_cars is insert-only. Defaults to dry_run=true. Re-list after moving a cue.",
+        args: &[("action","string"),("node_id","integer?"),("sound","string?"),("speed_kph","number?"),("all_cars","boolean?"),("track_pos","number?"),("station","string?"),("before_m","number?"),("dry_run","boolean?")],
+    },
+    Tool {
+        name: "get_route_settings",
+        description: "Read route units, block length, gauge, cant and section behavior, lighting and source nodes.",
+        args: &[],
+    },
+    Tool {
+        name: "edit_route_settings",
+        description: "Preview or change gauge in mm, block length in metres, cant/section modes, RGB lighting and sun [pitch,yaw] degrees. Defaults to dry_run=true.",
+        args: &[("gauge_mm","number?"),("block_length_m","number?"),("signed_cant","boolean?"),("simplified_sections","boolean?"),("ambient","array?"),("diffuse","array?"),("light_direction","array?"),("dry_run","boolean?")],
+    },
+    Tool {
+        name: "set_camera",
+        description: "mode free (eye xyz), orbit (target xyz + distance_m), cab, chase, focus (selection) or station (name). Native left-handed metres. Angles in degrees.",
+        args: &[("mode","string"),("x","number?"),("y","number?"),("z","number?"),("yaw_deg","number?"),("pitch_deg","number?"),("distance_m","number?"),("station","string?")],
+    },
+    Tool {
+        name: "pick_viewport",
+        description: "Pick and select at pixel x,y in a viewport of given size using the live BVH. Miss clears selection.",
+        args: &[("x","number"),("y","number"),("width","integer"),("height","integer")],
+    },
+    Tool {
+        name: "configure_view",
+        description: "Read or change render distance (500–15000 m), exposure (0.5–2.5), overlays and layers for this session.",
+        args: &[("draw_distance_m","number?"),("exposure","number?"),("grid","boolean?"),("rail_overlay","boolean?"),("fullbright","boolean?"),("sky","boolean?"),("gradient_only","boolean?"),("alignment","boolean?"),("smooth_straight","boolean?"),("rails","boolean?"),("free_objects","boolean?"),("scenery","boolean?"),("beacons","boolean?"),("signals_sections","boolean?"),("stations","boolean?"),("compass","boolean?")],
+    },
+    Tool {
+        name: "configure_workspace",
+        description: "Session controls. workspace route/alignment/signals/timetable/spline/objects, timetable_tab schedule/pretrain/services/stops/announcements, tool select/translate/rotate/slide, outliner stations/sections/signals/beacons/nearby.",
+        args: &[("workspace","string?"),("timetable_tab","string?"),("floating","boolean?"),("console","boolean?"),("tool","string?"),("local","boolean?"),("snap","boolean?"),("step_m","number?"),("angle_deg","number?"),("filter","string?"),("outliner","string?")],
+    },
+    Tool {
+        name: "preview_signal",
+        description: "Preview an aspect at a zero-based section index. Use aspect 0 to reset.",
+        args: &[("section","integer"),("aspect","integer")],
+    },
+    Tool {
+        name: "animation_bench",
+        description: "Read or set the selected animated object's variable overrides. Choose named numeric inputs from the returned names.",
+        args: &[("cycle","boolean?"),("variables","object?"),("reset","boolean?")],
+    },
+    Tool {
+        name: "review_changes",
+        description: "Review all pending route diffs and companion names without saving.",
+        args: &[],
+    },
+    Tool {
+        name: "clear_selection",
+        description: "Clear the current Inspector selection.",
+        args: &[],
+    },
+    Tool {
+        name: "get_diagnostics",
+        description: "Get the Studio diagnostic report without using the clipboard.",
+        args: &[],
+    },
+    Tool {
+        name: "reload",
+        description: "Reload the current route, refusing unsaved changes.",
+        args: &[],
+    },
+    Tool {
+        name: "list_track_tools",
+        description: "Describe supported track command kinds and fields.",
+        args: &[],
+    },
+    Tool {
+        name: "edit_track_command",
+        description: "Insert by kind + track_pos or update/duplicate/delete by node_id. See list_track_tools for fields. Default dry_run=true.",
+        args: &[("action","string"),("node_id","integer?"),("kind","string?"),("track_pos","number?"),("fields","object?"),("dry_run","boolean?")],
+    },
+    Tool {
+        name: "edit_alignment",
+        description: "Change alignment along a block range. Default dry_run=true.",
+        args: &[("start_m","number"),("end_m","number"),("radius","number?"),("cant","number?"),("pitch","number?"),("height","number?"),("hard","boolean?"),("dry_run","boolean?")],
+    },
+    Tool {
+        name: "create_crossover",
+        description: "Create a crossover to the target rail. Default dry_run=true.",
+        args: &[("start_m","number"),("end_m","number"),("target_rail","integer"),("dry_run","boolean?")],
+    },
+    Tool {
+        name: "get_timetable",
+        description: "Read stations, stops, train directives, TFO services and waypoints.",
+        args: &[],
+    },
+    Tool {
+        name: "edit_timetable",
+        description: "Atomic edits [{kind,action,node_id?,track_pos?,fields?}]. Kinds station/stop/pretrain/interval/folder/day/night. Insert, update, delete, shift, estimate or generate_pretrain. Default dry_run=true.",
+        args: &[("edits","array"),("dry_run","boolean?")],
+    },
+    Tool {
+        name: "edit_train_service",
+        description: "Insert, update, duplicate or remove_reference for TFO services. Use zero-based indices and service shape from get_timetable. Removal affects the entire XML reference. Default dry_run=true.",
+        args: &[("action","string"),("service_index","integer?"),("service","object?"),("dry_run","boolean?")],
+    },
+    Tool {
+        name: "list_object_declarations",
+        description: "Page through structure declarations in the current route.",
+        args: &[("keyword","string?"),("kind","string?"),("limit","integer?"),("offset","integer?")],
+    },
+    Tool {
+        name: "register_object",
+        description: "Register an existing relative Object library path as a FreeObj. Default dry_run=true.",
+        args: &[("path","string"),("dry_run","boolean?")],
+    },
+    Tool {
+        name: "convert_object_pack",
+        description: "Convert an object including unencrypted OMSI O3D into openBVE B3D (default) or CSV. Without output_dir, verify in memory and return up to 512 KiB of text. An explicit output_dir creates a NEW pack with textures outside UserData.",
+        args: &[("path","string"),("units","string?"),("flip_z","boolean?"),("mesh_format","string?"),("output_dir","string?")],
+    },
+    Tool {
+        name: "preview_object_import",
+        description: "Import a supported model into a temporary preview, without launching external applications.",
+        args: &[("path","string"),("units","string?"),("flip_z","boolean?"),("mesh_format","string?")],
+    },
+    Tool {
+        name: "edit_spline_run",
+        description: "Plan a freeobj, wall, dike, pole or rail run, or preview a loft profile. Default dry_run=true.",
+        args: &[("kind","string"),("start_m","number"),("end_m","number"),("rail","integer?"),("structure_id","integer?"),("step_m","number?"),("x0","number?"),("y0","number?"),("x1","number?"),("y1","number?"),("tangent","boolean?"),("profile","string?"),("dry_run","boolean?"),("mesh_format","string?")],
+    },
+    Tool {
+        name: "jump_to_source",
+        description: "Jump to a loaded route source file and 1-based line using the same Inspector as log links.",
+        args: &[("file","string"),("line","integer")],
+    },
+    Tool {
         name: "undo",
         description: "Undo the last in-memory editor transaction.",
         args: &[],
@@ -117,6 +262,12 @@ impl Tool {
             let ty = ty.trim_end_matches('?');
             props[key] = match ty {
                 "numeric" => json!({"type":["number", "string"]}),
+                "array" if matches!(key, "ambient" | "diffuse") => {
+                    json!({"type":"array","minItems":3,"maxItems":3,"items":{"type":"integer","minimum":0,"maximum":255}})
+                }
+                "array" if key == "light_direction" => {
+                    json!({"type":"array","minItems":2,"maxItems":2,"items":{"type":"number","minimum":-360,"maximum":360}})
+                }
                 "array" => json!({"type":"array","items":{"type":"object"}}),
                 "integer" if key != "payload" => json!({"type":"integer","minimum":0}),
                 _ => json!({"type":ty}),
@@ -305,7 +456,12 @@ impl EditorApp {
     }
     fn invoke(&mut self, name: &str, args: &Value) -> Result<Value> {
         logging::record(Level::Info, "mcp", format!("call {name}"));
-        if self.offscreen && matches!(name, "capture_viewport_png" | "search_assets") {
+        if self.offscreen
+            && matches!(
+                name,
+                "capture_viewport_png" | "search_assets" | "pick_viewport" | "animation_bench"
+            )
+        {
             let start = Instant::now();
             while self.streaming {
                 self.poll_stream();
@@ -515,6 +671,38 @@ mod tests {
         assert_eq!(calls, 0);
     }
 
+    // Opt-in because this exercises a separately built binary and requires Python.
+    #[test]
+    #[ignore = "set BVE_SMOKE_EXE to the built bve-editor binary"]
+    fn all_tools_over_gui_bridge() -> Result<()> {
+        let exe = std::env::var_os("BVE_SMOKE_EXE").context("set BVE_SMOKE_EXE")?;
+        let mut app = EditorApp::direct()?;
+        let bridge = Bridge::start(0)?;
+        let mut client =
+            std::process::Command::new(if cfg!(windows) { "python" } else { "python3" })
+                .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/mcp_smoke.py"))
+                .arg(exe)
+                .arg(bridge.port.to_string())
+                .spawn()?;
+        app.bridge = Some(bridge);
+        let start = Instant::now();
+        loop {
+            app.process_bridge();
+            if let Some(status) = client.try_wait()? {
+                ensure!(status.success(), "MCP bridge smoke test failed");
+                break;
+            }
+            if start.elapsed() > Duration::from_secs(90) {
+                let _ = client.kill();
+                let _ = client.wait();
+                bail!("MCP bridge smoke test timed out")
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        ensure!(!app.is_dirty());
+        Ok(())
+    }
+
     #[test]
     fn repl_and_gui_dispatch_share_history() -> Result<()> {
         let folder = tempfile::tempdir()?;
@@ -599,6 +787,18 @@ mod tests {
         app.studio.table.draft.directory = "Unapplied".into();
         ensure!(app.repl("reload").is_err());
         assert_eq!(app.studio.table.draft.directory, "Unapplied");
+        assert!(
+            app.is_dirty(),
+            "unapplied drafts must trigger the discard prompt"
+        );
+        assert!(app
+            .route
+            .as_ref()
+            .context("route")?
+            .history
+            .dirty
+            .is_empty());
+        app.studio.table.draft.directory.clear();
         assert!(!app.is_dirty());
         assert_eq!(
             app.route

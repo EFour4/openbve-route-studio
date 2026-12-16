@@ -2,11 +2,13 @@
 use crate::{Face, FormatError, Mesh, Result, SubMesh, Vertex};
 use glam::{DMat4, DVec2, DVec3};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{Cursor, Read},
-    path::Path,
+    path::{Path, PathBuf},
 };
+
+mod studio3ds;
 
 /// Ready-to-preview object and self-contained texture payloads.
 #[derive(Default, Clone)]
@@ -57,14 +59,17 @@ pub fn load(path: &Path, scale: f64, flip: bool) -> Result<Import> {
         return Err(error(path, "invalid scale"));
     }
     let mut out = Import::default();
-    match ext(path).as_str() {
+    let format = ext(path);
+    match format.as_str() {
         "csv" | "b3d" => out.mesh = crate::read_mesh_file(path)?,
         "o3d" => {
             (out.mesh, out.pivot) =
                 o3d(&fs::read(path).map_err(|e| error(path, e))?).map_err(|e| error(path, e))?
         }
         _ => {
-            let source = if ext(path) == "x" {
+            let source = if format == "3ds" {
+                Ok(studio3ds::read(path)?)
+            } else if format == "x" {
                 let dir = path.parent().unwrap_or(Path::new("."));
                 let pack = DirectXPack(polysmelt::assets::Folder::new(dir));
                 let bytes = fs::read(path).map_err(|e| error(path, e))?;
@@ -134,6 +139,9 @@ pub fn load(path: &Path, scale: f64, flip: bool) -> Result<Import> {
             }
         }
     }
+    if format == "o3d" {
+        pack_omsi_textures(path, &mut out)?;
+    }
     for s in &mut out.mesh.submeshes {
         for v in &mut s.vertices {
             v.position *= scale;
@@ -146,6 +154,10 @@ pub fn load(path: &Path, scale: f64, flip: bool) -> Result<Import> {
             for f in &mut s.faces {
                 f.indices.reverse()
             }
+        }
+        // Never retry an unresolved OMSI reference outside its approved roots.
+        if format == "o3d" {
+            continue;
         }
         if let Some(name) = &mut s.material.daytime_texture {
             if !out.images.contains_key(name) {
@@ -166,6 +178,152 @@ pub fn load(path: &Path, scale: f64, flip: bool) -> Result<Import> {
     out.mesh.validate().map_err(|e| error(path, e))?;
     Ok(out)
 }
+
+// OMSI exporters may write a path from the authoring machine. Only look
+// under this model's directory and its sibling Texture folder. An absolute
+// or escaping reference can still be matched safely by its leaf name.
+fn omsi_reference(name: &str) -> Option<PathBuf> {
+    let name = name.trim().replace('\\', "/");
+    let safe = |s: &str| {
+        !s.is_empty()
+            && !s.ends_with([' ', '.'])
+            && !s.chars().any(char::is_control)
+            && !s.contains([':', '"', '<', '>', '|', '?', '*', ',', ';', '；'])
+    };
+    if name.split('/').all(safe) {
+        return Some(PathBuf::from(name));
+    }
+    let leaf = name.rsplit('/').next()?;
+    safe(leaf).then(|| PathBuf::from(leaf))
+}
+
+// Do not walk every ancestor of the pack on Windows when a local
+// bitmap is absent. The platform resolves filename casing itself.
+fn omsi_canonical(path: &Path) -> Option<PathBuf> {
+    let found = path.canonicalize().ok();
+    #[cfg(not(windows))]
+    let found = found.or_else(|| {
+        bve_core::resolve_case_insensitive_path(path)?
+            .canonicalize()
+            .ok()
+    });
+    found
+}
+
+fn omsi_file(roots: &[PathBuf], reference: &Path) -> Option<PathBuf> {
+    // An absent bitmap is commonly shipped as a DDS instead. Check every
+    // exact candidate before trying the alternate extension.
+    let suffix = ext(reference);
+    if !matches!(
+        suffix.as_str(),
+        "bmp" | "dds" | "png" | "jpeg" | "jpg" | "tga" | "gif"
+    ) {
+        return None;
+    }
+    let dds = (suffix == "bmp").then(|| reference.with_extension("dds"));
+    for relative in std::iter::once(reference).chain(dds.as_deref()) {
+        let leaf = Path::new(relative.file_name()?);
+        for name in std::iter::once(relative).chain((relative != leaf).then_some(leaf)) {
+            for root in roots {
+                let candidate = root.join(name);
+                let resolved = omsi_canonical(&candidate);
+                if let Some(file) = resolved.filter(|p| p.starts_with(root) && p.is_file()) {
+                    return Some(file);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn omsi_image(file: &Path) -> Option<(String, Vec<u8>)> {
+    let bytes = fs::read(file).ok()?;
+    let format = image::guess_format(&bytes).ok();
+    // A model can name a BMP whose actual contents are DDS. Convert the
+    // top mip to portable RGBA PNG, including the alpha from BC1 cutouts.
+    if format == Some(image::ImageFormat::Dds) {
+        use image::ImageEncoder;
+        let image = crate::decode_texture(&bytes, None).ok()?;
+        let mut png = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut png)
+            .write_image(
+                &image.rgba,
+                image.width,
+                image.height,
+                image::ExtendedColorType::Rgba8,
+            )
+            .ok()?;
+        return Some(("png".into(), png));
+    }
+    let suffix = match format {
+        Some(image::ImageFormat::Png) => "png",
+        Some(image::ImageFormat::Bmp) => "bmp",
+        Some(image::ImageFormat::Gif) => "gif",
+        Some(image::ImageFormat::Jpeg) => "jpg",
+        None if ext(file) == "tga" && crate::decode_texture(&bytes, None).is_ok() => "tga",
+        _ => return None,
+    };
+    Some((suffix.to_owned(), bytes))
+}
+
+fn pack_omsi_textures(path: &Path, out: &mut Import) -> Result<()> {
+    let file = path.canonicalize().map_err(|e| error(path, e))?;
+    let dir = file
+        .parent()
+        .ok_or_else(|| error(path, "missing model directory"))?;
+    let mut roots = vec![dir.to_owned()];
+    for parent in std::iter::once(dir).chain(dir.parent()) {
+        if let Some(texture) = omsi_canonical(&parent.join("Texture"))
+            .filter(|p| p.parent() == Some(parent) && p.is_dir() && p != dir)
+        {
+            roots.push(texture);
+        }
+    }
+    let mut reserved = BTreeSet::new();
+    for (i, s) in out.mesh.submeshes.iter_mut().enumerate() {
+        if let Some(name) = &mut s.material.daytime_texture {
+            *name = omsi_reference(name).map_or_else(
+                || format!("missing-{i}.png"),
+                |p| p.to_string_lossy().into_owned(),
+            );
+            reserved.insert(name.to_lowercase());
+        }
+    }
+    let mut packed = BTreeMap::<PathBuf, String>::new();
+    let mut id = 0;
+    for s in &mut out.mesh.submeshes {
+        let Some(name) = &mut s.material.daytime_texture else {
+            continue;
+        };
+        let Some(file) = omsi_file(&roots, Path::new(name)) else {
+            continue;
+        };
+        if let Some(previous) = packed.get(&file) {
+            name.clone_from(previous);
+            continue;
+        }
+        let Some((suffix, bytes)) = omsi_image(&file) else {
+            continue;
+        };
+        let key = if let Some((key, _)) = out.images.iter().find(|(_, data)| **data == bytes) {
+            key.clone()
+        } else {
+            let key = loop {
+                let key = format!("texture-{id}.{suffix}");
+                id += 1;
+                if !reserved.contains(&key) {
+                    break key;
+                }
+            };
+            out.images.insert(key.clone(), bytes);
+            key
+        };
+        name.clone_from(&key);
+        packed.insert(file, key);
+    }
+    Ok(())
+}
+
 /// Write a flattened object to CSV, B3D or DirectX text.
 pub fn export(path: &Path, mesh: &Mesh) -> Result<()> {
     mesh.validate().map_err(|e| error(path, e))?;
@@ -249,13 +407,20 @@ fn o3d(bytes: &[u8]) -> std::io::Result<(Mesh, Option<DMat4>)> {
     use std::io::Error;
     let mut r = Stream(Cursor::new(bytes));
     let [a, b, v] = r.take()?;
-    if [a, b] != [0x84, 0x19] || !(1..=3).contains(&v) {
-        return Err(Error::other(
-            "encrypted or unsupported O3D / 已加密或不支援的 O3D",
-        ));
+    if [a, b] != [0x84, 0x19] || !matches!(v, 1..=5 | 7) {
+        return Err(Error::other("unsupported O3D version / 不支援的 O3D 版本"));
     }
     let wide = v >= 3;
-    let big = wide && r.take::<1>()?[0] & 1 != 0;
+    let flags = if wide { r.take::<1>()?[0] } else { 0 };
+    // Starting at v4 only an explicit all-ones key denotes a plain mesh.
+    // Reject all keyed files before reading any geometry, including key 0.
+    if v >= 4 && r.take::<4>()? != [0xff; 4] {
+        return Err(Error::other("encrypted O3D / 已加密的 O3D"));
+    }
+    if flags & !3 != 0 {
+        return Err(Error::other("unsupported O3D flags / 不支援的 O3D 旗標"));
+    }
+    let big = flags & 1 != 0;
     let mut vertices = Vec::new();
     let mut groups = BTreeMap::new();
     let mut mats = Vec::new();
@@ -288,11 +453,21 @@ fn o3d(bytes: &[u8]) -> std::io::Result<(Mesh, Option<DMat4>)> {
                     }
                     let mut name = vec![0; r.take::<1>()?[0] as usize];
                     r.0.read_exact(&mut name)?;
+                    // Texture names have a byte count but no encoding tag.
+                    // Modern exporters write UTF-8, German OMSI tools CP1252.
+                    let texture = std::str::from_utf8(&name)
+                        .map(str::to_owned)
+                        .unwrap_or_else(|_| {
+                            encoding_rs::WINDOWS_1252
+                                .decode_without_bom_handling(&name)
+                                .0
+                                .into_owned()
+                        });
+                    let texture = texture.trim_end_matches('\0').trim();
                     mats.push(crate::Material {
                         color: [vals[0], vals[1], vals[2], vals[3]].map(byte),
                         emissive_color: [vals[7], vals[8], vals[9]].map(byte),
-                        daytime_texture: (!name.is_empty())
-                            .then(|| String::from_utf8_lossy(&name).into_owned()),
+                        daytime_texture: (!texture.is_empty()).then(|| texture.to_owned()),
                         ..Default::default()
                     });
                 }
@@ -335,6 +510,167 @@ fn o3d(bytes: &[u8]) -> std::io::Result<(Mesh, Option<DMat4>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn textured_o3d(names: &[&[u8]]) -> Vec<u8> {
+        let mut bytes = vec![0x84, 0x19, 2, 0x17, 3, 0];
+        for pos in [[0f32, 0., 0.], [1., 0., 0.], [0., 1., 0.]] {
+            for n in pos.into_iter().chain([0., 0., 1., 0.25, 0.5]) {
+                bytes.extend(n.to_le_bytes());
+            }
+        }
+        bytes.push(0x49);
+        bytes.extend((names.len() as u16).to_le_bytes());
+        for i in 0..names.len() {
+            for n in [0u16, 1, 2, i as u16] {
+                bytes.extend(n.to_le_bytes());
+            }
+        }
+        bytes.push(0x26);
+        bytes.extend((names.len() as u16).to_le_bytes());
+        for (i, name) in names.iter().enumerate() {
+            let alpha = if i == 0 { 0. } else { 0.5 };
+            for n in [0.1f32, 0.2, 0.3, alpha, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 55.] {
+                bytes.extend(n.to_le_bytes());
+            }
+            bytes.push(name.len() as u8);
+            bytes.extend(*name);
+        }
+        bytes
+    }
+    #[test]
+    fn omsi_export_keeps_materials_and_deduplicates_relative_images(
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path().join("Model");
+        let tex = temp.path().join("teXTure");
+        fs::create_dir(&dir)?;
+        fs::create_dir(&tex)?;
+        let model = dir.join("test.O3D");
+        fs::write(
+            &model,
+            textured_o3d(&[
+                b"sIgN.BMP",
+                b"sign.bmp",
+                b"..\\Texture\\m\xe4hdrescher.png",
+                b"absent.bmp",
+                b"texture-0.png",
+            ]),
+        )?;
+        let png = tex.join("mähdrescher.png");
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([1, 2, 3, 255])).save(&png)?;
+        fs::copy(&png, tex.join("Sign.bmp"))?;
+        let asset = load(&model, 1., false)?;
+        assert_eq!(asset.images.len(), 1);
+        let key = "texture-1.png";
+        assert_eq!(asset.images.get(key), Some(&fs::read(png)?));
+        let meshes = &asset.mesh.submeshes;
+        assert_eq!(meshes.len(), 5);
+        assert_eq!(meshes[0].material.color, [26, 51, 77, 0]);
+        assert_eq!(meshes[1].material.color, [26, 51, 77, 128]);
+        assert_eq!(meshes[1].material.emissive_color, [179, 204, 230]);
+        assert_eq!(meshes[0].vertices[0].uv, DVec2::new(0.25, 0.5));
+        assert!(meshes[..3]
+            .iter()
+            .all(|s| s.material.daytime_texture.as_deref() == Some(key)));
+        assert_eq!(
+            meshes[3].material.daytime_texture.as_deref(),
+            Some("absent.bmp")
+        );
+        assert_eq!(
+            meshes[4].material.daytime_texture.as_deref(),
+            Some("texture-0.png")
+        );
+        for suffix in ["csv", "b3d"] {
+            let output = temp.path().join(format!("mesh.{suffix}"));
+            export(&output, &asset.mesh)?;
+            let roundtrip = crate::read_mesh_file(&output)?;
+            assert_eq!(roundtrip.triangle_count(), 5);
+            for (a, b) in meshes.iter().zip(&roundtrip.submeshes) {
+                assert_eq!(a.material, b.material);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn omsi_dds_substitute_preserves_alpha_and_exact_bmp_has_priority(
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let model = temp.path().join("Model");
+        let texture = temp.path().join("Texture");
+        fs::create_dir(&model)?;
+        fs::create_dir(&texture)?;
+        let file = model.join("car.o3d");
+        fs::write(&file, textured_o3d(&[b"body.bmp", b"body.dds"]))?;
+        let mut dds = vec![0; 132];
+        dds[..4].copy_from_slice(b"DDS ");
+        for (i, value) in [
+            (4, 124u32),
+            (8, 0x1007),
+            (12, 1),
+            (16, 1),
+            (76, 32),
+            (80, 0x41),
+            (88, 32),
+            (92, 0xff0000),
+            (96, 0xff00),
+            (100, 255),
+            (104, 0xff000000),
+            (108, 0x1000),
+            (128, 0x80010203),
+        ] {
+            dds[i..i + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        fs::write(texture.join("BODY.DDS"), dds)?;
+        let asset = load(&file, 1., false)?;
+        assert_eq!(asset.images.len(), 1);
+        let png = asset
+            .images
+            .get("texture-0.png")
+            .ok_or("missing converted DDS")?;
+        assert_eq!(crate::decode_texture(png, None)?.rgba, [1, 2, 3, 128]);
+        image::RgbImage::new(2, 2).save(model.join("Body.BMP"))?;
+        let asset = load(&file, 1., false)?;
+        assert_eq!(asset.images.len(), 2);
+        assert_eq!(
+            asset.mesh.submeshes[0].material.daytime_texture.as_deref(),
+            Some("texture-0.bmp")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn omsi_unsafe_paths_never_escape_the_model_pack(
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path().join("Model");
+        fs::create_dir(&dir)?;
+        let file = dir.join("car.o3d");
+        let outside = temp.path().join("outside.png");
+        image::RgbaImage::new(2, 2).save(&outside)?;
+        fs::write(
+            &file,
+            textured_o3d(&[
+                b"..\\outside.png",
+                outside.to_string_lossy().as_bytes(),
+                b"illegal,\nFace 0.png",
+                b"link.png",
+            ]),
+        )?;
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, dir.join("link.png"))?;
+        let asset = load(&file, 1., false)?;
+        assert!(asset.images.is_empty());
+        for s in &asset.mesh.submeshes {
+            let name = s
+                .material
+                .daytime_texture
+                .as_deref()
+                .ok_or("missing reference")?;
+            assert!(!name.contains(['\n', ',', ':', '/', '\\']));
+        }
+        Ok(())
+    }
+
     fn validate(path: &Path) -> std::result::Result<(), Box<dyn std::error::Error>> {
         let asset = load(path, 1., false)?;
         assert_eq!(asset.mesh.triangle_count(), 1, "{}", path.display());
@@ -346,6 +682,35 @@ mod tests {
             let a = asset.mesh.bounds().ok_or("bounds")?;
             let b = loaded.bounds().ok_or("bounds")?;
             assert!(a.min.distance(b.min) + a.max.distance(b.max) < 1e-4);
+        }
+        Ok(())
+    }
+    #[test]
+    fn extended_o3d_requires_explicit_plain_header() -> std::io::Result<()> {
+        for version in [4, 5, 7] {
+            for flags in 0..=3 {
+                let mut bytes = vec![0x84, 0x19, version, flags, 255, 255, 255, 255, 0x17];
+                bytes.extend(3u32.to_le_bytes());
+                for p in [[0f32, 0., 0.], [1., 0., 0.], [0., 1., 0.]] {
+                    for f in p.into_iter().chain([0., 0., 1., 0., 0.]) {
+                        bytes.extend(f.to_le_bytes());
+                    }
+                }
+                bytes.extend([0x49, 1, 0, 0, 0]);
+                for idx in 0..3u16 {
+                    bytes.extend(idx.to_le_bytes());
+                    if flags & 1 != 0 {
+                        bytes.extend([0, 0]);
+                    }
+                }
+                bytes.extend([0, 0]);
+                assert_eq!(o3d(&bytes)?.0.triangle_count(), 1);
+                for key in [0u32, 1, u32::MAX - 1] {
+                    bytes[4..8].copy_from_slice(&key.to_le_bytes());
+                    assert!(o3d(&bytes).is_err());
+                }
+                assert!(o3d(&bytes[..7]).is_err());
+            }
         }
         Ok(())
     }
