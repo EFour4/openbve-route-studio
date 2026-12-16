@@ -60,7 +60,7 @@ pub use model::{
 };
 pub use rails::{RailControlPoint, RailOffset, RailSpan, SecondaryRailSchedule};
 pub use route::{RouteDocument, RouteIndex, RouteLoadOptions, RouteOptions};
-pub use track::{SecondaryRailFollower, SplineSample, TrackFollower, TrackSpline};
+pub use track::{RailBlock, SecondaryRailFollower, SplineSample, TrackFollower, TrackSpline};
 pub use units::{
     AngleDegrees, AngleRadians, BackgroundIndex, BeaconPayload, BeaconType, CantBehavior, CantMm,
     CurveRadius, Meters, Percent, PitchPermille, RailIndex, Seconds, SectionBehavior, SectionIndex,

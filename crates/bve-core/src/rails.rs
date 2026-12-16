@@ -61,6 +61,34 @@ pub struct SecondaryRailSchedule {
 }
 
 impl SecondaryRailSchedule {
+    /// A missing .Rail inherits the previous offset. Only the block immediately
+    /// before an update interpolates to it. Keep the authored schedule intact
+    /// for editing and continuous-profile integration.
+    pub(crate) fn snap_to_blocks(&mut self, length: Meters) {
+        let block = |pos: TrackPos| (pos.0 / length.0 + 0.001).floor();
+        let snap = |pos| TrackPos(block(pos) * length.0);
+        for span in &mut self.spans {
+            span.start = snap(span.start);
+            span.end = span.end.map(snap);
+            let mut points: Vec<RailControlPoint> = Vec::with_capacity(span.points.len());
+            for mut point in span.points.drain(..) {
+                let index = block(point.track_pos);
+                point.track_pos = snap(point.track_pos);
+                if let Some(&previous) = points.last() {
+                    let inherited = TrackPos((index - 1.0) * length.0);
+                    if previous.track_pos < inherited {
+                        points.push(RailControlPoint {
+                            track_pos: inherited,
+                            ..previous
+                        });
+                    }
+                }
+                upsert_point(&mut points, point);
+            }
+            span.points = points;
+        }
+    }
+
     /// Builds offsets from sorted, default-resolved rail commands. Offsets are
     /// linearly interpolated between control points and remain constant after
     /// the last point of an open span.
@@ -168,11 +196,25 @@ impl SecondaryRailSchedule {
     /// restarted at the same position, the later lifetime wins.
     #[must_use]
     pub fn offset_at(&self, rail: RailIndex, track_pos: TrackPos) -> Option<RailOffset> {
+        self.offset_in_span(rail, track_pos, track_pos)
+    }
+
+    /// Resolve both ends of a chord against the same lifetime, even when
+    /// RailEnd and RailStart reuse the index at the far joint.
+    pub(crate) fn offset_in_span(
+        &self,
+        rail: RailIndex,
+        start: TrackPos,
+        track_pos: TrackPos,
+    ) -> Option<RailOffset> {
         let span = self
             .spans
             .iter()
             .rev()
-            .find(|span| span.rail == rail && span.contains(track_pos))?;
+            .find(|span| span.rail == rail && span.contains(start))?;
+        if !span.contains(track_pos) {
+            return None;
+        }
         sample_points(&span.points, track_pos)
     }
 }

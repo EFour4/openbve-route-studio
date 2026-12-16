@@ -15,7 +15,7 @@
 //! both modes as required by openBVE. Every floating-point world quantity is
 //! `f64`; GPU conversion belongs at the renderer boundary, never in this crate.
 
-use glam::DVec3;
+use glam::{DMat3, DMat4, DVec3};
 use serde::{Deserialize, Serialize};
 
 use crate::alignment::{effective_cant, IntegrationMode, IntegrationOptions, TrackAlignment};
@@ -95,8 +95,7 @@ impl TrackFollower {
     }
 }
 
-/// Geometry sampled on a secondary rail, expressed in its primary follower's
-/// local frame.
+/// Geometry sampled on a rail together with the underlying Track 0 follower.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SecondaryRailFollower {
     /// Secondary rail index.
@@ -109,6 +108,18 @@ pub struct SecondaryRailFollower {
     pub world_position: DVec3,
     /// Primary Track 0 follower used as the attachment frame.
     pub primary: TrackFollower,
+}
+
+/// A block's native LH centreline and rigid orientation. The chord length
+/// generally differs from the nominal route interval, especially on turnouts.
+#[derive(Clone, Copy, Debug)]
+pub struct RailBlock {
+    /// Rail origin at the near joint.
+    pub start: DVec3,
+    /// Rail origin at the far joint.
+    pub end: DVec3,
+    /// Unit side, up and forward columns, including cant about the chord.
+    pub basis: DMat3,
 }
 
 /// Pre-integrated, editable spline for Track 0 and its secondary rail schedule.
@@ -475,9 +486,11 @@ impl TrackSpline {
         })
     }
 
-    /// Attaches a secondary-rail schedule so rail queries and attached-object
-    /// placement follow offsets in the primary spline's local frame.
-    pub fn attach_secondary_rails(&mut self, schedule: SecondaryRailSchedule) {
+    /// Resolves secondary rail lifetimes on the same grid as the alignment.
+    pub fn attach_secondary_rails(&mut self, mut schedule: SecondaryRailSchedule) {
+        if let Some(grid) = &self.block_grid {
+            schedule.snap_to_blocks(Meters(grid.block_length));
+        }
         self.secondary_rails = schedule;
     }
 
@@ -621,7 +634,10 @@ impl TrackSpline {
     ) -> Option<SecondaryRailFollower> {
         let primary = self.follow(track_pos)?;
         let offset = self.rail_offset(rail, track_pos)?;
-        let world_position = primary.local_to_world(DVec3::new(offset.x.0, offset.y.0, 0.0));
+        let world_position = match &self.block_grid {
+            Some(grid) => grid.offset_position(&primary, offset),
+            None => primary.local_to_world(DVec3::new(offset.x.0, offset.y.0, 0.0)),
+        };
         Some(SecondaryRailFollower {
             rail,
             track_position: track_pos,
@@ -631,9 +647,64 @@ impl TrackSpline {
         })
     }
 
-    /// Returns the world position for an object attached to `rail` at
-    /// `track_pos` with a local lateral/vertical offset. The rail's own offset
-    /// and the primary spline's curve, cant, and pitch are applied first.
+    /// Geometry for a repeating asset on the block containing `track_pos`.
+    /// Uses exact joint positions instead of the instantaneous follower tangent.
+    /// Returns None outside the block integration mode or rail lifetime.
+    #[must_use]
+    pub fn rail_block(&self, rail: RailIndex, track_pos: TrackPos) -> Option<RailBlock> {
+        let grid = self.block_grid.as_ref()?;
+        if !track_pos.0.is_finite() || track_pos < self.start || track_pos > self.end {
+            return None;
+        }
+        let index = grid.index_at(track_pos.0);
+        let near = TrackPos(index as f64 * grid.block_length);
+        let far = TrackPos((index + 1) as f64 * grid.block_length);
+        // The grid carries one lookahead joint even for a partial final block.
+        let a = self.follower_from_sample(&grid.sample_at_index(index, near.0, 0.0));
+        let b = self.follower_from_sample(&grid.sample_at_index(index + 1, far.0, 0.0));
+        let (start, end) = if rail.is_primary() {
+            (a.world_position, b.world_position)
+        } else {
+            let x = self.secondary_rails.offset_at(rail, near)?;
+            let y = self.secondary_rails.offset_in_span(rail, near, far)?;
+            (grid.offset_position(&a, x), grid.offset_position(&b, y))
+        };
+        let forward = (end - start).try_normalize()?;
+        let right = DVec3::Y.cross(forward).try_normalize()?;
+        let vertical = forward.cross(right);
+        let (sin, cos) = a.cant_angle.0.sin_cos();
+        let side = right * cos - vertical * sin;
+        let up = vertical * cos + right * sin;
+        Some(RailBlock {
+            start,
+            end,
+            basis: DMat3::from_cols(side, up, forward),
+        })
+    }
+
+    /// Rigid LH pose for a point object at its exact sampled origin.
+    /// ApplyRouteData's object transform has chord yaw and pitch but zero
+    /// roll. Applying track cant to a wide FreeObj platform would lift its
+    /// far edge by metres. The object's own authored roll is applied later.
+    #[must_use]
+    pub fn attachment_frame(&self, rail: RailIndex, track_pos: TrackPos) -> Option<DMat4> {
+        let sample = self.secondary_rail_at(rail, track_pos)?;
+        let primary = sample.primary;
+        let basis = if self.block_grid.is_some() {
+            let forward = self
+                .rail_block(rail, track_pos)
+                .map_or(primary.direction, |block| block.basis.z_axis);
+            let side = DVec3::Y.cross(forward).try_normalize()?;
+            DMat3::from_cols(side, forward.cross(side), forward)
+        } else {
+            DMat3::from_cols(primary.side, primary.up, primary.direction)
+        };
+        let mut world = DMat4::from_mat3(basis);
+        world.w_axis = sample.world_position.extend(1.0);
+        Some(world)
+    }
+
+    /// Applies a lateral and vertical attachment in the selected rail's frame.
     #[must_use]
     pub fn attached_position(
         &self,
@@ -642,6 +713,12 @@ impl TrackSpline {
         x: Meters,
         y: Meters,
     ) -> Option<DVec3> {
+        if self.block_grid.is_some() {
+            return Some(
+                self.attachment_frame(rail, track_pos)?
+                    .transform_point3(DVec3::new(x.0, y.0, 0.0)),
+            );
+        }
         let primary = self.follow(track_pos)?;
         let offset = self.rail_offset(rail, track_pos)?;
         Some(primary.local_to_world(DVec3::new(offset.x.0 + x.0, offset.y.0 + y.0, 0.0)))
@@ -747,6 +824,26 @@ struct BlockGrid {
 }
 
 impl BlockGrid {
+    // ApplyRouteData measures RailStart.X along the horizontal chord side
+    // and RailStart.Y along world up. Banking the offset itself would lift a
+    // distant parallel rail by metres. Interpolate unwrapped chord headings
+    // between joints while retaining the exact primary arc inside the block.
+    fn offset_position(&self, primary: &TrackFollower, offset: RailOffset) -> DVec3 {
+        if offset.x.0 == 0.0 && offset.y.0 == 0.0 {
+            return primary.world_position;
+        }
+        let i = self.index_at(primary.track_position.0);
+        let heading = |b: &BlockStart| {
+            let step = block_step(b.radius, b.pitch, b.cos_pitch, self.block_length);
+            b.yaw - self.anchor_yaw + 0.5 * step.yaw_delta
+        };
+        let yaw = heading(&self.blocks[i]);
+        let next = self.blocks.get(i + 1).map_or(yaw, heading);
+        let t = (primary.track_position.0 - i as f64 * self.block_length) / self.block_length;
+        let (sin, cos) = (yaw + t * (next - yaw)).sin_cos();
+        primary.world_position + DVec3::new(cos * offset.x.0, offset.y.0, -sin * offset.x.0)
+    }
+
     fn build(alignment: &TrackAlignment, start: f64, end: f64, block_length: f64) -> Result<Self> {
         let end_ratio = (end / block_length).floor();
         if !end_ratio.is_finite() || end_ratio < 0.0 || end_ratio > 2_000_000.0 {

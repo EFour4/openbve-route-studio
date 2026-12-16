@@ -532,16 +532,17 @@ fn indexed_spline_uses_the_parsed_alignment_and_secondary_rails() -> TestResult 
         spline.secondary_rail_at(RailIndex(1), TrackPos(90.0)),
         "rail 1 at 90",
     )?;
-    assert_close(rail.offset.x.0, -2.9, 1.0e-12, "sampled rail x");
+    // The 70 m update belongs to block 50. Block 75 inherits it, then
+    // interpolates 60% of the way to the RailEnd at 100.
+    assert_close(rail.offset.x.0, -2.88, 1.0e-12, "sampled rail x");
     assert_eq!(
         rail.primary,
         require(spline.follow(TrackPos(90.0)), "primary at 90")?
     );
-    assert_eq!(
-        rail.world_position,
-        rail.primary
-            .local_to_world(glam::DVec3::new(-2.9, 0.15, 0.0))
-    );
+    let yaw = 102.5 / (600.0 * (1.0 + 0.012_f64.powi(2)).sqrt());
+    let expected =
+        rail.primary.world_position + glam::DVec3::new(-2.88 * yaw.cos(), 0.16, 2.88 * yaw.sin());
+    assert!(rail.world_position.distance(expected) < 1e-10);
     let primary_rail = require(
         spline.secondary_rail_at(RailIndex::PRIMARY, TrackPos(50.0)),
         "primary rail query",
@@ -553,11 +554,13 @@ fn indexed_spline_uses_the_parsed_alignment_and_secondary_rails() -> TestResult 
         spline.attached_position(RailIndex(1), TrackPos(90.0), Meters(0.5), Meters(0.25)),
         "attached position",
     )?;
-    assert_eq!(
-        attached,
-        rail.primary
-            .local_to_world(glam::DVec3::new(-2.9 + 0.5, 0.15 + 0.25, 0.0))
-    );
+    let block = require(
+        spline.rail_block(RailIndex(1), TrackPos(90.0)),
+        "rail block",
+    )?;
+    let forward = (block.end - block.start).normalize();
+    let side = glam::DVec3::Y.cross(forward).normalize();
+    assert!(attached.distance(expected + side * 0.5 + forward.cross(side) * 0.25) < 1e-10);
     assert!(spline
         .secondary_rail_at(RailIndex(1), TrackPos(100.01))
         .is_none());

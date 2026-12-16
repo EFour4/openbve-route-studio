@@ -58,11 +58,13 @@ fn vs_mesh(input: MeshVertexInput) -> MeshVertexOutput {
     let world_position = model * vec4<f32>(input.position, 1.0);
     var output: MeshVertexOutput;
     output.clip_position = globals.view_proj * world_position;
-    // Placement transforms are rigid or axis-aligned marker scales. For both,
-    // the upper 3x3 is sufficient for normals after normalization (marker
-    // boxes have axis-aligned per-face normals, which remain correct under
-    // non-uniform axial scale).
-    output.world_normal = (model * vec4<f32>(input.normal, 0.0)).xyz;
+    // Chord fitting scales local Z independently. Use the cofactor matrix
+    // (inverse transpose up to scale) before fragment normalization.
+    let x = input.model_0.xyz;
+    let y = input.model_1.xyz;
+    let z = input.model_2.xyz;
+    let cofactors = mat3x3<f32>(cross(y, z), cross(z, x), cross(x, y));
+    output.world_normal = (cofactors * input.normal) * sign(dot(x, cofactors[0]));
     output.uv = input.uv;
     output.tint = input.tint;
     return output;

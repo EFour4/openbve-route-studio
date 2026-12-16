@@ -23,14 +23,13 @@ use std::time::Instant;
 use anyhow::{Context as _, Result};
 use bve_core::{
     parse_invocation, CommandOrigin, CstNodeId, DikeCommand, FormCommand, IntegrationOptions,
-    Pose6, RailAction, RailCommand, RouteDocument, RouteIndex, SignalIndex, StructureId,
-    StructureKind, TrackFollower, TrackPos, TrackSpline, WallAction, WallCommand,
+    Pose6, RailAction, RailCommand, RailIndex, RouteDocument, RouteIndex, SignalIndex, StructureId,
+    StructureKind, TrackPos, TrackSpline, WallAction, WallCommand,
 };
 use glam::{DMat4, DVec3};
 
 use crate::asset::{AssetKey, AssetLibrary};
 use crate::geom::Aabb;
-use crate::meshdata::PipelineKey;
 use crate::procedural::{
     marker_box, procedural_bounds, ProceduralInstance, ProceduralMeshKind, RAIL_RIBBON_LENGTH,
 };
@@ -530,7 +529,6 @@ impl RouteScene {
             asset_cache: HashMap::new(),
             signal_cache: HashMap::new(),
             frame_cache: HashMap::new(),
-            fallback_cache: HashMap::new(),
             provenance_cache: HashMap::new(),
         };
         builder.build_rails();
@@ -748,7 +746,7 @@ struct AuxGround {
     provenance: Arc<Provenance>,
 }
 
-/// Scanned stateful `Track.Crack` command.
+/// Scanned single-block `Track.Crack` command.
 #[derive(Clone)]
 struct AuxCrack {
     block: usize,
@@ -777,7 +775,6 @@ struct SceneBuilder<'a> {
     asset_cache: HashMap<(StructureKind, i32), ResolvedAsset>,
     signal_cache: HashMap<SignalIndex, ResolvedAsset>,
     frame_cache: HashMap<(u8, u64), DMat4>,
-    fallback_cache: HashMap<(u8, u64), DMat4>,
     provenance_cache: HashMap<(CstNodeId, String), Arc<Provenance>>,
 }
 
@@ -961,45 +958,31 @@ impl<'a> SceneBuilder<'a> {
         self.provenance_for(origin, canonical)
     }
 
-    fn rail_frame(&mut self, rail: u8, track_pos: f64) -> Option<DMat4> {
-        let key = (rail, track_pos.to_bits());
-        if let Some(frame) = self.frame_cache.get(&key) {
-            return Some(*frame);
+    // Repeating structures use a longitudinal scale so the authored nominal
+    // interval (not the mesh bounds, which often overlap) ends at the joint.
+    fn block_world(&mut self, rail: u8, start: f64) -> Option<DMat4> {
+        let key = (rail, start.to_bits());
+        if let Some(world) = self.frame_cache.get(&key) {
+            return Some(*world);
         }
-        let frame = if rail == 0 {
-            self.spline
-                .follow(TrackPos(track_pos))
-                .map(|follower| frame_matrix(&follower))
-        } else {
-            self.spline
-                .secondary_rail_at(bve_core::RailIndex(rail), TrackPos(track_pos))
-                .map(|rail_follower| {
-                    frame_matrix_at(&rail_follower.primary, rail_follower.world_position)
-                })
-        };
-        if let Some(frame) = frame {
-            self.frame_cache.insert(key, frame);
-        }
-        frame
+        let block = self.spline.rail_block(RailIndex(rail), TrackPos(start))?;
+        let mut world = DMat4::from_mat3(block.basis);
+        world.z_axis = ((block.end - block.start) / self.block_length).extend(0.0);
+        world.w_axis = block.start.extend(1.0);
+        self.frame_cache.insert(key, world);
+        Some(world)
     }
 
-    fn rail_frame_or_primary(&mut self, rail: u8, track_pos: f64) -> Option<DMat4> {
-        if let Some(frame) = self.rail_frame(rail, track_pos) {
-            return Some(frame);
-        }
-        let key = (rail, track_pos.to_bits());
-        if let Some(frame) = self.fallback_cache.get(&key) {
-            return Some(*frame);
-        }
-        let follower = self.spline.follow(TrackPos(track_pos))?;
-        self.fallback_rail_frames += 1;
-        let frame = frame_matrix(&follower);
-        self.fallback_cache.insert(key, frame);
-        Some(frame)
+    fn block_or_primary(&mut self, rail: u8, start: f64) -> Option<DMat4> {
+        self.block_world(rail, start).or_else(|| {
+            self.fallback_rail_frames += 1;
+            self.block_world(0, start)
+        })
     }
 
-    fn primary_frame(&mut self, track_pos: f64) -> Option<DMat4> {
-        self.rail_frame(0, track_pos)
+    fn primary_frame(&self, track_pos: f64) -> Option<DMat4> {
+        self.spline
+            .attachment_frame(RailIndex::PRIMARY, TrackPos(track_pos))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1103,7 +1086,7 @@ impl<'a> SceneBuilder<'a> {
                 .map(|(rail, state)| (*rail, state.clone()))
                 .collect();
             for (rail, state) in active_snapshot {
-                let Some(world) = self.rail_frame_or_primary(rail, block_start) else {
+                let Some(world) = self.block_or_primary(rail, block_start) else {
                     continue;
                 };
                 let resolved = self.structure_asset(StructureKind::Rail, state.rail_type);
@@ -1214,7 +1197,7 @@ impl<'a> SceneBuilder<'a> {
                 .map(|(rail, slots)| (*rail, slots.clone()))
                 .collect();
             for (rail, slots) in snapshot {
-                let Some(world) = self.rail_frame_or_primary(rail, block_start) else {
+                let Some(world) = self.block_or_primary(rail, block_start) else {
                     continue;
                 };
                 if let Some(state) = slots.left {
@@ -1295,7 +1278,7 @@ impl<'a> SceneBuilder<'a> {
                 .map(|(rail, slots)| (*rail, slots.clone()))
                 .collect();
             for (rail, slots) in snapshot {
-                let Some(world) = self.rail_frame_or_primary(rail, block_start) else {
+                let Some(world) = self.block_or_primary(rail, block_start) else {
                     continue;
                 };
                 if let Some(state) = slots.left {
@@ -1399,7 +1382,7 @@ impl<'a> SceneBuilder<'a> {
                 .map(|(key, state)| (*key, state.clone()))
                 .collect();
             for ((rail1, rail2), state) in snapshot {
-                let Some(world1) = self.rail_frame(rail1, block_start) else {
+                let Some(world1) = self.block_world(rail1, block_start) else {
                     continue;
                 };
                 let Some(offset1) = self
@@ -1556,7 +1539,7 @@ impl<'a> SceneBuilder<'a> {
             if resolved.key.is_none() {
                 self.missing_assets += 1;
             }
-            let Some(base) = self.primary_frame(block_start) else {
+            let Some(base) = self.block_world(0, block_start) else {
                 continue;
             };
             let height = self
@@ -1564,7 +1547,15 @@ impl<'a> SceneBuilder<'a> {
                 .follow(TrackPos(block_start))
                 .map(|follower| follower.ground_height.0)
                 .unwrap_or(0.0);
-            let world = base * DMat4::from_translation(DVec3::new(0.0, -height, 0.0));
+            // OpenBVE ground follows chord yaw only. Height is world-vertical.
+            let horizontal = base.z_axis.truncate().with_y(0.0);
+            let side = DVec3::Y.cross(horizontal).normalize();
+            let world = DMat4::from_cols(
+                side.extend(0.0),
+                DVec3::Y.extend(0.0),
+                horizontal.extend(0.0),
+                base.w_axis - DVec3::Y.extend(0.0) * height,
+            );
             let label = format!("Ground {} · block {block}", ground.structure);
             self.spawn_asset_entity(
                 EntityKind::Ground,
@@ -1585,127 +1576,76 @@ impl<'a> SceneBuilder<'a> {
             );
         }
 
-        // Track.Crack entries are stateful per rail pair. The exact openBVE
-        // deformation is unavailable; M3 draws a procedural gap slab and
-        // places the CrackL/CrackR asset rigidly at rail 1 when declared.
-        let mut crack_by_block: BTreeMap<usize, Vec<AuxCrack>> = BTreeMap::new();
-        for command in cracks {
-            crack_by_block
-                .entry(command.block)
-                .or_default()
-                .push(command);
-        }
-        let mut active_cracks: BTreeMap<(u8, u8), AuxCrack> = BTreeMap::new();
-        for block in 0..=self.max_block {
-            if let Some(commands) = crack_by_block.get(&block) {
-                for command in commands {
-                    active_cracks.insert(
-                        (command.rail1, command.rail2),
-                        AuxCrack {
-                            block: command.block,
-                            command_pos: command.command_pos,
-                            rail1: command.rail1,
-                            rail2: command.rail2,
-                            structure: command.structure,
-                            provenance: command.provenance.clone(),
-                        },
-                    );
-                }
-            }
+        // Crack is local to the authored block. Persisting the last pair
+        // through subsequent tunnels lays a slab over unrelated track.
+        for crack in cracks {
+            let block = crack.block;
             let block_start = self.block_start(block);
             if !self.has_length(block_start) {
                 continue;
             }
-            let snapshot: Vec<AuxCrack> = active_cracks.values().cloned().collect();
-            for crack in snapshot {
-                let Some(world1) = self.rail_frame(crack.rail1, block_start) else {
-                    continue;
-                };
-                let Some(world2) = self.rail_frame(crack.rail2, block_start) else {
-                    continue;
-                };
-                let offset1 = self
-                    .spline
-                    .secondary_rail_at(bve_core::RailIndex(crack.rail1), TrackPos(block_start))
-                    .map(|follower| follower.offset.x.0)
-                    .unwrap_or(0.0);
-                let offset2 = self
-                    .spline
-                    .secondary_rail_at(bve_core::RailIndex(crack.rail2), TrackPos(block_start))
-                    .map(|follower| follower.offset.x.0)
-                    .unwrap_or(0.0);
-                let p1 = world1.w_axis.truncate();
-                let p2 = world2.w_axis.truncate();
-                let across_raw = p2 - p1;
-                let forward = world1.z_axis.truncate().normalize_or_zero();
-                let up = world1.y_axis.truncate().normalize_or_zero();
-                let across_dot = across_raw.dot(up);
-                let across = (across_raw - up * across_dot).normalize_or_zero();
-                let width = across_raw.dot(across).abs();
-                if forward.length_squared() < 0.5 || up.length_squared() < 0.5 || width < 0.05 {
-                    continue;
-                }
-                let left_side = offset1 <= offset2;
-                let crack_kind = if left_side {
-                    StructureKind::CrackL
-                } else {
-                    StructureKind::CrackR
-                };
-                let resolved = self.structure_asset(crack_kind, crack.structure);
-                let placed_key = resolved.key.clone();
-                let asset_ref = resolved.reference.clone();
-                let mut procedural = Vec::new();
-                let midpoint = (p1 + p2) * 0.5 - up * 0.02;
+            let Some(world1) = self.block_world(crack.rail1, block_start) else {
+                continue;
+            };
+            let Some(world2) = self.block_world(crack.rail2, block_start) else {
+                continue;
+            };
+            let p1 = world1.w_axis.truncate();
+            let p2 = world2.w_axis.truncate();
+            let across = p2 - p1;
+            let dx = across.dot(world1.x_axis.truncate());
+            if dx.abs() < 0.05 {
+                continue;
+            }
+            let crack_kind = if dx < 0.0 {
+                StructureKind::CrackL
+            } else {
+                StructureKind::CrackR
+            };
+            let resolved = self.structure_asset(crack_kind, crack.structure);
+            let mut procedural = Vec::new();
+            if resolved.key.is_none() {
+                // A unit box is centred at zero. Span the two rail midpoints
+                // from this joint to the next, below the running surfaces.
+                let along = (world1.z_axis + world2.z_axis).truncate() * (0.5 * self.block_length);
+                let center = (p1 + p2 + along) * 0.5 - DVec3::Y * 0.25;
                 let slab_world = DMat4::from_cols(
-                    across.extend(0.0),
-                    up.extend(0.0),
-                    forward.extend(0.0),
-                    midpoint.extend(1.0),
-                ) * DMat4::from_scale(DVec3::new(width, 0.04, self.block_length));
-                procedural.push(ProceduralInstance {
-                    mesh: ProceduralMeshKind::UnitBox,
-                    pipeline: PipelineKey::new(
-                        crate::meshdata::PipelineClass::Opaque,
-                        crate::meshdata::FaceMode::Double,
-                    ),
-                    tint: [0.20, 0.22, 0.25, 1.0],
-                    world: slab_world,
-                    visibility: crate::procedural::ProceduralVisibility::Always,
-                });
-                let label = format!(
+                    (across * dx.signum()).extend(0.0),
+                    (DVec3::Y * 0.04).extend(0.0),
+                    along.extend(0.0),
+                    center.extend(1.0),
+                );
+                procedural.push(ProceduralInstance::marker(
+                    ProceduralMeshKind::UnitBox,
+                    slab_world,
+                    [0.20, 0.22, 0.25, 1.0],
+                ));
+            }
+            self.spawn_asset_entity(
+                EntityKind::Crack,
+                Layer::Scenery,
+                format!(
                     "Crack · rails {}/{} · block {block}",
                     crack.rail1, crack.rail2
-                );
-                let details = vec![
+                ),
+                block_start,
+                crack.command_pos,
+                crack.rail1,
+                None,
+                crack.provenance,
+                resolved,
+                world1,
+                procedural,
+                vec![
                     ("Rail 1".to_owned(), crack.rail1.to_string()),
                     ("Rail 2".to_owned(), crack.rail2.to_string()),
                     ("Crack structure".to_owned(), crack.structure.to_string()),
                     ("Block".to_owned(), block.to_string()),
-                    (
-                        "Placement".to_owned(),
-                        "procedural gap slab + rigid CrackL/R asset (M3 approximation)".to_owned(),
-                    ),
-                ];
-                let anchor = midpoint + up * 0.02;
-                self.spawn(EntitySpec {
-                    kind: EntityKind::Crack,
-                    layer: Layer::Scenery,
-                    label,
-                    track_pos: block_start,
-                    source_track_pos: crack.command_pos,
-                    rail: crack.rail1,
-                    pose: None,
-                    provenance: crack.provenance.clone(),
-                    asset: Some(asset_ref),
-                    beacon: None,
-                    section: None,
-                    station: None,
-                    details,
-                    anchor_world: anchor,
-                    procedural,
-                    asset_placement: placed_key.map(|key| (key, world1)),
-                });
-            }
+                ],
+                None,
+                None,
+                None,
+            );
         }
     }
 
@@ -1713,7 +1653,14 @@ impl<'a> SceneBuilder<'a> {
         let free_objects = self.index.free_objects.clone();
         for free in free_objects {
             let provenance = self.command_provenance(free.origin, "Track.FreeObj");
-            let Some(base) = self.rail_frame_or_primary(free.rail.0, free.track_pos.0) else {
+            let Some(base) = self
+                .spline
+                .attachment_frame(free.rail, free.track_pos)
+                .or_else(|| {
+                    self.fallback_rail_frames += 1;
+                    self.primary_frame(free.track_pos.0)
+                })
+            else {
                 continue;
             };
             let world = pose_world(&base, &free.pose);
@@ -2298,21 +2245,6 @@ fn dike_command_name(command: &DikeCommand) -> &'static str {
     }
 }
 
-/// Native left-handed world matrix for a track follower frame:
-/// columns `side`, `up`, `direction`, `world_position`.
-fn frame_matrix(follower: &TrackFollower) -> DMat4 {
-    frame_matrix_at(follower, follower.world_position)
-}
-
-fn frame_matrix_at(follower: &TrackFollower, position: DVec3) -> DMat4 {
-    DMat4::from_cols(
-        follower.side.extend(0.0),
-        follower.up.extend(0.0),
-        follower.direction.extend(0.0),
-        position.extend(1.0),
-    )
-}
-
 /// Native openBVE rotation for `Track.FreeObj`/`Track.Beacon`/`Track.SigF`
 /// poses: yaw clockwise from above (`+Z -> +X`), pitch clockwise from the left
 /// (`+Z` gains `+Y`, i.e. positive climbs), roll clockwise looking forward
@@ -2629,8 +2561,8 @@ With Track
             Err(error) => panic!("scene build failed: {error}"),
         };
         // Ground 0 covers blocks 0..3; block 4 starts exactly at the extent
-        // and is not rendered. Cracks persist across the same four blocks.
+        // and is not rendered. Only block 0 contains a crack.
         assert_eq!(scene.counts.grounds, 4);
-        assert_eq!(scene.counts.cracks, 4);
+        assert_eq!(scene.counts.cracks, 1);
     }
 }

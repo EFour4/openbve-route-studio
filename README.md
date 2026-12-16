@@ -13,6 +13,7 @@ vertex editing, lofting UI) have deliberately not been started.
 | M1 | `bve-core`: lossless route CST/patcher, `$Include`, domain models, `f64` track spline | Complete |
 | M2 | Encoding/asset/block-grid hardening in `bve-core`; `bve-formats` (CSV MeshBuilder, B3D, OBJ/MTL, animated, textures); `bve-mesh-ops` (editing, lofting) | Complete |
 | M3 | `bve-editor`: `eframe`/`egui` + `wgpu` viewport, RTE camera, streaming instanced renderer, CPU BVH ray picking, read-only inspector, headless GPU verification | Complete |
+| M3.1 | Rail-specific 3D chords, secondary offset interpolation and 25 m joint checks | Complete |
 | M4 | Track/beacon/signal gizmos, bitfield inspector, section/link visualisation, undo/redo | Not started |
 | M5 | `Tab` local asset edit mode, mesh/UV/normal/colour-key tools, `.animated` and lofting UI | Not started |
 
@@ -380,9 +381,8 @@ cargo run --release -p bve-editor -- --route "<same route.csv>" --headless-check
   (on-rail balise boxes, including `StructureIndex == -1`), `SigF`, `FunctionalSignal`,
   `Section` block gates, `Limit`, `Stop`, and `Sta`.
   `Track.Ground` and `Track.Crack` are not in `RouteIndex`, so the scene builder scans
-  the lossless CST with a per-file position walk; `.ground` is stateful, while cracks
-  persist per rail pair and get a procedural gap slab plus a rigid `CrackL/R` asset
-  where declared.
+  the lossless CST with a per-file position walk. Ground persists, while each crack
+  spans its authored block and uses a procedural slab only if the asset is unresolved.
 - **Startup path:** route load, spline integration, scene planning and the skeleton
   frame (full-route alignment + procedural rails/markers, no meshes) happen
   synchronously; asset parsing then runs on a background `rayon` pool and results are
@@ -503,6 +503,31 @@ integration test), `bve-formats` 130 (including 2 doc-tests), `bve-mesh-ops` 70
 (including 1 passing doc-test; 1 long example doc-test ignored). The two release
 performance tests are part of `bve-core`'s 79.
 
+## Milestone 3.1 — Block joints
+
+`TrackSpline::follow` still samples the primary arc. In block mode, `rail_block`
+returns the selected rail's two joint positions and an orthonormal, canted LH basis.
+The scene scales only local Z by chord length divided by block length, preserving
+authored overlaps beyond the nominal ends. Ground uses horizontal chord yaw and
+world-vertical height. Rigid point objects use their sampled origin, chord yaw and
+pitch, and their own authored rotation.
+
+Secondary rails inherit missing offsets and interpolate to the next joint over
+one block. As in [OpenBVE's route builder](https://github.com/leezer3/OpenBVE/blob/master/source/Plugins/Route.CsvRw/CsvRwRouteParser.ApplyRouteData.cs#L564-L762),
+offset X follows the horizontal chord side and Y follows world up. The next
+joint uses the next block's heading, including its own pitch and radius.
+
+Run `cargo test -p bve-editor --test block_seams -- --nocapture` with
+`BVE_EAST_RAIL_ROUTE` set to the local East Rail CSV to include the real-route
+case. The synthetic cases run without external files. All 94 measured rail joints
+on this route met the 1 µm centreline tolerance. This measures the transformed
+nominal endpoints, not every vertex of adjacent meshes.
+
+RTX 5070 Ti offscreen views show [LOW looking into the curve](docs/m3_1-low.png),
+[TAW](docs/m3_1-taw.png), [the NHUH approach](docs/m3_1-nhuh.png) and
+[MKK](docs/m3_1-mkk.png). The NHUH capture uses brighter ambient lighting
+to reveal the tunnel surfaces. This CSV includes `NSL2023.csv` at +3,900 m.
+
 ## Real-content validation
 
 Read-only checks against the checkout's `UserData/LegacyContent` were run with
@@ -564,10 +589,9 @@ discovery addition.
   skies, distant sound, train placement or scripted dynamic objects. Signal `.animated`
   assets are shown in their deterministic zero-state snapshot; time-driven animation is
   not played back.
-- `Track.Form` platform/roof deformation and `Track.Crack` stretching are approximated
-  rigid placements (form/roof assets at rail 1; a procedural gap slab plus rigid
-  `CrackL/R` asset). The supplied MTR route has no `Track.Form` commands; its
-  `Track.Crack` commands are rendered through the procedural slab path.
+- `Track.Form` and `Track.Crack` assets fit the first rail's chord longitudinally.
+  Lateral deformation to match a changing gap between rails remains approximate.
+  The supplied MTR route has no `Track.Form` commands.
 - `Track.Ground` and `Track.Crack` are scanned from the lossless CST (they are not in
   `RouteIndex`); the scanner mirrors per-file track-position state and does not evaluate
   `$If` branches. This is sufficient for the supplied route and typical `With Track`

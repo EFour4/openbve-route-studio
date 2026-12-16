@@ -274,7 +274,12 @@ fn hit_asset(
             if !submesh.is_drawable() {
                 continue;
             }
-            let Some((distance, normal_local)) = hit_submesh(submesh, &local) else {
+            let Some((distance, point, normal)) = hit_triangles(
+                &submesh.native_positions,
+                &submesh.native_triangles,
+                &local,
+                part_world,
+            ) else {
                 continue;
             };
             if best
@@ -283,11 +288,6 @@ fn hit_asset(
             {
                 continue;
             }
-            let point = ray.point_at(distance);
-            let normal = normal_local.and_then(|normal_local| {
-                let world_normal = part_world.transform_vector3(normal_local);
-                (world_normal.length_squared() > 1.0e-20).then(|| world_normal.normalize())
-            });
             best = Some((
                 distance,
                 point,
@@ -297,20 +297,6 @@ fn hit_asset(
         }
     }
     best
-}
-
-fn hit_submesh(
-    submesh: &crate::asset::CpuSubMesh,
-    local_ray: &Ray,
-) -> Option<(f64, Option<DVec3>)> {
-    let (distance, point, normal) = hit_triangles(
-        &submesh.native_positions,
-        &submesh.native_triangles,
-        local_ray,
-        DMat4::IDENTITY,
-    )?;
-    let _ = point;
-    Some((distance, normal))
 }
 
 /// Exact Möller–Trumbore intersection over native local triangles. Returns
@@ -365,11 +351,39 @@ fn hit_triangles(
     }
     let (distance, normal_local) = best?;
     let world_point = world.transform_point3(local_ray.point_at(distance));
-    let world_normal = {
-        let transformed = world.transform_vector3(normal_local);
-        (transformed.length_squared() > 1.0e-20).then(|| transformed.normalize())
-    };
-    Some((distance, world_point, world_normal))
+    // Ray::new normalizes in local space. Chord fitting scales Z, so local
+    // distances cannot be compared across placements or to the world BVH.
+    let world_distance = world
+        .transform_vector3(local_ray.direction * distance)
+        .length();
+    let world_normal = world
+        .inverse()
+        .transpose()
+        .transform_vector3(normal_local)
+        .try_normalize();
+    Some((world_distance, world_point, world_normal))
+}
+
+#[test]
+fn chord_scale_preserves_world_pick_distance_and_normal() -> anyhow::Result<()> {
+    let world = DMat4::from_scale(DVec3::new(1.0, 1.0, 1.2));
+    let ray = Ray::new(DVec3::ZERO, DVec3::Z).ok_or_else(|| anyhow::anyhow!("world ray"))?;
+    let local = local_ray(world, &ray).ok_or_else(|| anyhow::anyhow!("local ray"))?;
+    let (distance, point, normal) = hit_triangles(
+        &[
+            DVec3::new(-1.0, -1.0, 24.0),
+            DVec3::new(1.0, -1.0, 26.0),
+            DVec3::new(0.0, 1.0, 25.0),
+        ],
+        &[[0, 1, 2]],
+        &local,
+        world,
+    )
+    .ok_or_else(|| anyhow::anyhow!("missing triangle"))?;
+    assert!((distance - 30.0).abs() < 1e-10);
+    assert!(point.distance(ray.point_at(distance)) < 1e-10);
+    assert!(normal.is_some_and(|n| n.dot(DVec3::new(1.0, 0.0, 1.2)).abs() < 1e-10));
+    Ok(())
 }
 
 /// Human-readable pick hit kind for diagnostics.

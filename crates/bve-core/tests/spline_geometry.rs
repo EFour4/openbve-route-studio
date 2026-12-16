@@ -587,7 +587,10 @@ fn editing_curve_and_rail_reintegrates_attached_objects() -> TestResult {
     );
     let mut document = RouteDocument::from_text("edit-spline.csv", source)?;
     let first_index = document.index().clone();
-    let first_spline = first_index.integrate(IntegrationOptions::to(TrackPos(100.0)))?;
+    // This test exercises continuous interpolation between distant authored
+    // controls. Block mode inherits the last offset until the final interval.
+    let options = IntegrationOptions::to(TrackPos(100.0)).with_mode(IntegrationMode::SmoothPchip);
+    let first_spline = first_index.integrate(options)?;
     let curve_node = match &first_index.commands[0].kind {
         RouteCommandKind::Curve(curve) => curve.origin.node,
         _ => panic!("curve should be first"),
@@ -621,9 +624,7 @@ fn editing_curve_and_rail_reintegrates_attached_objects() -> TestResult {
     );
 
     document.set_curve_radius(curve_node, CurveRadius(300.0))?;
-    let curve_spline = document
-        .index()
-        .integrate(IntegrationOptions::to(TrackPos(100.0)))?;
+    let curve_spline = document.index().integrate(options)?;
     let primary_after_curve = require(curve_spline.follow(TrackPos(50.0)), "primary after curve")?;
     assert_eq!(primary_after_curve.radius, CurveRadius(300.0));
     assert_close(
@@ -652,9 +653,7 @@ fn editing_curve_and_rail_reintegrates_attached_objects() -> TestResult {
     assert_ne!(end_before.yaw, end_after.yaw);
 
     document.set_rail_offset(rail_node, Meters(-4.0), Meters(1.0))?;
-    let rail_spline = document
-        .index()
-        .integrate(IntegrationOptions::to(TrackPos(100.0)))?;
+    let rail_spline = document.index().integrate(options)?;
     let primary_after_rail = require(
         rail_spline.follow(TrackPos(50.0)),
         "primary after rail edit",
