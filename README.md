@@ -10,7 +10,10 @@ time–distance diagram. Review the changed source lines before saving.
 
 ## Milestone status
 
-**M4.2.1 is implemented and ready for review.** The latest fix shows the
+**[Download v4.2.1 for Windows x64](https://github.com/EFour4/openbve-route-studio/releases/tag/v4.2.1)**
+
+Extract the ZIP and run `bve-editor.exe`. The editor now handles Windows
+short directory names when resolving assets. It also shows the
 TrackFollowingObject (TFO) filename in both timetable selectors. Selecting **YH0147 · #4** in the
 [Lo Wu → Admiralty graph](docs/m4_2_1-timetable-cbtc-names.png) also opens
 that service’s waypoints in the editor.
@@ -236,9 +239,9 @@ objects is not implemented. The draw distance stays unchanged during playback.
 
 ### Verification
 
-The Windows check on **2026-12-17** used Rust 1.98.1 and editor commit
-`81fd80d`. Formatting, Clippy, documentation and the release build passed.
-The workspace suite reported **445 passed, 0 failed, 2 ignored** with the
+The Windows check for v4.2.1 on **2026-12-17** used Rust 1.98.1.
+Formatting, Clippy, documentation and the release build passed.
+The workspace suite reported **446 passed, 0 failed, 2 ignored** with the
 Lo Wu fixture enabled. The two exclusions were the opt-in GPU screenshot
 test and a lofting example. The screenshot test passed separately, including
 the 22-service CBTC route. Older counts and timings in the milestone notes

@@ -553,10 +553,10 @@ pub fn normalize_asset_path(path: &Path) -> PathBuf {
 ///
 /// Every component is matched against actual directory entries using ASCII
 /// case folding, so paths authored on Windows resolve on case-sensitive
-/// filesystems and always observe the on-disk casing. Within one asset
-/// dictionary build, directory listings are cached so a route with thousands
-/// of declarations reads each directory only once instead of walking every
-/// component repeatedly.
+/// filesystems and observe the on-disk casing. Windows short names such as
+/// `RUNNER~1` are retained when only their long names appear in the listing.
+/// Within one asset dictionary build, directory listings are cached so a
+/// route with thousands of declarations reads each directory only once.
 #[must_use]
 pub fn resolve_case_insensitive_path(path: &Path) -> Option<PathBuf> {
     let absolute = if path.is_absolute() {
@@ -577,12 +577,24 @@ pub fn resolve_case_insensitive_path(path: &Path) -> Option<PathBuf> {
             Component::Normal(name) => {
                 let wanted = name.to_string_lossy().to_ascii_lowercase();
                 let entries = directory_listing(&current)?;
-                let matched = entries.get(&wanted)?;
-                current.push(matched);
+                if let Some(matched) = entries.get(&wanted) {
+                    current.push(matched);
+                    continue;
+                }
+                // read_dir omits 8.3 aliases. Let Windows verify just that
+                // component, then resume matching the remaining path normally.
+                #[cfg(windows)]
+                if wanted.contains('~') {
+                    current.push(name);
+                    if current.exists() {
+                        continue;
+                    }
+                }
+                return None;
             }
         }
     }
-    // Every component matched an actual directory entry, so the result exists;
+    // Every component was verified, so the result exists;
     // avoid a redundant metadata syscall per resolved asset on network/slow
     // volumes (a large route resolves >1,700 declarations).
     Some(current)
@@ -1230,6 +1242,23 @@ mod tests {
         assert!(dict
             .structure(StructureKind::Rail, StructureId(9))
             .is_none());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn short_directory_alias_preserves_child_casing() -> std::io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let long = temp.path().join("Studio Route Assets");
+        fs::create_dir(&long)?;
+        let short = temp.path().join("STUDIO~1");
+        assert!(resolve_case_insensitive_path(&temp.path().join("ABSENT~1")).is_none());
+        // Some volumes have short-name creation disabled.
+        if short.is_dir() {
+            fs::write(long.join("Track.B3D"), b"rail")?;
+            let found = resolve_case_insensitive_path(&short.join("track.b3d"));
+            assert!(found.is_some_and(|p| p.ends_with("Track.B3D")));
+        }
+        Ok(())
     }
 
     #[test]
