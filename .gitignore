@@ -1,0 +1,16 @@
+﻿# Rust build artifacts
+/target/
+
+# Real openBVE game installation & massive asset libraries
+/UserData/
+/*.exe
+/*.dll
+/*.pdb
+/*.config
+
+# AI Agent scratchpads & local backups
+/.agents/
+/.dsh/
+/.codex/
+*.bak
+*.tmp

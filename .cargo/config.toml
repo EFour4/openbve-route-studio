@@ -1,0 +1,4 @@
+# Windows: rust-lld avoids the slow MSVC link.exe/PDB path during iteration.
+[target.x86_64-pc-windows-msvc]
+linker = "rust-lld"
+rustflags = ["-C", "link-arg=/DEBUG:NONE", "-C", "link-arg=/INCREMENTAL:NO"]
