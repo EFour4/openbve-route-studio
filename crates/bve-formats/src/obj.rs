@@ -138,6 +138,19 @@ pub fn serialize_obj(mesh: &Mesh) -> ObjOutput {
     serialize_obj_named(mesh, DEFAULT_MTL_FILE_NAME)
 }
 
+/// Validate and serialize an OBJ and its sibling MTL without touching disk.
+/// The library reference uses the destination's stem, including any spaces.
+pub fn serialize_obj_for(path: &Path, mesh: &Mesh) -> Result<ObjOutput> {
+    mesh.validate().map_err(FormatError::invalid_data)?;
+    let name = mtl_file_name_for(path)?;
+    if name.contains(['"', '\n', '\r', '#']) {
+        return Err(FormatError::invalid_data(
+            "invalid OBJ material library name",
+        ));
+    }
+    Ok(serialize_obj_named(mesh, &name))
+}
+
 /// Writes a mesh as a UTF-8 (no BOM) `.obj` file plus its sibling `.mtl`.
 ///
 /// The MTL file is named after the OBJ file stem (for example `scene.obj`
@@ -157,10 +170,8 @@ pub fn write_obj(path: &Path, mesh: &Mesh) -> Result<()> {
 /// legacy-encoding failure does not leave a half-written pair behind. The MTL
 /// file is written before the OBJ file that references it.
 pub fn write_obj_with_encoding(path: &Path, mesh: &Mesh, encoding: TextEncoding) -> Result<()> {
-    mesh.validate().map_err(FormatError::invalid_data)?;
-    let mtl_file_name = mtl_file_name_for(path)?;
-    let output = serialize_obj_named(mesh, &mtl_file_name);
-    let mtl_path = path.with_file_name(&mtl_file_name);
+    let output = serialize_obj_for(path, mesh)?;
+    let mtl_path = path.with_file_name(&output.mtl_file_name);
     ensure_encodable(&mtl_path, &output.mtl, encoding)?;
     ensure_encodable(path, &output.obj, encoding)?;
     write_text_file(&mtl_path, &output.mtl, encoding)?;
@@ -426,7 +437,9 @@ fn write_map(mtl: &mut String, keyword: &str, authored_path: &str) {
     if normalized.is_empty() {
         return;
     }
-    if normalized.chars().any(char::is_whitespace) && !normalized.contains('"') {
+    if (normalized.starts_with('#') || normalized.chars().any(char::is_whitespace))
+        && !normalized.contains('"')
+    {
         let _ = writeln!(mtl, "{keyword} \"{normalized}\"");
     } else {
         let _ = writeln!(mtl, "{keyword} {normalized}");

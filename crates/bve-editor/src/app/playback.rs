@@ -1,27 +1,13 @@
 //! Cache animation programs independently from the GPU meshes referenced by their states.
 use super::*;
+use crate::assembly::{local_motion, sampled_time, ANIMATED_EXTENSIONS, MESH_EXTENSIONS};
 use crate::renderer::Extra;
 use bve_core::{
     traffic::{self, Car},
     Seconds,
 };
-use bve_formats::{AnimatedBlock, FunctionContext, ObjectBlock};
+use bve_formats::{AnimatedBlock, FunctionContext, FunctionKey, ObjectBlock};
 use std::collections::HashMap;
-fn formulas(object: &ObjectBlock) -> impl Iterator<Item = &bve_formats::FunctionExpr> {
-    [
-        &object.state_function,
-        &object.rotate_x_function,
-        &object.rotate_y_function,
-        &object.rotate_z_function,
-        &object.translate_x_function,
-        &object.translate_y_function,
-        &object.translate_z_function,
-        &object.texture_shift_x_function,
-        &object.texture_shift_y_function,
-    ]
-    .into_iter()
-    .filter_map(Option::as_ref)
-}
 type Controls = std::collections::BTreeMap<String, f64>;
 #[derive(Default)]
 pub(super) struct Bench {
@@ -38,17 +24,13 @@ fn phase(t: f64) -> f64 {
 }
 impl Bench {
     fn bind(&mut self, key: &AssetKey, live: &Playback) -> bool {
-        let Some(layers) = live.programs.get(key) else {
+        let Some(program) = live.programs.get(key) else {
             return false;
         };
         if self.key.as_ref() != Some(key) {
             *self = Self {
                 key: Some(key.clone()),
-                names: layers
-                    .iter()
-                    .flat_map(|v| formulas(&v.object))
-                    .flat_map(|f| f.referenced_variables())
-                    .collect(),
+                names: program.names.clone(),
                 ..Default::default()
             };
         }
@@ -299,37 +281,56 @@ pub(super) struct Playback {
     evaluated: HashMap<usize, Vec<Extra>>,
 
     pub controls: Controls,
-    programs: HashMap<AssetKey, Vec<LayerProgram>>,
+    programs: HashMap<AssetKey, Program>,
     cars: HashMap<String, Vec<(Car, Option<AssetKey>)>>,
 }
+#[derive(Default)]
+struct Program {
+    names: std::collections::BTreeSet<String>,
+    layers: Vec<LayerProgram>,
+}
+
+enum State {
+    Mesh(AssetKey),
+    Assembly(Vec<LayerProgram>),
+}
+
+#[derive(Default)]
 struct LayerProgram {
     parent: DMat4,
-    object: Box<ObjectBlock>,
-    states: Vec<Option<AssetKey>>,
+    // A direct mesh in [Include] has no object or formulas.
+    object: Option<Box<ObjectBlock>>,
+    states: Vec<Option<State>>,
     previous: Controls,
     reads_time: bool,
     last: Option<[f64; 5]>,
-    active: Option<(AssetKey, DMat4, [f64; 2])>,
+    active: Option<(usize, DMat4, [f64; 2])>,
 }
 impl LayerProgram {
-    fn eval(&mut self, vars: [f64; 5], controls: &Controls) -> Option<(AssetKey, DMat4, [f64; 2])> {
+    fn eval(
+        &mut self,
+        mut vars: [f64; 5],
+        controls: &Controls,
+    ) -> Option<(usize, DMat4, [f64; 2])> {
+        let Some(o) = &self.object else {
+            return Some((0, self.parent, [0.; 2]));
+        };
+        if self.reads_time {
+            vars[0] = sampled_time(
+                controls.get("time").copied().unwrap_or(vars[0]),
+                o.refresh_rate,
+            );
+        }
         if *controls == self.previous
-            && self.last.is_some_and(|v| {
-                // A clock tick cannot change static geometry, signals or
-                // door-only layers. All other inputs and controls still
-                // invalidate the result immediately.
-                v[1..] == vars[1..]
-                    && (!self.reads_time
-                        || vars[0] == v[0]
-                        || (vars[0] >= v[0] && vars[0] - v[0] < self.object.refresh_rate))
-            })
+            && self
+                .last
+                .is_some_and(|v| v[1..] == vars[1..] && (!self.reads_time || vars[0] == v[0]))
         {
-            return self.active.clone();
+            return self.active;
         }
         self.previous.clone_from(controls);
         self.last = Some(vars);
         self.active = None;
-        let o = &self.object;
         let [time, distance, speed, doors, aspect] = vars;
         let mut ctx = FunctionContext::new()
             .with_variable("distance", distance)
@@ -343,114 +344,164 @@ impl LayerProgram {
             .with_variable("section", aspect)
             .with_variable("distancenextstation", 100.);
         for (k, v) in controls {
-            ctx.set_variable(k, *v)
+            if k != "time" {
+                ctx.set_variable(k, *v)
+            }
         }
-        let value = |e: &Option<bve_formats::FunctionExpr>| {
-            e.as_ref()
-                .map(|f| f.evaluate(&ctx))
-                .filter(|n| n.is_finite())
-                .unwrap_or_default()
-        };
         let i = o
             .state_function
             .as_ref()
             .map_or(Some(0), |f| f.evaluate_state(&ctx, self.states.len()))?;
-        let key = self.states.get(i)?.clone()?;
-        let local = self.parent
-            * DMat4::from_translation(
-                DVec3::from(o.position)
-                    + DVec3::new(
-                        value(&o.translate_x_function),
-                        value(&o.translate_y_function),
-                        value(&o.translate_z_function),
-                    ),
-            )
-            * DMat4::from_rotation_z(value(&o.rotate_z_function))
-            * DMat4::from_rotation_y(value(&o.rotate_y_function))
-            * DMat4::from_rotation_x(value(&o.rotate_x_function));
-        self.active = Some((
-            key,
-            local,
-            [
-                value(&o.texture_shift_x_function).rem_euclid(1.),
-                value(&o.texture_shift_y_function).rem_euclid(1.),
-            ],
-        ));
-        self.active.clone()
+        self.states.get(i)?.as_ref()?;
+        let (motion, shift) =
+            local_motion(o, |key| o.function(key).map_or(0., |f| f.evaluate(&ctx)));
+        let local = self.parent * motion;
+        self.active =
+            (local.is_finite() && shift.is_finite()).then_some((i, local, shift.to_array()));
+        self.active
     }
 }
-fn compile(
-    path: &Path,
-    ctx: &LoadContext,
-    parent: DMat4,
-    out: &mut Vec<LayerProgram>,
-    depth: usize,
-) -> bool {
-    if depth > 12 {
-        return false;
-    }
-    let Ok(blocks) = bve_formats::read_animated(path).and_then(|d| d.blocks()) else {
-        return false;
-    };
-    let dir = path.parent().unwrap_or(Path::new("."));
-    let resolve = |s: &str| ctx.resolve_reference(dir, s, &["animated", "b3d", "csv", "x", "obj"]);
-    let mut dynamic = false;
-    for b in blocks {
-        match b {
-            AnimatedBlock::Object(object) => {
-                dynamic |= formulas(&object).any(bve_formats::FunctionExpr::is_dynamic);
-                let states = object
-                    .states
-                    .iter()
-                    .map(|s| resolve(s).map(AssetKey::new))
-                    .collect();
-                let reads_time =
-                    formulas(&object).any(|f| f.referenced_variables().contains("time"));
-                out.push(LayerProgram {
-                    reads_time,
-                    parent,
-                    object,
-                    states,
-                    last: None,
-                    previous: Default::default(),
-                    active: None,
-                })
+
+// A state can itself contain several moving layers. Cache each local transform
+// independently so a parent's RefreshRate never throttles its children.
+fn emit_layers(
+    layers: &mut [LayerProgram],
+    vars: [f64; 5],
+    controls: &Controls,
+    world: DMat4,
+    uv: DVec2,
+    tint: [f32; 4],
+    extras: &mut Vec<Extra>,
+) {
+    for layer in layers {
+        let Some((i, m, shift)) = layer.eval(vars, controls) else {
+            continue;
+        };
+        let world = world * m;
+        let uv = uv + DVec2::from(shift);
+        if !world.is_finite() || !uv.is_finite() {
+            continue;
+        }
+        match &mut layer.states[i] {
+            Some(State::Mesh(key)) => extras.push(Extra {
+                key: Some(key.clone()),
+                world,
+                tint,
+                uv: [uv.x.rem_euclid(1.), uv.y.rem_euclid(1.)],
+            }),
+            Some(State::Assembly(children)) => {
+                emit_layers(children, vars, controls, world, uv, tint, extras)
             }
-            AnimatedBlock::Include(inc) => {
-                for f in inc.files {
-                    if let Some(p) = resolve(&f) {
-                        let m = parent * DMat4::from_translation(inc.position.into());
-                        if p.extension()
-                            .is_some_and(|e| e.eq_ignore_ascii_case("animated"))
-                        {
-                            dynamic |= compile(&p, ctx, m, out, depth + 1)
-                        } else {
-                            let doc = "[Object]\nStates=static.csv";
-                            if let Ok(blocks) =
-                                bve_formats::parse_animated(doc, path).and_then(|d| d.blocks())
-                            {
-                                for b in blocks {
-                                    if let AnimatedBlock::Object(object) = b {
-                                        out.push(LayerProgram {
-                                            reads_time: false,
-                                            parent: m,
-                                            object,
-                                            states: vec![Some(AssetKey::new(&p))],
-                                            last: None,
-                                            previous: Default::default(),
-                                            active: None,
-                                        })
-                                    }
-                                }
-                            }
+            None => {}
+        }
+    }
+}
+
+struct Compiler<'a> {
+    ctx: &'a LoadContext,
+    stack: Vec<PathBuf>,
+    remaining: usize,
+    meshes: Vec<AssetKey>,
+    names: std::collections::BTreeSet<String>,
+}
+fn compile(path: &Path, ctx: &LoadContext) -> (Program, Vec<AssetKey>) {
+    let mut compiler = Compiler {
+        ctx,
+        stack: vec![],
+        remaining: 513,
+        meshes: vec![],
+        names: Default::default(),
+    };
+    let root = path.canonicalize().unwrap_or_else(|_| path.to_owned());
+    let layers = compiler.layers(root, DMat4::IDENTITY);
+    compiler.names.remove("pi");
+    if compiler.names.is_empty() {
+        return (Program::default(), vec![]);
+    }
+    (
+        Program {
+            names: compiler.names,
+            layers,
+        },
+        compiler.meshes,
+    )
+}
+impl Compiler<'_> {
+    fn source(&mut self, path: PathBuf, parent: DMat4) -> State {
+        if path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("animated"))
+        {
+            State::Assembly(self.layers(path, parent))
+        } else {
+            let key = AssetKey::new(path);
+            self.meshes.push(key.clone());
+            State::Mesh(key)
+        }
+    }
+
+    fn layers(&mut self, path: PathBuf, parent: DMat4) -> Vec<LayerProgram> {
+        if self.stack.len() >= 12 || self.stack.contains(&path) || self.remaining == 0 {
+            return vec![];
+        }
+        self.remaining -= 1;
+        let Ok(blocks) = bve_formats::read_animated(&path).and_then(|d| d.blocks()) else {
+            return vec![];
+        };
+        let dir = path.parent().unwrap_or(Path::new("."));
+        self.stack.push(path.clone());
+        let mut out = vec![];
+        for b in blocks {
+            match b {
+                AnimatedBlock::Object(object) => {
+                    let states = object
+                        .states
+                        .iter()
+                        .map(|s| {
+                            let resolved = self.ctx.resolve_reference(dir, s, MESH_EXTENSIONS)?;
+                            Some(self.source(resolved, DMat4::IDENTITY))
+                        })
+                        .collect();
+                    let mut reads_time = false;
+                    for formula in FunctionKey::ALL
+                        .into_iter()
+                        .filter_map(|key| object.function(key))
+                    {
+                        let vars = formula.referenced_variables();
+                        reads_time |= vars.contains("time");
+                        self.names.extend(vars);
+                    }
+                    out.push(LayerProgram {
+                        reads_time,
+                        parent: parent * DMat4::from_translation(object.position.into()),
+                        object: Some(object),
+                        states,
+                        ..Default::default()
+                    })
+                }
+                AnimatedBlock::Include(inc) => {
+                    let m = parent * DMat4::from_translation(inc.position.into());
+                    for f in inc.files {
+                        let Some(p) = self.ctx.resolve_reference(dir, &f, ANIMATED_EXTENSIONS)
+                        else {
+                            continue;
+                        };
+                        match self.source(p, m) {
+                            State::Assembly(layers) => out.extend(layers),
+                            mesh => out.push(LayerProgram {
+                                parent: m,
+                                states: vec![Some(mesh)],
+                                ..Default::default()
+                            }),
                         }
                     }
                 }
+                _ => {}
             }
-            _ => {}
         }
+        self.stack.pop();
+        out
     }
-    dynamic
 }
 impl Playback {
     pub fn invalidate(&mut self) {
@@ -466,23 +517,11 @@ impl Playback {
         if self.programs.contains_key(key) {
             return;
         }
-        let mut layers = vec![];
-        if compile(
-            key.path(),
-            &LoadContext::from_document(&r.history.doc),
-            DMat4::IDENTITY,
-            &mut layers,
-            0,
-        ) {
-            let children = layers
-                .iter()
-                .flat_map(|l| l.states.iter().flatten().cloned())
-                .collect();
+        let (program, children) = compile(key.path(), &LoadContext::from_document(&r.history.doc));
+        if !children.is_empty() {
             r.load_missing(children);
-        } else {
-            layers.clear()
         }
-        self.programs.insert(key.clone(), layers);
+        self.programs.insert(key.clone(), program);
     }
     pub fn emit(
         &mut self,
@@ -493,17 +532,16 @@ impl Playback {
         alpha: f32,
     ) {
         let tint = [1., 1., 1., alpha];
-        if let Some(program) = self.programs.get_mut(key).filter(|v| !v.is_empty()) {
-            for layer in program {
-                if let Some((k, m, uv)) = layer.eval(vars, &self.controls) {
-                    renderer.extras.push(Extra {
-                        key: Some(k),
-                        world: world * m,
-                        tint,
-                        uv,
-                    })
-                }
-            }
+        if let Some(program) = self.programs.get_mut(key).filter(|v| !v.layers.is_empty()) {
+            emit_layers(
+                &mut program.layers,
+                vars,
+                &self.controls,
+                world,
+                DVec2::ZERO,
+                tint,
+                &mut renderer.extras,
+            );
         } else {
             renderer.extras.push(Extra {
                 key: Some(key.clone()),
@@ -775,7 +813,11 @@ impl EditorApp {
                 budget -= 1;
             }
             let p = &r.scene.placements[i];
-            if live.programs.get(&p.asset).is_none_or(Vec::is_empty) {
+            if live
+                .programs
+                .get(&p.asset)
+                .is_none_or(|program| program.layers.is_empty())
+            {
                 continue;
             }
             self.renderer.hidden.insert(p.entity);
@@ -976,14 +1018,7 @@ mod tests {
                 "[Object]\nStates=panel.csv\nTextureShiftXFunction=mod[Time/10,1]\n",
             ),
         )?;
-        let mut layers = vec![];
-        anyhow::ensure!(compile(
-            &path,
-            &LoadContext::default(),
-            DMat4::IDENTITY,
-            &mut layers,
-            0
-        ));
+        let mut layers = compile(&path, &LoadContext::default()).0.layers;
         let vars = |time, doors| [time, 0., 0., doors, 0.];
         let mut controls = Controls::new();
         let door = &mut layers[0];
@@ -1005,6 +1040,73 @@ mod tests {
     }
 
     #[test]
+    fn nested_layers_match_snapshot_and_sample_their_own_clocks() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("root.animated");
+        std::fs::write(dir.path().join("mesh.csv"), "CreateMeshBuilder")?;
+        std::fs::write(&root, "[Include]\nPosition=1,2,3\nparent.animated\n")?;
+        std::fs::write(
+            dir.path().join("parent.animated"),
+            concat!(
+                "[Object]\nStates=child.animated\nRefreshRate=10\n",
+                "TranslateXDirection=0,2,0\nTranslateXFunction=mod[time,100]\n",
+                "RotateXDirection=0,2,0\nRotateXFunction=pi/2\n",
+                "TextureShiftXDirection=0,1\nTextureShiftXFunction=-0.25\n",
+            ),
+        )?;
+        std::fs::write(
+            dir.path().join("child.animated"),
+            concat!(
+                "[Include]\nroot.animated\n",
+                "[Object]\nStates=mesh.csv\nRefreshRate=0.5\n",
+                "TrackFollowerFunction=mod[time,10]+doors\n",
+                "TextureShiftYDirection=1,0\nTextureShiftYFunction=1.5\n",
+            ),
+        )?;
+        let ctx = LoadContext::default();
+        let snapshot =
+            crate::assembly::assemble_animated(&root, &ctx).map_err(anyhow::Error::msg)?;
+        let (mut program, meshes) = compile(&root, &ctx);
+        assert_eq!(meshes.len(), 1);
+        assert!(program.names.contains("doors"));
+        assert!(!program.names.contains("pi"));
+        let mut render = |time, controls: &Controls| -> Result<Extra> {
+            let mut extras = vec![];
+            emit_layers(
+                &mut program.layers,
+                [time, 0., 0., 0., 0.],
+                controls,
+                DMat4::IDENTITY,
+                DVec2::ZERO,
+                [1.; 4],
+                &mut extras,
+            );
+            assert_eq!(extras.len(), 1);
+            extras.pop().context("mesh")
+        };
+        let mut controls = Controls::new();
+        let first = render(66428.49, &controls)?;
+        assert_eq!(first.world, snapshot.parts[0].local_transform);
+        assert_eq!(first.uv, snapshot.parts[0].uv_shift);
+        assert_eq!(first.uv, [0.5, 0.75]);
+        assert!(
+            first
+                .world
+                .w_axis
+                .truncate()
+                .distance(DVec3::new(9., 42., 3.))
+                < 1e-9
+        );
+        let next = render(66428.5, &controls)?;
+        assert_eq!(next.world.w_axis.x, 9.5);
+        assert_eq!(render(66428.1, &controls)?.world, first.world);
+        controls.insert("time".into(), 66428.6);
+        controls.insert("doors".into(), 1.);
+        assert_eq!(render(0., &controls)?.world.w_axis.x, 10.5);
+        Ok(())
+    }
+
+    #[test]
     fn clock_refresh_and_pages() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let dir = temp.path();
@@ -1013,13 +1115,12 @@ mod tests {
         }
         let path = dir.join("pids.animated");
         std::fs::write(&path,"[Object]\nStates=one.csv,two.csv\nStateFunction=mod[floor[time/5],2]\nRefreshRate=0.5\nTextureShiftXFunction=time/10\nTranslateYFunction=doors\n")?;
-        let mut layers = vec![];
         let ctx = LoadContext {
             route_dir: dir.into(),
             object_roots: vec![],
             ..Default::default()
         };
-        assert!(compile(&path, &ctx, DMat4::IDENTITY, &mut layers, 0));
+        let mut layers = compile(&path, &ctx).0.layers;
         let p = &mut layers[0];
         let a = p.eval([0.; 5], &Controls::new()).context("first")?;
         let same = p

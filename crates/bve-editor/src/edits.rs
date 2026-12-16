@@ -499,6 +499,15 @@ fn guard(path: &Path, roots: &[String]) -> Result<()> {
             .replace('/', "\\")
             .to_lowercase();
         let name = name.trim_start_matches(r"\\?\");
+        // Portable installations can keep their UserData folder on any
+        // drive. Match the full component, including yet-to-be-created paths.
+        ensure!(
+            !name.split('\\').any(|part| matches!(
+                part.trim_end_matches(['.', ' ']),
+                "userdata" | "openbve userdata"
+            )),
+            "UserData protection enabled / 已啟用唯讀保護"
+        );
         for protected in roots {
             ensure!(
                 name != protected && !name.starts_with(&format!("{protected}\\")),
@@ -550,6 +559,9 @@ mod tests {
         let roots = vec![normalized.trim_start_matches(r"\\?\").to_owned()];
         assert!(guard(&root.join("copy/route.csv"), &roots).is_err());
         assert!(guard(&temp.path().join("UserData-backup/foo.png"), &roots).is_ok());
+        assert!(check_destination(&root.join("Object/part.b3d")).is_err());
+        assert!(check_destination(&temp.path().join("openBVE UserData/part.x")).is_err());
+        assert!(check_destination(&temp.path().join("UserData-backup/part.obj")).is_ok());
         assert!(!root.exists());
         Ok(())
     }

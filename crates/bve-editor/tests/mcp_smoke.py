@@ -41,9 +41,11 @@ def start(folder, bridge=None):
         clientInfo=dict(name="QA", version="1"),
     )
     assert init["protocolVersion"] == version and init["serverInfo"]["version"]
+    assert init["capabilities"]["resources"]["subscribe"] is True
     proc.stdin.write(json.dumps(rpc(None, "notifications/initialized")) + "\n")
     assert send("ping") == {}
     advertised = {t["name"] for t in send("tools/list")["tools"]}
+    assert len(advertised) == 44
     used = set()
     print("MCP", version, "tools", len(advertised), flush=True)
 
@@ -140,12 +142,16 @@ with tempfile.TemporaryDirectory() as tmp:
         call("reload")
         print(wait_ready()["adapter"])
         resources = send("resources/list")["resources"]
-        assert len(resources) == 5
+        assert len(resources) == 6
+        assert send("resources/subscribe", uri="bve://asset/reload") == {}
         for item in resources:
             assert (
                 send("resources/read", uri=item["uri"])["contents"][0]["uri"]
                 == item["uri"]
             )
+        assert send("resources/unsubscribe", uri="bve://asset/reload") == {}
+        summary = call("inspect_asset_mesh", path=str(mesh))
+        assert summary["vertices"] == 3 and summary["submeshes"][0]["double_sided"] == 1
         call("get_diagnostics")
         call("list_route_warnings")
         call("get_recent_logs")
@@ -167,6 +173,8 @@ with tempfile.TemporaryDirectory() as tmp:
         assert call("list_object_declarations", kind="freeobj")["total"] == 2
         animated = next(v for v in block["entities"] if "animated" in str(v["asset"]))
         assert call("select_entity", id=animated["id"])["id"] == animated["id"]
+        assert call("inspect_asset_mesh", id=animated["id"])["type"] == "animated"
+        assert call("inspect_asset_mesh")["type"] == "animated"
         call("set_camera", mode="focus")
         assert (
             call("animation_bench", variables={"leftdoors": 1})["values"]["leftdoors"]
@@ -311,7 +319,7 @@ with tempfile.TemporaryDirectory() as tmp:
         print(
             "PASS all",
             len(used),
-            "including refused save, 5 resources,",
+            "including refused save, 6 resources,",
             msgid,
             "RPC calls, original tree unchanged",
         )

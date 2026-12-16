@@ -18,7 +18,7 @@ pub(super) struct Prefs {
     switch_copy: bool,
     pub blender: String,
     pub home: String,
-    english: bool,
+    pub(super) english: bool,
     exposure: f32,
     sky: bool,
     fly: f64,

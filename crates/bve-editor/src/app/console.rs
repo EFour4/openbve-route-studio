@@ -15,6 +15,7 @@ type Lines = VecDeque<(Color32, String)>;
 #[derive(Default)]
 pub(super) struct StudioConsole {
     pub(super) open: bool,
+    pub(super) terminal: Option<mcp::Terminal>,
     pub(super) location: Option<logging::Location>,
     tab: usize,
     filter: usize,
@@ -22,65 +23,449 @@ pub(super) struct StudioConsole {
     cleared: u64,
     revision: u64,
     filtered: Vec<Arc<logging::Entry>>,
+    #[cfg(not(test))]
+    launching: Option<Launch>,
     prompt: Prompt,
     output: Lines,
 }
-// No shell strings, pipes, script options or inherited MCP streams. Only the
-// desktop's Window menu and non-repeating keyboard gestures reach this code.
+#[cfg(not(test))]
+struct Launch {
+    reply: crossbeam_channel::Receiver<Result<String, String>>,
+    first: bool,
+}
+#[cfg(not(test))]
+struct Opened {
+    label: String,
+    child: Option<std::process::Child>,
+}
+
+fn terminal_paths(route: Option<PathBuf>) -> std::io::Result<(PathBuf, PathBuf)> {
+    let route = route
+        .as_deref()
+        .map(crate::asset::normalize_fs_path)
+        .unwrap_or_default();
+    let folder = match route.parent().filter(|dir| dir.is_dir()) {
+        Some(dir) => dir.to_path_buf(),
+        None => std::env::current_dir()?,
+    };
+    Ok((route, folder))
+}
+
+// Desktop-only. No route, REPL or MCP input can reach the launcher.
+// A parent using redirected standard handles cannot reliably attach a
+// child prompt to a fresh console with Command::spawn. Start-Process uses
+// Windows ShellExecute and supplies an independent interactive window.
 #[cfg(all(windows, not(test)))]
-fn spawn_terminal() -> std::io::Result<std::process::Child> {
+fn spawn_terminal(port: u16, session: &str, route: Option<PathBuf>) -> std::io::Result<Opened> {
     use std::os::windows::process::CommandExt;
-    const CREATE_NEW_CONSOLE: u32 = 0x10;
+    use std::process::{Command, Stdio};
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+    const LAUNCH: &str = r#"
+        $ErrorActionPreference = 'Stop'
+        $exe = Join-Path ([Environment]::SystemDirectory) 'cmd.exe'
+        $q = [string][char]34
+        $editor = $q + '%BVE_EDITOR%' + $q
+        $doskey = $q + '%SystemRoot%\System32\doskey.exe' + $q
+        $init = 'title openBVE Studio & prompt [Studio] $P$G & ' + $doskey + ' studio=' + $editor + ' --studio $* & ' + $editor + ' --studio welcome'
+        $p = Start-Process -FilePath $exe -ArgumentList '/D','/V:OFF','/K',$init -WorkingDirectory $env:BVE_PROJECT -WindowStyle Normal -PassThru
+        if ($p.WaitForExit(400)) { throw ('cmd.exe exited immediately, code ' + $p.ExitCode) }
+        Write-Output $p.Id
+    "#;
     let root = std::env::var_os("SystemRoot")
         .ok_or_else(|| std::io::Error::other("missing SystemRoot"))?;
-    std::process::Command::new(PathBuf::from(root).join("System32/cmd.exe"))
-        .arg("/D")
-        .creation_flags(CREATE_NEW_CONSOLE)
-        .spawn()
+    let (route, folder) = terminal_paths(route)?;
+    let output =
+        Command::new(PathBuf::from(root).join("System32/WindowsPowerShell/v1.0/powershell.exe"))
+            .args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                LAUNCH,
+            ])
+            .env("BVE_EDITOR", std::env::current_exe()?)
+            .env("BVE_PROJECT", folder)
+            .env("BVE_ROUTE", route)
+            .env("BVE_LOG", logging::path().unwrap_or(Path::new("")))
+            .env("BVE_STUDIO_PORT", port.to_string())
+            .env("BVE_STUDIO_SESSION", session)
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .output()?;
+    if !output.status.success() {
+        return Err(std::io::Error::other(format!(
+            "{} · {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    let pid = String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse::<u32>()
+        .map_err(std::io::Error::other)?;
+    Ok(Opened {
+        label: format!("cmd.exe · PID {pid}"),
+        child: None,
+    })
 }
-#[cfg(all(not(windows), not(test)))]
-fn spawn_terminal() -> std::io::Result<std::process::Child> {
-    #[cfg(target_os = "macos")]
-    return std::process::Command::new("open")
-        .args(["-a", "Terminal", "."])
-        .spawn();
-    #[cfg(not(target_os = "macos"))]
-    std::process::Command::new("x-terminal-emulator").spawn()
+// Terminal.app and D-Bus terminal servers may already be running and
+// therefore cannot reliably inherit environment variables from this process.
+// Keep the startup code constant. The separate owner-only data file is
+// NUL-delimited so spaces, quotes, dollar signs and newlines are just data.
+#[cfg(any(not(windows), test))]
+mod unix_terminal {
+    use super::*;
+    use std::process::Command;
+
+    const MAC_LAUNCH: &str = r#"#!/bin/sh
+exec /bin/bash --noprofile --rcfile "${0%/*}/studio.bash" -i
+"#;
+    const INIT: &str = r#"
+_bve_dir=${BASH_SOURCE[0]%/*}
+_bve_fail() { : > "$_bve_dir/failed"; exit 1; }
+unset BVE_STUDIO_SESSION BVE_STUDIO_PORT
+{
+    IFS= read -r -d '' BVE_EDITOR &&
+    IFS= read -r -d '' BVE_PROJECT &&
+    IFS= read -r -d '' BVE_ROUTE &&
+    IFS= read -r -d '' BVE_LOG &&
+    IFS= read -r -d '' BVE_STUDIO_PORT &&
+    IFS= read -r -d '' BVE_STUDIO_SESSION
+} < "$_bve_dir/session" || _bve_fail
+builtin cd -- "$BVE_PROJECT" || _bve_fail
+export BVE_EDITOR BVE_PROJECT BVE_ROUTE BVE_LOG
+studio() {
+    BVE_STUDIO_PORT="$BVE_STUDIO_PORT" BVE_STUDIO_SESSION="$BVE_STUDIO_SESSION" "$BVE_EDITOR" --studio "$@"
+}
+PS1='[Studio] \w\$ '
+: > "$_bve_dir/ready" || _bve_fail
+unset _bve_dir
+unset -f _bve_fail
+studio welcome
+"#;
+
+    fn data(
+        editor: &Path,
+        folder: &Path,
+        route: &Path,
+        log: &Path,
+        port: u16,
+        session: &str,
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        for path in [editor, folder, route, log] {
+            out.extend(path.as_os_str().as_encoded_bytes());
+            out.push(0);
+        }
+        out.extend(port.to_string().bytes());
+        out.push(0);
+        out.extend(session.bytes());
+        out.push(0);
+        out
+    }
+
+    // These are distinct argument vectors, never strings passed through a
+    // shell. In particular no launcher receives the private channel token.
+    fn candidates(dir: &Path, mac: bool) -> Vec<Command> {
+        if mac {
+            let mut cmd = Command::new("/usr/bin/open");
+            cmd.args(["-a", "Terminal"]).arg(dir.join("Studio.command"));
+            return vec![cmd];
+        }
+        let mut choices = Vec::new();
+        for (program, flag) in [
+            ("x-terminal-emulator", "-e"),
+            ("gnome-terminal", "--"),
+            ("konsole", "-e"),
+            ("kgx", "--"),
+            ("xfce4-terminal", "-x"),
+            ("mate-terminal", "-x"),
+            ("kitty", ""),
+            ("alacritty", "-e"),
+            ("foot", ""),
+            ("xterm", "-e"),
+        ] {
+            for prefix in ["/usr/bin", "/usr/local/bin", "/bin"] {
+                let mut cmd = Command::new(Path::new(prefix).join(program));
+                if !flag.is_empty() {
+                    cmd.arg(flag);
+                }
+                cmd.args(["/bin/bash", "--noprofile", "--rcfile"])
+                    .arg(dir.join("studio.bash"))
+                    .arg("-i");
+                choices.push(cmd);
+            }
+        }
+        choices
+    }
+
+    #[cfg(not(test))]
+    pub(super) fn spawn(
+        port: u16,
+        session: &str,
+        route: Option<PathBuf>,
+    ) -> std::io::Result<Opened> {
+        use std::io::{Error, ErrorKind};
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Stdio;
+        use std::time::{Duration, Instant};
+
+        if !Path::new("/bin/bash").is_file() {
+            return Err(Error::other("Studio terminal requires /bin/bash"));
+        }
+        let (route, folder) = terminal_paths(route)?;
+        let temp = tempfile::Builder::new().prefix("bve-studio-").tempdir()?;
+        let dir = temp.path().canonicalize()?;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        std::fs::write(
+            dir.join("session"),
+            data(
+                &std::env::current_exe()?,
+                &folder,
+                &route,
+                logging::path().unwrap_or(Path::new("")),
+                port,
+                session,
+            ),
+        )?;
+        std::fs::write(dir.join("studio.bash"), INIT)?;
+        let mac = cfg!(target_os = "macos");
+        if mac {
+            let script = dir.join("Studio.command");
+            std::fs::write(&script, MAC_LAUNCH)?;
+            std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o700))?;
+        }
+        let mut failure = None;
+        for mut command in candidates(&dir, mac) {
+            let program = command.get_program().to_string_lossy().into_owned();
+            let mut child = match command
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                Ok(c) => c,
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(e) => {
+                    failure = Some(format!("{program}: {e}"));
+                    continue;
+                }
+            };
+            let start = Instant::now();
+            loop {
+                if dir.join("ready").exists() {
+                    return Ok(Opened {
+                        label: format!("{program} · Studio ready"),
+                        child: Some(child),
+                    });
+                }
+                if dir.join("failed").exists() || start.elapsed() >= Duration::from_secs(15) {
+                    // Don't close the user's terminal window, even if its
+                    // startup didn't complete. Reap the launcher when it exits.
+                    let _ = std::thread::Builder::new()
+                        .name("terminal-wait".into())
+                        .spawn(move || {
+                            let _ = child.wait();
+                        });
+                    return Err(Error::other(format!(
+                        "{program} · Studio startup failed or timed out · {}",
+                        folder.display()
+                    )));
+                }
+                // open(1) and some desktop launchers exit successfully before
+                // their separate terminal has initialized. Wait for the marker.
+                if let Some(status) = child.try_wait()? {
+                    if !status.success() {
+                        failure = Some(format!("{program}: {status}"));
+                        break;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        Err(Error::other(failure.unwrap_or_else(|| {
+            "No supported terminal found / 找不到可用的終端機".into()
+        })))
+    }
+
+    #[test]
+    fn startup_keeps_paths_and_session_out_of_command_text() -> Result<()> {
+        let dir = Path::new("/tmp/Studio test");
+        let project = Path::new("/routes/Alan's $HOME & 春\nsecond");
+        let editor = Path::new("/opt/openBVE Studio/bin/editor");
+        let token = "test-session";
+        let bytes = data(
+            editor,
+            project,
+            Path::new(""),
+            Path::new("/log"),
+            6000,
+            token,
+        );
+        let fields = std::str::from_utf8(&bytes)?.split('\0').collect::<Vec<_>>();
+        assert_eq!(
+            fields,
+            [
+                "/opt/openBVE Studio/bin/editor",
+                "/routes/Alan's $HOME & 春\nsecond",
+                "",
+                "/log",
+                "6000",
+                token,
+                ""
+            ]
+        );
+        for text in [INIT, MAC_LAUNCH] {
+            assert!(!text.contains(token));
+            assert!(!text.contains("$HOME"));
+        }
+        assert!(INIT.contains(r#""$BVE_EDITOR" --studio "$@""#));
+        assert!(INIT.contains(r#"builtin cd -- "$BVE_PROJECT""#));
+        for mac in [true, false] {
+            let choices = candidates(dir, mac);
+            assert!(!choices.is_empty());
+            for cmd in choices {
+                assert!(cmd.get_program().to_string_lossy().starts_with('/'));
+                let path = dir.join(if mac { "Studio.command" } else { "studio.bash" });
+                assert!(cmd.get_args().any(|a| a == path));
+                assert!(!cmd.get_args().any(|a| a.to_string_lossy().contains(token)));
+            }
+        }
+        Ok(())
+    }
 }
 pub(super) fn terminal_key(ctx: &egui::Context) -> bool {
     ctx.input_mut(|i| {
-        let pressed = i.events.iter().any(|event| {
-            matches!(
-                event,
-                egui::Event::Key {
-                    key: Key::F12 | Key::Backtick,
-                    pressed: true,
-                    repeat: false,
-                    ..
-                }
-            )
+        let mut launch = false;
+        i.events.retain(|e| {
+            let egui::Event::Key {
+                key,
+                physical_key,
+                pressed: true,
+                repeat,
+                modifiers,
+            } = e
+            else {
+                return true;
+            };
+            let matched = (*key == Key::F12 && modifiers.is_none())
+                || ((*key == Key::Backtick || *physical_key == Some(Key::Backtick))
+                    && modifiers.ctrl
+                    && !modifiers.alt
+                    && !modifiers.shift);
+            launch |= matched && !*repeat;
+            !matched
         });
-        let shortcut = i.consume_key(Modifiers::NONE, Key::F12)
-            || i.consume_key(Modifiers::CTRL, Key::Backtick);
-        pressed && shortcut
+        launch
     })
 }
 impl EditorApp {
     pub(super) fn open_terminal(&mut self) {
         #[cfg(not(test))]
-        match spawn_terminal() {
-            Ok(mut child) => {
-                std::thread::spawn(move || {
-                    let _ = child.wait();
-                });
-            }
-            Err(e) => {
-                logging::record(Level::Error, "studio", format!("terminal: {e}"));
-                self.last_error = Some(e.to_string());
+        if self.console.launching.is_none() {
+            if let Err(error) = self.launch_terminal() {
+                self.terminal_error(error.to_string());
             }
         }
     }
+
+    #[cfg(not(test))]
+    fn launch_terminal(&mut self) -> Result<()> {
+        #[cfg(not(windows))]
+        use unix_terminal::spawn as spawn_terminal;
+        let first = self.console.terminal.is_none();
+        if first {
+            self.console.terminal = Some(mcp::Terminal::start()?);
+        }
+        let terminal = self
+            .console
+            .terminal
+            .as_ref()
+            .context("Studio terminal unavailable")?;
+        let port = terminal.bridge.port;
+        let session = terminal.session.clone();
+        let route = self.route.as_ref().map(|r| r.scene.route_path.clone());
+        let (send, reply) = crossbeam_channel::bounded(1);
+        logging::record(Level::Info, "terminal", "Opening native terminal");
+        let worker = std::thread::Builder::new()
+            .name("studio-terminal".into())
+            .spawn(move || match spawn_terminal(port, &session, route) {
+                Ok(Opened { label, child }) => {
+                    logging::record(Level::Info, "terminal", &label);
+                    let _ = send.send(Ok(label));
+                    if let Some(mut child) = child {
+                        let _ = child.wait();
+                    }
+                }
+                Err(e) => {
+                    let _ = send.send(Err(e.to_string()));
+                }
+            });
+        if let Err(err) = worker {
+            if first {
+                self.console.terminal = None;
+            }
+            return Err(err.into());
+        }
+        self.console.launching = Some(Launch { reply, first });
+        Ok(())
+    }
+
+    #[cfg(not(test))]
+    fn terminal_error(&mut self, error: String) {
+        let message = format!(
+            "{} · {error}",
+            tr(self.locale, "Unable to open terminal", "無法開啟終端機")
+        );
+        logging::record(Level::Error, "terminal", &message);
+        if let Some(ed) = &mut self.local {
+            ed.message = Some(message);
+        } else {
+            self.last_error = Some(message);
+        }
+    }
+
+    #[cfg(not(test))]
+    pub(super) fn poll_terminal(&mut self, ctx: &egui::Context) {
+        let Some(launch) = &self.console.launching else {
+            return;
+        };
+        let first = launch.first;
+        let error = match launch.reply.try_recv() {
+            Ok(Ok(_)) => None,
+            Ok(Err(error)) => Some(error),
+            Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                Some("Launcher closed".to_owned())
+            }
+            Err(crossbeam_channel::TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                return;
+            }
+        };
+        self.console.launching = None;
+        if let Some(error) = error {
+            if first {
+                self.console.terminal = None;
+            }
+            self.terminal_error(error);
+        }
+    }
 }
+
+#[test]
+fn terminal_directory_tracks_route_or_defaults_to_editor() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("route.csv");
+    std::fs::write(&path, "")?;
+    let (route, folder) = terminal_paths(Some(path.clone()))?;
+    assert_eq!(route, crate::asset::normalize_fs_path(&path));
+    assert_eq!(folder, crate::asset::normalize_fs_path(dir.path()));
+    let (route, folder) = terminal_paths(None)?;
+    assert!(route.as_os_str().is_empty());
+    assert_eq!(folder, std::env::current_dir()?);
+    Ok(())
+}
+
 impl StudioConsole {
     pub(super) fn hotkeys(&mut self, ctx: &egui::Context) {
         if ctx.input_mut(|i| i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::L)) {
@@ -712,5 +1097,32 @@ fn terminal_shortcuts_request_a_window_only_once() {
             });
             assert_eq!(request, !repeat);
         }
+    }
+}
+
+#[test]
+fn terminal_shortcut_handles_physical_layout_and_rejects_altgr() {
+    let ctx = egui::Context::default();
+    for (mods, expected) in [
+        (Modifiers::CTRL | Modifiers::COMMAND, true),
+        (Modifiers::NONE, false),
+        (Modifiers::CTRL | Modifiers::ALT, false),
+    ] {
+        let input = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: Key::Backslash,
+                physical_key: Some(Key::Backtick),
+                modifiers: mods,
+                pressed: true,
+                repeat: false,
+            }],
+            ..Default::default()
+        };
+        let mut request = false;
+        let _ = ctx.run_ui(input, |ui| {
+            request |= terminal_key(ui.ctx());
+            assert!(!terminal_key(ui.ctx()));
+        });
+        assert_eq!(request, expected);
     }
 }

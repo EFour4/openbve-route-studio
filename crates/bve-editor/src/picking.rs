@@ -329,7 +329,7 @@ fn hit_asset(
 /// Exact Möller–Trumbore intersection over native local triangles. Returns
 /// `(distance, world_point, world_normal)`; both triangle sides are accepted
 /// because ray picking must work from either side of an `AddFace2` mesh too.
-fn hit_triangles(
+pub(crate) fn hit_triangles(
     positions: &[DVec3],
     triangles: &[[u32; 3]],
     local_ray: &Ray,

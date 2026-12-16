@@ -52,9 +52,19 @@ fn stdio_round_trip() -> Result<()> {
         json!({"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1"}}),
     )?;
     assert_eq!(init["protocolVersion"], "2025-03-26");
+    assert_eq!(init["capabilities"]["resources"]["subscribe"], true);
     send("notifications/initialized", Value::Null)?;
+    let resources = send("resources/list", json!({}))?;
+    assert_eq!(resources["resources"].as_array().map(Vec::len), Some(6));
+    let notice = json!({"uri":"bve://asset/reload"});
+    assert_eq!(send("resources/subscribe", notice.clone())?, json!({}));
+    assert_eq!(
+        send("resources/read", notice.clone())?["contents"][0]["text"],
+        json!({"revision":0}).to_string()
+    );
+    assert_eq!(send("resources/unsubscribe", notice)?, json!({}));
     let tools = send("tools/list", json!({}))?;
-    assert_eq!(tools["tools"].as_array().map(Vec::len), Some(43));
+    assert_eq!(tools["tools"].as_array().map(Vec::len), Some(44));
     let mut call = |name: &str, args: Value| -> Result<Value> {
         let r = send("tools/call", json!({"name":name,"arguments":args}))?;
         ensure!(r["isError"] == false, "{name} failed: {r}");
@@ -62,6 +72,14 @@ fn stdio_round_trip() -> Result<()> {
             r["content"][0]["text"].as_str().context("text")?,
         )?)
     };
+    let model = dir.path().join("sign.csv");
+    fs::write(
+        &model,
+        "CreateMeshBuilder\nAddVertex,0,0,0\nAddVertex,1,0,0\nAddVertex,0,1,0\nAddFace2,0,1,2\n",
+    )?;
+    let summary = call("inspect_asset_mesh", json!({"path":model}))?;
+    assert_eq!(summary["vertices"], 3);
+    assert_eq!(summary["submeshes"][0]["double_sided"], 1);
     assert_eq!(
         call("get_editor_status", json!({}))?["route"]["dirty"],
         false

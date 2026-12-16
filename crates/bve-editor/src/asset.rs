@@ -38,7 +38,7 @@ use crate::meshdata::{GpuVertex, PipelineClass, RenderMaterial};
 use crate::paths::LoadContext;
 
 /// Extensions tried for texture references without an extension.
-const TEXTURE_EXTENSIONS: &[&str] = &[
+pub(crate) const TEXTURE_EXTENSIONS: &[&str] = &[
     "png", "bmp", "jpg", "jpeg", "gif", "dds", "tga", "tif", "tiff",
 ];
 /// Normalizes a filesystem path for stable map keys and display.
@@ -96,6 +96,7 @@ impl std::hash::Hash for AssetKey {
 // GPU vertices all see the same mesh. Store exact f64 bits for Eq/Hash/Ord.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 enum Variant {
+    LocalEdit,
     Original,
     Aspect(u32),
     Mirror,
@@ -112,6 +113,11 @@ impl AssetKey {
             Variant::Aspect(aspect)
         };
         self
+    }
+    pub(crate) fn local_edit(path: &Path) -> Self {
+        let mut key = Self::new(path);
+        key.1 = Variant::LocalEdit;
+        key
     }
     pub(crate) fn unmodified_geometry(&self) -> bool {
         matches!(self.1, Variant::Original | Variant::Aspect(_))
@@ -924,6 +930,69 @@ fn read_mesh_for_path(path: &Path) -> Result<bve_formats::interchange::Import, S
         mesh,
         ..Default::default()
     })
+}
+
+/// Read source topology without the renderer's batching or placement deformation.
+pub(crate) fn editable_mesh(path: &Path) -> anyhow::Result<Mesh> {
+    if path
+        .extension()
+        .is_some_and(|s| s.eq_ignore_ascii_case("x"))
+    {
+        return Ok(bve_formats::interchange::read_x(path)?);
+    }
+    Ok(read_mesh_for_path(path).map_err(anyhow::Error::msg)?.mesh)
+}
+
+/// The edit variant never shares vertex buffers with route instances, even
+/// when only a single material or vertex has changed.
+pub(crate) fn preview_mesh(
+    path: &Path,
+    mesh: &Mesh,
+    context: &LoadContext,
+    claims: &Arc<Mutex<HashSet<TextureKey>>>,
+) -> LoadedAsset {
+    let mut textures = vec![];
+    let mut warnings = vec![];
+    let embedded = Default::default();
+    let submeshes = mesh
+        .submeshes
+        .iter()
+        .filter_map(|s| {
+            prepare_submesh(
+                s,
+                &embedded,
+                path,
+                context,
+                claims,
+                &mut textures,
+                &mut warnings,
+            )
+        })
+        .collect();
+    let part = AssetPart {
+        source_path: path.to_owned(),
+        local: DMat4::IDENTITY,
+        uv_shift: [0.; 2],
+        label: "local".into(),
+        submeshes,
+        bounds: mesh_bounds_to_aabb(mesh),
+    };
+    LoadedAsset {
+        key: AssetKey::local_edit(path),
+        stats: AssetStats {
+            parts: 1,
+            submeshes: mesh.submeshes.len(),
+            vertices: mesh.vertex_count(),
+            faces: mesh.face_count(),
+            triangles: mesh.triangle_count(),
+            textures_decoded: textures.len(),
+            warnings: warnings.len(),
+            animated: false,
+        },
+        parts: vec![part],
+        textures,
+        warnings,
+    }
 }
 
 fn mesh_bounds_to_aabb(mesh: &Mesh) -> Aabb {

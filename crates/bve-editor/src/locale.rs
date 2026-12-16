@@ -279,15 +279,25 @@ pub(crate) fn install_cjk(ctx: &egui::Context) -> bool {
     .map(|f| windows.join(f));
     let others = [
         "/System/Library/Fonts/PingFang.ttc",
+        "/System/Library/Fonts/LanguageSupport/PingFang.ttc",
         "/System/Library/Fonts/STHeiti Medium.ttc",
+        "/System/Library/Fonts/Supplemental/Songti.ttc",
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/google-noto-sans-cjk-ttc-fonts/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/google-noto-sans-cjk-tc-fonts/NotoSansCJKtc-Regular.otf",
+        "/usr/share/fonts/opentype/noto/NotoSansCJKtc-Regular.otf",
+        "/usr/share/fonts/noto/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+        "/usr/share/fonts/wenquanyi/wqy-zenhei/wqy-zenhei.ttc",
     ];
-    for path in candidates
-        .into_iter()
-        .chain(others.map(std::path::PathBuf::from))
-    {
+    for path in candidates.into_iter().filter(|_| cfg!(windows)).chain(
+        others
+            .map(std::path::PathBuf::from)
+            .into_iter()
+            .filter(|_| !cfg!(windows)),
+    ) {
         let Ok(data) = std::fs::read(&path) else {
             continue;
         };

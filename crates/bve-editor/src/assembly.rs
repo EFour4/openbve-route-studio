@@ -20,17 +20,72 @@
 use std::path::{Path, PathBuf};
 
 use bve_core::TrackPos;
-use bve_formats::{read_animated, AnimatedBlock, IncludeBlock, ObjectBlock};
-use glam::DMat4;
+use bve_formats::{read_animated, AnimatedBlock, FunctionKey as Key, IncludeBlock, ObjectBlock};
+use glam::{DMat4, DVec2, DVec3};
 
 use crate::paths::LoadContext;
 
 /// Maximum `.animated` include/state recursion depth.
 const MAX_DEPTH: usize = 16;
 /// File extensions tried when an animated reference omits or mistypes one.
-const MESH_EXTENSIONS: &[&str] = &["b3d", "csv", "obj", "x", "animated"];
+pub(crate) const MESH_EXTENSIONS: &[&str] = &["b3d", "csv", "obj", "x", "animated"];
 /// State/include extensions that may themselves be `.animated`.
-const ANIMATED_EXTENSIONS: &[&str] = &["animated", "b3d", "csv", "obj", "x"];
+pub(crate) const ANIMATED_EXTENSIONS: &[&str] = &["animated", "b3d", "csv", "obj", "x"];
+
+/// Align refreshes to the simulation clock, including after seeking.
+pub(crate) fn sampled_time(time: f64, interval: f64) -> f64 {
+    if interval > 0. {
+        let steps = time / interval;
+        // Decimal timestamps such as 0.3 / 0.1 can straddle a tick by one ulp.
+        let nearest = steps.round();
+        let tick = if (steps - nearest).abs() <= f64::EPSILON * steps.abs() {
+            nearest
+        } else {
+            steps.floor()
+        };
+        let sampled = tick * interval;
+        if sampled.is_finite() {
+            return sampled;
+        }
+    }
+    time
+}
+
+/// Native motion relative to Position, and unwrapped texture shift. Asset
+/// previews use a straight local +Z track for TrackFollowerFunction.
+pub(crate) fn local_motion(object: &ObjectBlock, value: impl Fn(Key) -> f64) -> (DMat4, DVec2) {
+    let mut delta = DVec3::Z * value(Key::TrackFollower);
+    for (axis, key) in
+        object
+            .translation_axes
+            .iter()
+            .zip([Key::TranslateX, Key::TranslateY, Key::TranslateZ])
+    {
+        delta += DVec3::from(*axis) * value(key);
+    }
+    let mut rotation = DMat4::IDENTITY;
+    for (axis, key) in object
+        .rotation_axes
+        .iter()
+        .zip([Key::RotateX, Key::RotateY, Key::RotateZ])
+    {
+        let angle = value(key);
+        if angle != 0. {
+            if let Some(direction) = DVec3::from(*axis).try_normalize() {
+                rotation = DMat4::from_axis_angle(direction, angle) * rotation;
+            }
+        }
+    }
+    let mut shift = DVec2::ZERO;
+    for (axis, key) in object
+        .texture_axes
+        .iter()
+        .zip([Key::TextureShiftX, Key::TextureShiftY])
+    {
+        shift += DVec2::from(*axis) * value(key);
+    }
+    (DMat4::from_translation(delta) * rotation, shift)
+}
 
 /// One mesh reference emitted by preview assembly.
 #[derive(Clone, Debug)]
@@ -220,15 +275,12 @@ fn assemble_object(
     }
     let preview = bve_formats::function::FunctionContext::new()
         .with_variable("section", f64::from(result.aspect))
-        .with_variable("time", 18. * 3600. + 27. * 60. + 8.)
+        .with_variable(
+            "time",
+            sampled_time(18. * 3600. + 27. * 60. + 8., object.refresh_rate),
+        )
         .with_variable("trackdistance", 5.)
         .with_variable("distancenextstation", 100.);
-    let value = |function: Option<&bve_formats::FunctionExpr>| {
-        function
-            .map(|f| f.evaluate(&preview))
-            .filter(|v| v.is_finite())
-            .unwrap_or_default()
-    };
     let state_index = match &object.state_function {
         Some(function) => function.evaluate_state(&preview, object.states.len()),
         None => Some(0),
@@ -247,20 +299,16 @@ fn assemble_object(
         return;
     };
 
-    // Position is applied first; preview translation functions add metres.
-    let translation = [
-        object.position[0] + value(object.translate_x_function.as_ref()),
-        object.position[1] + value(object.translate_y_function.as_ref()),
-        object.position[2] + value(object.translate_z_function.as_ref()),
-    ];
-    // Rotation functions return radians. openBVE documents Rx first, then Ry,
-    // then Rz; with column vectors that is Rz * Ry * Rx.
-    let rx = value(object.rotate_x_function.as_ref());
-    let ry = value(object.rotate_y_function.as_ref());
-    let rz = value(object.rotate_z_function.as_ref());
-    let rotation =
-        DMat4::from_rotation_z(rz) * DMat4::from_rotation_y(ry) * DMat4::from_rotation_x(rx);
-    let local = parent * DMat4::from_translation(vec3(translation)) * rotation;
+    let (motion, shift) = local_motion(object, |key| {
+        object.function(key).map_or(0., |f| f.evaluate(&preview))
+    });
+    let local = parent * DMat4::from_translation(object.position.into()) * motion;
+    if !local.is_finite() || !shift.is_finite() {
+        result
+            .warnings
+            .push(format!("{label}: non-finite animated transform"));
+        return;
+    }
 
     let first = result.parts.len();
     let state_label = format!("{label}/state[{state_index}] {state_file}");
@@ -273,12 +321,10 @@ fn assemble_object(
         stack,
         result,
     );
-    let u = value(object.texture_shift_x_function.as_ref());
-    let v = value(object.texture_shift_y_function.as_ref());
     for part in &mut result.parts[first..] {
         part.uv_shift = [
-            (part.uv_shift[0] + u).rem_euclid(1.),
-            (part.uv_shift[1] + v).rem_euclid(1.),
+            (part.uv_shift[0] + shift.x).rem_euclid(1.),
+            (part.uv_shift[1] + shift.y).rem_euclid(1.),
         ];
     }
 }
@@ -318,6 +364,13 @@ mod tests {
     use bve_formats::read_animated;
     use glam::DVec3;
     use std::fs;
+
+    #[test]
+    fn refresh_boundaries_are_stable_at_decimal_ticks() {
+        assert!((super::sampled_time(0.3, 0.1) - 0.3).abs() < 1e-12);
+        assert_eq!(super::sampled_time(0.299, 0.1), 0.2);
+        assert_eq!(super::sampled_time(0.299, 0.), 0.299);
+    }
 
     fn write(dir: &std::path::Path, name: &str, text: &str) -> std::path::PathBuf {
         let path = dir.join(name);

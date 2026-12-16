@@ -3,7 +3,7 @@
 **English** · [繁體中文（香港）](README.zh-Hant.md) · Author [rtxrwomsiaddon](https://www.facebook.com/rtxrwomsiaddon/)
 
 ![Rust](https://img.shields.io/badge/Rust-1.96%2B-934b25)
-![Platform](https://img.shields.io/badge/Windows-wgpu-126687)
+![Platforms](https://img.shields.io/badge/Windows%20%C2%B7%20macOS%20%C2%B7%20Linux-wgpu-126687)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-34794b)](#license)
 
 Explore, edit and preview openBVE routes in a native bilingual 3D editor.
@@ -12,29 +12,30 @@ time–distance diagram. Review the changed source lines before saving.
 
 ## Milestone status
 
-**[Download v4.2.1 for Windows x64](https://github.com/EFour4/openbve-route-studio/releases/tag/v4.2.1)**
+**[Download v5.0.0](https://github.com/EFour4/openbve-route-studio/releases/tag/v5.0.0)** · [Local mesh and animation editing](#milestone-5--local-asset-editing) · [44 MCP tools and six resources](#inspect-preview-and-save)
 
-Extract the ZIP and run `bve-editor.exe`. The editor now handles Windows
-short directory names when resolving assets. It also shows the
-TrackFollowingObject (TFO) filename in both timetable selectors. Selecting **YH0147 · #4** in the
-[Lo Wu → Admiralty graph](docs/m4_2_1-timetable-cbtc-names.png) also opens
-that service’s waypoints in the editor.
+| Platform | Package and launch |
+| --- | --- |
+| Windows x64 | Extract `windows-x64.zip` and run `bve-editor.exe`. |
+| macOS | Choose `macos-arm64.zip` for Apple Silicon or `macos-x64.zip` for Intel. Extract and open `openBVE Route Studio.app`. The bundle is ad hoc signed and lacks Apple notarization. macOS may block it. |
+| Linux x64 | Extract `linux-x64.tar.gz`, open the extracted directory and run `./bve-editor`. Use a Vulkan driver with X11 or Wayland. |
 
-The rebuilt v4.2.1 adds [next station announcements](#next-station-announcements),
-static 3DS import, automatic O3D conversion and [43 MCP tools](#inspect-preview-and-save). See the
-[examples](#mcp-examples) for timetables, AI traffic, object conversion and
-placement, animation, route settings, transitions and splines.
-If the fifth timetable tab is missing, update the executable or
-[build from source](#build-and-run).
+Each filename starts with `openBVE-Route-Studio-v5.0.0-`. The release provides SHA-256 checksums.
+The desktop and real-route GPU checks ran on Windows. The Mac and Linux builds are experimental.
+For Traditional Chinese on Linux, install Noto Sans CJK. When the editor cannot find a supported CJK font it opens in English.
+Use **File → Open route…** to load your own CSV or RW route. Content packs are separate downloads.
+
+[Previous Windows release v4.2.1](https://github.com/EFour4/openbve-route-studio/releases/tag/v4.2.1) · [Next station announcements](#next-station-announcements) · [MCP examples](#mcp-examples)
 
 | Milestone | Scope | Status |
 | --- | --- | --- |
-| M1–M2 | Lossless route editing, track geometry, asset formats and mesh operations | Complete |
-| M3–M3.2.3 | 3D viewport, picking, rail joints, lighting, route browser and legacy CSV diagnostics | Complete |
-| M4 | Placement tools, signalling, beacon payloads and undo history | Ready for review |
-| M4.1 | Authoring workspaces, playback, import, splines and traffic | In review |
-| [M4.2.1](#milestone-421) | Rigid instancing, curve previews, turnouts, texture recovery, timetable, diagnostics and MCP | Verified locally |
-| M5 | Local mesh, UV, normal, colour-key and animation editing in the GUI | Planned, not started |
+| M1 | Route syntax and track geometry | Verified |
+| M2 | Lossless route editing, asset formats and mesh operations | Verified |
+| M3–M3.2.3 | 3D viewport, picking, rail joints, lighting, route browser and legacy CSV diagnostics | Verified |
+| M4 | Placement tools, signalling, beacon payloads and undo history | Verified |
+| M4.1 | Authoring workspaces, playback, import, splines and traffic | Verified |
+| [M4.2.1](#milestone-421) | Rigid instancing, curve previews, turnouts, texture recovery, timetable, diagnostics and MCP | Verified |
+| [M5](#milestone-5--local-asset-editing) | Local mesh, UV, normal, colour-key and animation editing, asset reload and MCP inspection | Verified on Windows |
 
 [Build](#build-and-run) · [Studio Console](#studio-console-and-terminal) ·
 [MCP setup](#connect-an-mcp-client) · [Verification](#verification) ·
@@ -42,10 +43,12 @@ If the fifth timetable tab is missing, update the executable or
 
 ## Build and run
 
-On Windows install stable Rust 1.96+ with the MSVC target, Visual Studio
-Build Tools with Desktop development with C++, and a current graphics driver.
+Use stable Rust 1.96+ and a current graphics driver. On Windows install the MSVC target, Visual Studio
+Build Tools with Desktop development with C++ and the Windows SDK.
 The editor and GPU tests need a wgpu adapter. Install Traditional Chinese
-supplemental fonts if the system lacks Microsoft JhengHei.
+supplemental fonts if the system lacks Microsoft JhengHei. On macOS install Xcode Command Line Tools.
+For Ubuntu, see the [native build dependencies](.github/workflows/release.yml).
+The CLI inside the Mac bundle is `Contents/MacOS/bve-editor`.
 
 ```powershell
 cargo build --release --locked
@@ -63,6 +66,66 @@ as text only. Route and train libraries are supplied separately.
 track geometry. `bve-formats` reads meshes, materials and animation formulas.
 `bve-mesh-ops` builds profiles and lofts. `bve-editor` connects editing tools,
 CPU picking and a camera-relative wgpu renderer through eframe.
+
+## Milestone 5 — Local asset editing
+
+Open a route and select a placed model. Press **Tab** or choose **Enter mesh
+editing (Tab)** in the Inspector. The camera orbits the selected placement
+while the surrounding route remains visible. The asset palette also has an **Enter mesh editing** button for declared objects. Press **Tab** again to return.
+The mesh editor keeps up to 64 undo steps separate from route history.
+A continuous drag counts as one step. Use **Ctrl+Z** to undo and **Ctrl+Y**
+to redo. Leaving with unsaved changes prompts you to keep editing or discard them.
+
+### Edit a static mesh
+
+![Editing the Sha Tin station sign and checking its UVs](docs/m5-tab-mesh-uv-editor.png)
+
+1. Press **1** for vertices, **2** for faces or **3** for submeshes.
+   Click or drag a box in the viewport. Hold **Shift** to toggle items.
+   **Ctrl+A** selects the current type, **Alt+A** clears it and **F** centres the camera.
+   Use **Command** for Ctrl-based mesh shortcuts on macOS.
+   Choose **W** to move, **E** to rotate or **R** to scale, then drag a coloured
+   axis in local coordinates. **Esc** cancels the gesture.
+2. Turn on **Show normals** to check face directions. Under **Faces & normals**,
+   flip faces, rebuild normals or toggle two-sided faces (`AddFace2` / `Face2`).
+   **Add geometry** appends a box, plane or cylinder with the dimensions you choose.
+3. To add detail to a straight rail or wall, select the long quads and use
+   **Subdivide along Z**. A 25 m quad with **Max Z spacing** set to 2.5 m
+   becomes ten equal strips with interpolated UVs. Use 1 m for 25 strips.
+4. Under **Builder material**, set the day texture relative to the model and
+   apply the path. Adjust diffuse RGBA, emissive RGB, blending and glow.
+   Click a texture pixel to use its exact RGB as the transparent colour key.
+   **Ctrl+wheel** zooms, right-drag pans and the lower edge resizes the preview.
+5. In **UV mapping**, offset or scale existing UVs, project along X, Y or Z,
+   or use **Box UV**. Check the wireframe over the image. Shared vertices can
+   store only one UV each, so the last projected face determines their UVs.
+
+### Edit an animated assembly
+
+![Previewing a passenger information display at Sha Tin](docs/m5-animated-formula-editor.png)
+
+Open an `.animated` placement. Select an `[Object]` or `[Include]` block in
+**Assembly** and drag a translation axis to position it. For an object, edit
+the state mesh list, refresh interval and formula. The formula panel displays
+the current result or the error location. Use the test bench to vary inputs,
+force a state or return to automatic selection. **TrackFollower** previews use
+a straight local +Z track. Apply or discard pending fields before saving.
+
+### Choose what to save
+
+- **Save asset** (**Ctrl+S**) updates the shared asset. Check the number of references and
+  review the diff first. The editor keeps the first `.bak` for each overwritten
+  file, checks for external changes and reloads affected assets after saving.
+- **Save as…** writes a copy and keeps the original open. Choose CSV, B3D,
+  OBJ with MTL, or text X for a static model. To edit a binary X model,
+  save it under a new name. X output is always text.
+  Assemblies stay in `.animated` format. Choose a destination outside
+  protected `UserData` for a working copy.
+- **Save new and replace placement…** applies to a single `Track.FreeObj`. Choose
+  an unused filename in the route's Object library. The editor saves the
+  asset, adds a structure definition and redirects that placement. Save the
+  route separately to persist the reference. Route undo restores the old
+  reference and leaves the new file on disk.
 
 ## Milestone 4.2.1
 
@@ -135,10 +198,21 @@ and line number.
 ### Studio Console and Terminal
 
 Press **F12** or **Ctrl + backtick**, or choose **Window → Terminal** (視窗 → 終端機),
-to open a separate Windows Command Prompt in the editor's working directory.
-The editor starts `cmd.exe /D` with a new console and no command text. Type
-commands in that window. Neither MCP nor Studio commands can launch a shell.
-macOS uses Terminal and Linux uses `x-terminal-emulator`.
+to open a separate terminal in the route directory or, if no route is open,
+the editor's working directory. Windows uses Command Prompt, macOS uses
+Terminal and Linux uses an installed terminal emulator. Unix terminals use
+`/bin/bash`. The welcome message shows the route, mileage and MCP status.
+
+Type `studio help` in that window to list editor commands. For example, on East Rail
+`studio station SHT` focuses Sha Tin, `studio tp 27000` moves the camera to 27 km
+and `studio status` reads the current selection, camera and load counts.
+The `studio` command talks only to the editor that opened the window, through a
+session-specific loopback connection. It works with the MCP bridge disabled.
+Closing the editor ends this connection. Open a fresh terminal after restarting.
+
+Other commands run in the system shell. Neither MCP nor the Studio command
+language can launch a shell. The editor's UserData protection applies to
+editor writes. It cannot protect files modified by programs you run in CMD or Bash.
 
 **Ctrl+Shift+L** opens **Window → Studio Console** (視窗 → Studio 主控台).
 Drag its upper border to resize it. The [console and full timetable](docs/m4_2_1-terminal-mcp-timetable.png)
@@ -165,7 +239,10 @@ selection. Choose a new PNG filename in an existing directory.
 ### Logs and diagnostics
 
 GUI, headless checks and direct MCP sessions write UTC timestamps to
-`%APPDATA%\openBVE Studio\logs\session-YYYYMMDD-HHMMSS.log` and `latest.log`.
+`session-YYYYMMDD-HHMMSS.log` and `latest.log`. By default, the editor looks
+for `APPDATA`, `XDG_STATE_HOME` and `HOME` in that order and creates
+`openBVE Studio/logs` under the first directory specified. If none is set,
+it uses the system temporary directory as the base.
 The ten newest automatic sessions are retained. **Help**, **Preferences →
 System & MCP** and **Studio Console** provide **開啟日誌檔** and **複製診斷報告**.
 Reports include local paths, startup and GPU details, and up to 100 recent entries.
@@ -231,9 +308,15 @@ Change the executable path for another checkout. For direct mode use
 
 #### Inspect, preview and save
 
-The rebuilt v4.2.1 exposes 43 tools and five resources. The resource URIs are
-`bve://logs/latest`, `bve://route/summary`,
-`bve://route/warnings`, `bve://route/stations` and `bve://editor/selection`.
+The current workspace exposes **44 tools and six resources**.
+The URIs are `bve://logs/latest`, `bve://route/summary`, `bve://route/warnings`,
+`bve://route/stations`, `bve://editor/selection` and `bve://asset/reload`.
+
+For live asset changes, connect to the GUI bridge and send `resources/subscribe`
+with `{"uri":"bve://asset/reload"}`. On `notifications/resources/updated`,
+call `resources/read` with the same URI to retrieve the latest revision,
+saved path and affected asset count. Local mesh and assembly edits stay in
+the GUI. MCP clients can inspect them with `inspect_asset_mesh`.
 
 | Tools | Arguments and results |
 | --- | --- |
@@ -251,6 +334,7 @@ The rebuilt v4.2.1 exposes 43 tools and five resources. The resource URIs are
 | `edit_train_service` | Insert, update or duplicate a TrackFollowingObject (TFO) service. `remove_reference` removes the route's entire XML reference, including all services using that reference. |
 | `list_announcements` | List active cues with `node_id`, `sound`, `track_pos`, `speed_kph`, `all_cars` and `next_station`. |
 | `edit_announcement` | Preview or commit an `insert`, `update` or `delete` action. Updates and deletions require a cue's `node_id`. |
+| `inspect_asset_mesh` | Pass an asset `path` or a scene entity `id`. Omit both for the open local draft or current selection. Returns geometry, materials, source lines and colour keys for meshes, or an assembly summary for animations. |
 | `search_assets` | Filter decoded and missing meshes and textures by `keyword`, `missing_only` and `limit`. |
 | `list_object_declarations`, `register_object` | Filter Structure entries by `kind` and `keyword`, page with `offset` and `limit`, or register an existing Object library `path` as a new FreeObj. |
 | `preview_object_import` | Inspect a static model, open the temporary turntable in live mode and optionally return CSV or B3D text. |
@@ -391,6 +475,22 @@ objects is not implemented. The draw distance stays unchanged during playback.
 
 ### Verification
 
+**Milestone 5** was checked on Windows with an RTX 5070 Ti using Vulkan.
+The workspace suite passed 498 tests with five opt-in tests or examples skipped.
+The separate MCP runs exercised all 44 tools and six resources over both stdio
+and the GUI bridge (160 requests each). The external Studio client and both
+Sha Tin captures also passed separately.
+The local editor test drives Tab, all three gizmos, Escape, UV sampling, pixel-level
+undo and redo, CSV and B3D saves, and reversible FreeObj replacement in a temporary
+railway. The animation tests cover syntax errors, original encoding and byte-exact
+undo. The read-only East Rail, TMLDN and Kwun Tong checks passed with zero wgpu
+validation errors. Kwun Tong reported 17 asset warnings including missing source textures.
+
+Set `BVE_EAST` to the East Rail ver2022 R route and `BVE_SMOKE_EXE` to the built
+editor. Run `cargo test -p bve-editor --lib capture_m5 -- --ignored` for the two
+Sha Tin captures or `cargo test -p bve-editor --lib external_studio_commands -- --ignored`
+to check the desktop client without starting a system shell.
+
 The Windows check for v4.2.1 on **2026-12-17** used Rust 1.98.1.
 Formatting, Clippy, documentation and the release build passed.
 **468 tests passed**, with zero failures and three exclusions by default.
@@ -398,9 +498,9 @@ The optional loopback MCP test passed separately. The screenshot test was
 also run separately on the 22-service CBTC route. The remaining exclusion
 is a lofting example. Earlier milestones report their own build results.
 
-The [MCP smoke test](crates/bve-editor/tests/mcp_smoke.py) exercises all
-43 tools and five resources through stdio and the isolated GUI bridge.
-It checks that saving to an existing folder fails. A separate Save As test
+The v4.2.1 [MCP smoke test](crates/bve-editor/tests/mcp_smoke.py) exercised
+all 43 tools and five resources then available through stdio and the isolated GUI bridge.
+It checked that saving to an existing folder fails. A separate Save As test
 on the Lo Wu → Admiralty CBTC route reopened a fresh copy and checked an
 announcement, Sha Tin dwell time, AI train start time and ambient light.
 All 22 services matched the edited session. The original route package's
@@ -1028,7 +1128,8 @@ to reveal the tunnel surfaces. This CSV includes `NSL2023.csv` at +3,900 m.
 
 ## Milestone 3.2 — Visual checks and route browser
 
-The default language is 繁體中文. Use Edit → Preferences → Interface to switch to English.
+The default language is 繁體中文 when a supported CJK font is available.
+Otherwise the editor starts in English. Change languages in Edit → Preferences → Interface.
 **開啟路線… / Open Route…** offers the system picker, a folder browser, known
 `Railway/Route` folders and ten recent routes. Paste a quoted or unquoted path
 and press Enter to load it. Recent paths are stored in the user's local state
@@ -1432,7 +1533,7 @@ discovery addition.
 
 ## Scope notes and known limitations
 
-- Local mesh, UV, normal and animated file editing remain scheduled for M5.
+- Local editing works on source assets. Only single FreeObj placements support replacement. The local TrackFollower preview assumes a straight +Z track.
 - Headless route snapshots retain the deterministic preview context. GUI playback
   and the dedicated GPU playback test use a variable clock. Distant audio is outside this editor.
 - Centre forms and cracks use a four-corner fit. Meshes with irregular edge

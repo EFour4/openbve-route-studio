@@ -3,14 +3,22 @@
 [English](README.md) · **繁體中文（香港）** · 作者 [rtxrwomsiaddon](https://www.facebook.com/rtxrwomsiaddon/)
 
 ![Rust](https://img.shields.io/badge/Rust-1.96%2B-934b25)
-![平台](https://img.shields.io/badge/Windows-wgpu-126687)
+![平台](https://img.shields.io/badge/Windows%20%C2%B7%20macOS%20%C2%B7%20Linux-wgpu-126687)
 [![授權](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-34794b)](#授權)
 
 在原生 3D 編輯器內沿線試乘、調整路軌、擺放物件，並預覽月台幕門和信號機的動作。你也可以在列車運行圖上比較各班車的時間和位置，儲存前逐行核對路線檔的變更。
 
-**[下載 Windows x64 版 v4.2.1](https://github.com/EFour4/openbve-route-studio/releases/tag/v4.2.1)**
+**[下載 v5.0.0](https://github.com/EFour4/openbve-route-studio/releases/tag/v5.0.0)** · [里程碑 5 網格及動畫編輯](#里程碑-5--編輯物件來源檔) · [44 個 MCP 工具及六項資源](#工具及資源)
 
-重新編譯的 v4.2.1 新增[下一站廣播](#下一站廣播)、靜態 3DS 匯入及 O3D 自動轉檔功能，並提供 [43 個 MCP 工具](#工具及資源)。[實用範例](#mcp-實用範例)涵蓋時間表、AI 列車、物件轉檔與擺放、動畫、路線設定、線形過渡及樣條放置。
+| 平台 | 選擇版本及啟動方式 |
+| --- | --- |
+| Windows x64 | 解壓縮 `windows-x64.zip` 後執行 `bve-editor.exe`。 |
+| macOS | Apple Silicon 請選 `macos-arm64.zip`，Intel 請選 `macos-x64.zip`。解壓縮後開啟 `openBVE Route Studio.app`。此版本使用臨時簽署，未經 Apple 公證，macOS 可能會阻止開啟。 |
+| Linux x64 | 解壓縮 `linux-x64.tar.gz`，進入解壓縮後的目錄並執行 `./bve-editor`。請使用支援 Vulkan 的驅動程式及 X11 或 Wayland。 |
+
+檔名均以 `openBVE-Route-Studio-v5.0.0-` 開頭，下載頁附 SHA-256 校驗碼。實際路線和 GPU 介面測試在 Windows 完成。macOS 和 Linux 為實驗版本。Linux 建議安裝 Noto Sans CJK，找不到支援的中文字型時，編輯器會使用英文。
+
+[舊版 Windows v4.2.1](https://github.com/EFour4/openbve-route-studio/releases/tag/v4.2.1) · [下一站廣播](#下一站廣播) · [MCP 實用範例](#mcp-實用範例)
 
 [快速上手](#快速上手) · [路線編輯](#路線編輯) · [時間表與 AI 列車](#時間表與-ai-列車) · [主控台](#studio-主控台與終端機) · [MCP 設定](#連接-mcp-用戶端) · [編譯](#從原始碼編譯) · [驗證](#驗證) · [已知限制](#已知限制)
 
@@ -18,7 +26,7 @@
 
 ## 快速上手
 
-1. 解壓縮 ZIP 檔，執行 `bve-editor.exe`。路線、列車、物件和音效庫須另行準備。請保留路線套件原有的資料夾結構，方便編輯器尋找 `Railway\Object`、`Railway\Sound` 和 `Train`。
+1. 按上表選擇對應版本，解壓縮並啟動編輯器。路線、列車、物件和音效庫須另行準備。請保留路線套件原有的資料夾結構，方便編輯器尋找 `Railway/Object`、`Railway/Sound` 和 `Train`。
 2. 選擇 **檔案 → 開啟路線…**，或將路線 `.csv` 檔拖進視窗。編輯器會先顯示線形和標記，再在背景載入模型及貼圖。舊式 `.rw` 的 `[Track]` 區段只會以原文保留。
 3. 從上方工具列選擇車站，或輸入以米為單位的里程。點選場景物件，在右側的屬性檢視器查看來源檔、行號、原始指令和載入狀態。
 4. 按 **Ctrl+S** 檢視差異。第一次試用時，建議選擇 **另存副本…**，並指定一個尚未建立的資料夾。詳情見[儲存與檔案保護](#儲存與檔案保護)。
@@ -42,14 +50,41 @@ v4.2.1 改善了 Windows 短目錄名稱的處理。時間表的兩個班次選�
 
 | 里程碑 | 範圍 | 狀態 |
 | --- | --- | --- |
-| M1–M2 | 無損路線編輯、軌道幾何、物件格式及網格操作 | 已完成 |
-| M3–M3.2.3 | 3D 視口、點選、路軌接縫、照明、路線瀏覽器及舊版 CSV 診斷 | 已完成 |
-| M4 | 物件擺放、信號、應答器資料及復原記錄 | 待審閱 |
-| M4.1 | 編輯工作區、播放、匯入、樣條及列車運行 | 審閱中 |
-| M4.2.1 | 共用剛性模型、彎軌預覽、道岔換軌、貼圖修復、時間表、診斷及 MCP | 已在本機驗證 |
-| M5 | 在圖形介面直接編輯網格、UV、法線、透明色及動畫 | 已規劃，尚未開始 |
+| M1 | 路線語法及軌道幾何 | 已驗證 |
+| M2 | 無損路線編輯、物件格式及網格操作 | 已驗證 |
+| M3–M3.2.3 | 3D 視口、點選、路軌接縫、照明、路線瀏覽器及舊版 CSV 診斷 | 已驗證 |
+| M4 | 物件擺放、信號、應答器資料及復原記錄 | 已驗證 |
+| M4.1 | 編輯工作區、播放、匯入、樣條及列車運行 | 已驗證 |
+| M4.2.1 | 共用剛性模型、彎軌預覽、道岔換軌、貼圖修復、時間表、診斷及 MCP | 已驗證 |
+| [M5](#里程碑-5--編輯物件來源檔) | 在視口編輯網格、UV、法線、透明色及動畫，重新載入物件及透過 MCP 檢視物件 | 已在 Windows 驗證 |
 
 [大圍](docs/m4_2_1-tmldn-taw.png) · [月台出口](docs/m4_2_1-tmldn-smooth-viaduct.png) · [跨河高架橋](docs/m4_2_1-tmldn-river.png) · [沙田站乘客資訊顯示屏](docs/m4_2_1-ver2022-sht-textures.png) · [落馬洲](docs/m4_2_1-ver2022-lmc.png) · [黃埔](docs/m4_2_1-kwun-tong.png)
+
+## 里程碑 5 — 編輯物件來源檔
+
+開啟路線並選取已擺放的模型，按 **Tab** 或在屬性檢視器選擇 **進入網格編輯 (Tab)**。鏡頭會切換至環繞模式，方便對照周圍景物。亦可從物件庫面板按 **進入網格編輯**。再按 **Tab** 返回路線。網格編輯可復原最近 64 步，與路線的復原記錄分開。每次連續拖曳算作一步。按 **Ctrl+Z** 復原，按 **Ctrl+Y** 重做。離開前如有尚未儲存的變更，可選擇繼續編輯或捨棄變更。
+
+### 編輯靜態網格
+
+![編輯沙田站站名牌並檢查 UV](docs/m5-tab-mesh-uv-editor.png)
+
+1. 按 **1** 選頂點、**2** 選面或 **3** 選子網格。在視口點選或拖曳框選，按住 **Shift** 可增減選取項目。**Ctrl+A** 全選目前類型，**Alt+A** 清除選取，**F** 聚焦。macOS 的網格編輯快捷鍵使用 **Command** 代替 Ctrl。按 **W** 平移、**E** 旋轉或 **R** 縮放，再拖曳物件的彩色座標軸。按 **Esc** 取消操作。
+2. 勾選 **顯示法線** 核對面的朝向。在 **面與法線** 翻轉面、重算法線或切換雙面設定（`AddFace2`／`Face2`）。在 **新增幾何圖形** 設定尺寸，加入長方體、平面或圓柱體。
+3. 要細分直軌或牆身，先選取長條形的四邊形，再按 **沿 Z 軸細分**。例如把 **Z 最大間距** 設為 2.5 米，25 米長的面便會平分為十段，並自動計算新增頂點的 UV。設為 1 米則分成 25 段。
+4. 在 **網格組材質** 輸入相對於模型的日間貼圖路徑並套用，亦可調整漫反射 RGBA、自發光 RGB、混合模式和光暈。點選貼圖上的像素，即可取其原始 RGB 值作為透明色鍵。按住 **Ctrl** 使用滾輪縮放，按住右鍵拖曳平移，拖曳預覽下緣調整高度。
+5. 在 **UV 貼圖座標** 平移或縮放 UV，沿 X、Y 或 Z 軸作平面投影，或使用 **盒狀投影**。對照貼圖上的線框檢查結果。每個頂點只可儲存一組 UV，共用頂點以最後投影的面為準。
+
+### 編輯動畫組件
+
+![在沙田站預覽乘客資訊顯示屏的動畫狀態](docs/m5-animated-formula-editor.png)
+
+開啟 `.animated` 物件，在 **動畫組件** 選取 `[Object]` 或 `[Include]` 區塊，拖曳平移軸改變位置。選取物件後可編輯狀態網格、更新間隔和函式。函式欄會顯示計算結果或錯誤位置。在測試台調整輸入值，指定預覽狀態或恢復自動選擇。**TrackFollower** 預覽假設軌道沿本地 +Z 軸直行。儲存前請套用修改或捨棄草稿。
+
+### 選擇儲存方式
+
+- **儲存資產**（**Ctrl+S**）會更新共用的物件檔。請先核對引用次數和檔案差異。編輯器會檢查檔案有否在外部變更，保留每個覆寫檔案的首份 `.bak` 備份，並在儲存後重新載入受影響的物件。
+- **另存新資產…** 會寫入副本，編輯器繼續開啟原檔。靜態模型可選 CSV、B3D、OBJ 連 MTL 或文字 X。編輯二進制 X 模型後，請另選檔名儲存。輸出的 X 檔一律為文字格式。動畫組件沿用 `.animated` 格式。建議將工作副本存放在受保護的 `UserData` 以外。
+- **另存為新物件並替換當前擺放…** 只適用於單一 `Track.FreeObj`。在路線的 Object 資料夾選擇未使用的檔名。編輯器會儲存物件、新增結構定義，並只修改該次擺放的引用。請另行儲存路線以保留變更。復原路線編輯時會還原引用，新物件檔仍會保留。
 
 ## 路線編輯
 
@@ -151,11 +186,15 @@ v4.2.1 改善了 Windows 短目錄名稱的處理。時間表的兩個班次選�
 
 里程以米為單位，方括號代表可選參數。`select` 使用 `inspect-block` 列出的場景物件編號。儲存 PNG 時，請在現有資料夾指定未使用的檔名。
 
-**F12**、**Ctrl + 反引號** 或 **視窗 → 終端機** 會在編輯器的工作目錄開啟獨立的 Windows 命令提示字元視窗。編輯器以 `cmd.exe /D` 啟動空白主控台，指令由使用者在該視窗輸入。MCP 及 Studio 指令台均無法啟動系統終端機。macOS 使用「終端機」，Linux 使用 `x-terminal-emulator`。
+**F12**、**Ctrl + 反引號** 或 **視窗 → 終端機** 會在目前路線的目錄開啟獨立終端機。未開啟路線時使用編輯器的工作目錄。Windows 使用命令提示字元，macOS 使用「終端機」，Linux 使用已安裝的終端機程式。兩個 Unix 系統均使用 `/bin/bash`。
+
+啟動訊息會列出路線、里程和 MCP 狀態。輸入 `studio help` 可列出編輯器指令。以東鐵線為例，`studio station SHT` 聚焦沙田站，`studio tp 27000` 跳至 27 公里，`studio status` 顯示即時選取、鏡頭及載入狀態。終端機只連接開啟它的編輯器，毋須啟用 MCP。重新啟動編輯器後請另開終端機。
+
+其他輸入由系統殼層執行。MCP 和 Studio 指令台均無法啟動系統殼層。UserData 唯讀保護只適用於編輯器內的寫入操作，在 CMD 或 Bash 自行執行的程式仍可修改檔案。
 
 ### 日誌及診斷報告
 
-圖形介面、無視窗檢查和獨立 MCP 工作區均以 UTC 時間記錄事件。預設同時寫入 `%APPDATA%\openBVE Studio\logs\session-YYYYMMDD-HHMMSS.log` 及同一資料夾的 `latest.log`，保留最近十次自動命名的工作階段。
+圖形介面、無視窗檢查和獨立 MCP 工作區均以 UTC 時間記錄事件。預設同時寫入 `session-YYYYMMDD-HHMMSS.log` 及 `latest.log`，保留最近十次自動命名的工作階段。編輯器依次查看 `APPDATA`、`XDG_STATE_HOME` 和 `HOME`，將日誌存放在首個已設定目錄下的 `openBVE Studio/logs`。三者均未設定時，則使用系統臨時目錄下的同名資料夾。
 
 「說明」、「偏好設定 → 系統與 MCP」和「Studio 主控台」均提供 **開啟日誌檔** 和 **複製診斷報告**。報告包括本機路徑、啟動環境、GPU 資料及最多 100 筆近期記錄，分享前請先核對內容。
 
@@ -207,7 +246,9 @@ tool_timeout_sec = 240
 
 ### 工具及資源
 
-重新編譯的 v4.2.1 提供 43 個工具及五項資源。五個資源 URI 分別是 `bve://logs/latest`、`bve://route/summary`、`bve://route/warnings`、`bve://route/stations` 和 `bve://editor/selection`。
+目前工作區提供 **44 個工具及六項資源**。資源 URI 包括 `bve://logs/latest`、`bve://route/summary`、`bve://route/warnings`、`bve://route/stations`、`bve://editor/selection` 和 `bve://asset/reload`。
+
+要接收物件變更通知，請連接圖形介面橋接，以 `{"uri":"bve://asset/reload"}` 為參數發送 `resources/subscribe`。收到 `notifications/resources/updated` 後，以相同 URI 呼叫 `resources/read`，取得最新修訂編號、儲存路徑和受影響的物件數目。請在圖形介面編輯網格和動畫組件。MCP 用戶端可透過 `inspect_asset_mesh` 檢視內容。
 
 | 工具 | 參數及結果 |
 | --- | --- |
@@ -223,6 +264,7 @@ tool_timeout_sec = 240
 | `set_playback`、`animation_bench`、`preview_signal` | 設定時間、播放狀態、速度或車門，調整所選動畫的輸入值，或在指定 `section` 預覽信號燈號 `aspect`。閉塞區間編號由零起算，燈號設為零可重設預覽。 |
 | `get_timetable`、`edit_timetable` | 查看時間表、停車位置、列車指令及班次。`edits` 陣列內的修改可一次套用和復原。 |
 | `edit_train_service` | 新增、更新或複製 TFO 班次。`remove_reference` 會移除整項 XML 引用，連同該引用下的所有班次。 |
+| `inspect_asset_mesh` | 指定物件路徑 `path` 或場景物件編號 `id`。兩者均省略時會檢視正在編輯的草稿或目前選取的物件。網格資料包括幾何、材質、來源行號及透明色鍵。動畫則傳回組件摘要。 |
 | `search_assets` | 用 `keyword`、`missing_only` 及 `limit` 篩選已載入或缺少的網格和貼圖。 |
 | `list_object_declarations`、`register_object` | 以 `kind` 及 `keyword` 篩選結構宣告，用 `offset` 和 `limit` 分頁，或以現有物件庫的相對路徑 `path` 登記新 FreeObj。 |
 | `preview_object_import` | 查看靜態模型資料。即時橋接另開臨時轉台預覽，亦可要求傳回 CSV 或 B3D 文字。 |
@@ -353,9 +395,15 @@ Windows 可能會阻止 Cargo 取代正在執行的檔案，重新編譯前請�
 
 ## 驗證
 
+**里程碑 5** 在 Windows 使用 RTX 5070 Ti 及 Vulkan 驗證。工作區有 498 項測試通過，預設略過五項測試或範例。另行執行的 MCP 測試透過標準輸入輸出及圖形介面橋接分別發出 160 個請求，涵蓋全部 44 個工具及六項資源。外置 Studio 指令及兩張沙田站截圖測試亦已通過。
+
+測試在臨時路線實際操作 Tab、三種變換、Esc 取消、貼圖取色、復原及重做，逐像素核對畫面，並驗證 CSV、B3D 儲存及單一擺放替換。動畫測試涵蓋公式錯誤、來源編碼及逐位元組復原。東鐵線、屯馬線及觀塘線唯讀檢查均通過，wgpu 驗證錯誤為零。觀塘線錄得 17 項資產警告，包括缺少原始貼圖。
+
+將 `BVE_EAST` 設為東鐵線 ver2022 R 路線，`BVE_SMOKE_EXE` 設為編譯後的編輯器。執行 `cargo test -p bve-editor --lib capture_m5 -- --ignored` 產生兩張沙田站截圖。執行 `cargo test -p bve-editor --lib external_studio_commands -- --ignored` 可驗證終端機用戶端，測試不會開啟系統殼層。
+
 2026 年 12 月 17 日使用 Rust 1.98.1 在 Windows 驗證 v4.2.1。**468 項測試通過，零失敗**，預設略過三項。另行執行的 MCP 橋接測試及 22 班車 CBTC 路線截圖測試均已通過。餘下一項為放樣範例。格式、Clippy、文件和發行版編譯均已通過。
 
-[MCP 測試程式](crates/bve-editor/tests/mcp_smoke.py) 透過標準輸入輸出及獨立的圖形介面橋接測試全部 43 個工具及五項資源，並確認無法覆寫已有目錄。另以羅湖往金鐘 CBTC 路線測試「另存新檔」，在新程序重新開啟副本，核對廣播、沙田站停站時間、AI 列車出現時間和環境光。22 班車均與編輯後的資料相符，原有 132 個 CSV 及 XML 檔案的 SHA-256 均沒有改變。
+v4.2.1 的 [MCP 測試程式](crates/bve-editor/tests/mcp_smoke.py) 透過標準輸入輸出及獨立的圖形介面橋接測試了當時全部 43 個工具及五項資源，並確認無法覆寫已有目錄。另以羅湖往金鐘 CBTC 路線測試「另存新檔」，在新程序重新開啟副本，核對廣播、沙田站停站時間、AI 列車出現時間和環境光。22 班車均與編輯後的資料相符，原有 132 個 CSV 及 XML 檔案的 SHA-256 均沒有改變。
 
 透過 MCP 抽查 120 個 OMSI 2 模型，成功匯入 114 個，另外六個加密 O3D 檔案被拒絕。另將五個未加密 O3D 模型分別轉換為 CSV 和 B3D，重新解析後確認沒有缺失貼圖。發行版不包含遊戲素材。
 
@@ -378,7 +426,7 @@ cargo build --release --locked -p bve-editor
 ```
 
 - 執行 `cargo test -p bve-editor --test mcp_stdio`，檢查實際執行檔的 JSON-RPC 交握、資源、路線修改、另存副本、復原及擷取畫面。
-- 執行 `cargo test -p bve-editor --lib repl_and_gui_dispatch_share_history`，檢查 Studio 指令台及即時橋接是否共用復原記錄。自動測試只檢查終端機快捷鍵處理。若要手動檢查 Windows 終端機，請在編輯器按 **F12**，確認命令提示字元另開視窗。
+- 執行 `cargo test -p bve-editor --lib repl_and_gui_dispatch_share_history`，檢查 Studio 指令台及即時橋接是否共用復原記錄。自動測試會檢查終端機快捷鍵，另可執行上述 `external_studio_commands` 測試驗證用戶端。若要手動檢查 Windows 終端機，請在編輯器按 **F12**，確認命令提示字元另開視窗。
 - 將 `BVE_EAST_RAIL_ROUTE` 設為 2024 TGMT-EX 羅湖往金鐘路線的 `東鐵線南行 (羅湖→金鐘).csv` 完整路徑，可加入記憶體內的道岔測試。測試會調整 22,675 至 22,750 米的一段路軌，重建場景、核對 `FreeObj` 數量，然後復原。
 - 另一次[唯讀路線庫檢查](README.md#m323--legacy-csv-loading-and-diagnostics)載入並積分了 562 個 CSV 檔，包括獨立片段。主檔及引用檔的 1,341 次逐位元組比較全部相符，剖析器共列出 22,381 項警告。可使用[唯讀診斷工具](crates/bve-core/examples/smoke_real_route.rs)檢查個別套件。
 
@@ -419,7 +467,8 @@ cargo test --release -p bve-editor --lib capture_real -- --ignored --nocapture
 ## 已知限制
 
 - 路線以 CSV 及 `With` 語法為主。舊式 INI 格式的 `.rw` 可保留原文，未能轉換其 `[Track]` 語意。原生路線編碼支援 UTF-8、Big5-HKSCS 及 Shift-JIS。部分網格及 `.animated` 讀取器亦接受附 BOM 的 UTF-16。
-- 在圖形介面直接編輯單一網格、UV、法線及動畫檔屬 M5 計劃。形狀不規則的月台中央部分及軌道間填補物以四角擬合，接縫仍須人工核對。
+- 物件來源檔編輯只支援替換單一 FreeObj 擺放。TrackFollower 預覽沿本地 +Z 軸直行。
+- 形狀不規則的月台中央部分及軌道間填補物以四角擬合，接縫仍須人工核對。
 - 貼圖採用單層線性過濾，舊式 `Transparent` 只比對完全相同的 RGB 值。DDS 支援 DXT1、DXT3、DXT5 及部分 16、24、32 位元 RGB 排列。半透明物件的前後次序屬近似排序。
 - CPU 按物件包圍盒、鏡頭視錐及繪製距離剔除不可見物件，尚未實作整個物件的遮擋剔除。編輯器的全線線形疊加層會一直顯示。
 - 列車通過行車點時的速度過渡和信號模擬屬近似計算。獨立擷取採用固定預覽狀態，圖形介面可隨模擬時鐘播放。

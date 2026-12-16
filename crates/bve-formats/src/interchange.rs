@@ -43,10 +43,15 @@ fn ext(path: &Path) -> String {
         .to_string_lossy()
         .to_ascii_lowercase()
 }
-struct DirectXPack(polysmelt::assets::Folder);
+struct DirectXPack(polysmelt::assets::Folder, bool);
 impl polysmelt::assets::Assets for DirectXPack {
     fn find(&self, reference: &str, dir: &Path) -> Option<std::path::PathBuf> {
         let name = crate::text::trim_reference(reference).replace('\\', "/");
+        // An editor must keep even unresolved filenames. The linked loader
+        // collects the names without reading their image bytes.
+        if self.1 {
+            return Some(dir.join(name));
+        }
         self.0
             .find(name.trim_start_matches('/'), dir)
             .or_else(|| dir.parent().and_then(|parent| self.0.find(&name, parent)))
@@ -55,6 +60,19 @@ impl polysmelt::assets::Assets for DirectXPack {
 
 /// Import with an optional extra reflection (e.g. LH OBJ) and user unit multiplier.
 pub fn load(path: &Path, scale: f64, flip: bool) -> Result<Import> {
+    load_model(path, scale, flip, false)
+}
+
+/// Read a DirectX object for editing, keeping its original texture references
+/// instead of inventing the names used in a self-contained export pack.
+pub fn read_x(path: &Path) -> Result<Mesh> {
+    if ext(path) != "x" {
+        return Err(error(path, "expected a DirectX .x model"));
+    }
+    Ok(load_model(path, 1., false, true)?.mesh)
+}
+
+fn load_model(path: &Path, scale: f64, flip: bool, linked: bool) -> Result<Import> {
     if !scale.is_finite() || scale <= 0. {
         return Err(error(path, "invalid scale"));
     }
@@ -71,23 +89,66 @@ pub fn load(path: &Path, scale: f64, flip: bool) -> Result<Import> {
                 Ok(studio3ds::read(path)?)
             } else if format == "x" {
                 let dir = path.parent().unwrap_or(Path::new("."));
-                let pack = DirectXPack(polysmelt::assets::Folder::new(dir));
+                let pack = DirectXPack(polysmelt::assets::Folder::new(dir), linked);
+                let mut keep = polysmelt::document::Keep::default();
+                keep.image_bytes = !linked;
+                let loader = polysmelt::Loader::new().keep(keep);
                 let bytes = fs::read(path).map_err(|e| error(path, e))?;
-                if bytes.get(8..12) == Some(b"txt ") {
+                if bytes
+                    .strip_prefix(&[0xef, 0xbb, 0xbf])
+                    .unwrap_or(&bytes)
+                    .get(8..12)
+                    == Some(b"txt ")
+                {
                     let text = crate::read_text_file(path, None)?;
-                    polysmelt::Loader::new().read_with(
-                        text.text.into_bytes(),
-                        &path.to_string_lossy(),
-                        &pack,
-                    )
+                    loader.read_with(text.text.into_bytes(), &path.to_string_lossy(), &pack)
                 } else {
-                    polysmelt::Loader::new().open_with(path, &pack)
+                    loader.open_with(path, &pack)
                 }
             } else {
                 polysmelt::open(path)
             };
+            let mut source = source.map_err(|e| error(path, e))?;
+            let mut originals = Vec::new();
+            if linked {
+                // Flatten visits materials in draw order and discards links
+                // to deferred images. Carry their slots through by name.
+                let images: Vec<_> = source
+                    .images()
+                    .map(|i| i.reference().map(str::to_owned))
+                    .collect();
+                let textures: Vec<_> = source
+                    .json()
+                    .get("textures")
+                    .and_then(|t| t.as_array())
+                    .into_iter()
+                    .flatten()
+                    .map(|t| {
+                        t["source"]
+                            .as_u64()
+                            .and_then(|i| images.get(i as usize))
+                            .cloned()
+                            .flatten()
+                    })
+                    .collect();
+                if let Some(materials) = source
+                    .json_mut()
+                    .get_mut("materials")
+                    .and_then(|m| m.as_array_mut())
+                {
+                    for (i, mat) in materials.iter_mut().enumerate() {
+                        let texture = mat["pbrMetallicRoughness"]["baseColorTexture"]["index"]
+                            .as_u64()
+                            .and_then(|v| textures.get(v as usize))
+                            .cloned()
+                            .flatten();
+                        originals.push((mat["name"].as_str().map(str::to_owned), texture));
+                        mat["name"] = i.to_string().into();
+                    }
+                }
+            }
             let data = source
-                .and_then(|d| d.flatten(polysmelt::document::Pose::Rest))
+                .flatten(polysmelt::document::Pose::Rest)
                 .map_err(|e| error(path, e))?
                 .ok_or_else(|| error(path, "no static geometry"))?;
             for p in data.prims {
@@ -100,7 +161,14 @@ pub fn load(path: &Path, scale: f64, flip: bool) -> Result<Import> {
                     let [r, g, b, a] = m.color;
                     s.material.color = [rgb(r), rgb(g), rgb(b), byte(a)];
                     s.material.emissive_color = m.emissive.map(rgb);
-                    if let Some(i) = m.color_image {
+                    if linked {
+                        if let Some((name, texture)) =
+                            m.name.parse::<usize>().ok().and_then(|i| originals.get(i))
+                        {
+                            s.name.clone_from(name);
+                            s.material.daytime_texture.clone_from(texture);
+                        }
+                    } else if let Some(i) = m.color_image {
                         if let Some(img) = data.images.get(i) {
                             let name = format!(
                                 "image-{i}.{}",
@@ -156,7 +224,7 @@ pub fn load(path: &Path, scale: f64, flip: bool) -> Result<Import> {
             }
         }
         // Never retry an unresolved OMSI reference outside its approved roots.
-        if format == "o3d" {
+        if format == "o3d" || linked {
             continue;
         }
         if let Some(name) = &mut s.material.daytime_texture {
@@ -326,10 +394,16 @@ fn pack_omsi_textures(path: &Path, out: &mut Import) -> Result<()> {
 
 /// Write a flattened object to CSV, B3D or DirectX text.
 pub fn export(path: &Path, mesh: &Mesh) -> Result<()> {
-    mesh.validate().map_err(|e| error(path, e))?;
     if ext(path) != "x" {
+        mesh.validate().map_err(|e| error(path, e))?;
         return crate::write_mesh_file(path, mesh);
     }
+    fs::write(path, serialize_x(mesh)?).map_err(|e| error(path, e))
+}
+
+/// Serialize validated static geometry in DirectX text format without writing.
+pub fn serialize_x(mesh: &Mesh) -> Result<String> {
+    mesh.validate().map_err(FormatError::invalid_data)?;
     let mut text = String::from("xof 0303txt 0032\n");
     for (i, s) in mesh.submeshes.iter().enumerate() {
         let n = s.vertices.len();
@@ -380,7 +454,7 @@ pub fn export(path: &Path, mesh: &Mesh) -> Result<()> {
             .unwrap_or_default();
         text+=&format!("Mesh M{i} {{ {n};\n{pos};\n{face_data}\nMeshNormals {{ {n};\n{normals};\n{face_data} }}\nMeshTextureCoords {{ {n};\n{uv}; }}\nMeshMaterialList {{1;{};{};; Material {{ {r};{g};{b};{a};;1;0;0;0;;{er};{eg};{eb};;{tex} }} }}\n}}\n",faces.len(),vec!["0";faces.len()].join(","));
     }
-    fs::write(path, text).map_err(|e| error(path, e))
+    Ok(text)
 }
 struct Stream<'a>(Cursor<&'a [u8]>);
 impl Stream<'_> {

@@ -1013,28 +1013,36 @@ fn guard(value: f64) -> f64 {
 impl FunctionExpr {
     /// Context keys consumed by this expression, including literal subscripts.
     pub fn referenced_variables(&self) -> std::collections::BTreeSet<String> {
-        fn walk(n: &Expr, out: &mut std::collections::BTreeSet<String>) {
+        self.referenced_variables_at(&FunctionContext::new())
+    }
+
+    /// Resolve indexed inputs using the evaluator's rounding rules. A changing
+    /// subscript such as `doors[car]` reports both `car` and the selected door key.
+    pub fn referenced_variables_at(
+        &self,
+        context: &FunctionContext,
+    ) -> std::collections::BTreeSet<String> {
+        fn walk(n: &Expr, context: &FunctionContext, out: &mut std::collections::BTreeSet<String>) {
             match n {
                 Expr::Number(_) => (),
                 Expr::Variable { name, index } => {
                     let mut key = name.clone();
                     if let Some(e) = index {
-                        walk(e, out);
-                        if let Expr::Number(i) = **e {
-                            key = format!("{name}[{}]", i as i64)
-                        }
+                        walk(e, context, out);
+                        let i = eval_expr(e, context).round_ties_even();
+                        key = format!("{name}[{}]", i as i64);
                     }
                     out.insert(key);
                 }
                 Expr::Call { args, .. } => {
                     for a in args {
-                        walk(a, out)
+                        walk(a, context, out)
                     }
                 }
             }
         }
         let mut out = Default::default();
-        walk(&self.root, &mut out);
+        walk(&self.root, context, &mut out);
         out
     }
 

@@ -12,7 +12,9 @@ use std::{
     time::Duration,
 };
 
-const RESOURCES: [(&str, &str, &str); 5] = [
+const ASSET_RELOAD_URI: &str = "bve://asset/reload";
+const RESOURCES: [(&str, &str, &str); 6] = [
+    (ASSET_RELOAD_URI, "Last GUI asset reload", "asset_reload"),
     ("bve://logs/latest", "Recent log entries", "get_recent_logs"),
     (
         "bve://route/summary",
@@ -35,6 +37,11 @@ struct Tool {
     args: &'static [(&'static str, &'static str)],
 }
 const TOOLS: &[Tool] = &[
+    Tool {
+        name: "inspect_asset_mesh",
+        description: "Read mesh geometry statistics, material metadata or animation details. Supply a path or scene entity id, or omit both for the active local asset or selection.",
+        args: &[("path","string?"), ("id","integer?")],
+    },
     Tool {
         name: "get_editor_status",
         description: "Route, decoding progress, camera, GPU and selection. Check streaming before a live capture.",
@@ -305,9 +312,23 @@ fn error(id: &Value, code: i32, message: impl AsRef<str>) -> Value {
 struct Session {
     version: Option<&'static str>,
     ready: bool,
+    // None is unsubscribed. Zero is the baseline before the first GUI save.
+    reload_revision: Option<u64>,
 }
 type Call<'a> = dyn FnMut(&str, &Value) -> Result<Value> + 'a;
 impl Session {
+    fn poll_reload(&mut self, call: &mut Call<'_>) -> Option<Value> {
+        let last = self.reload_revision?;
+        let current = call("asset_reload", &json!({})).ok()?["revision"].as_u64()?;
+        if current == last {
+            return None;
+        }
+        self.reload_revision = Some(current);
+        Some(
+            json!({"jsonrpc":"2.0","method":"notifications/resources/updated","params":{"uri":ASSET_RELOAD_URI}}),
+        )
+    }
+
     fn receive(&mut self, request: &Value, call: &mut Call<'_>) -> Option<Value> {
         if let Some(items) = request.as_array() {
             if items.is_empty() || self.version != Some("2025-03-26") {
@@ -353,13 +374,27 @@ impl Session {
                 };
                 self.version = Some(version);
                 logging::record(Level::Info, "mcp", format!("initialize {version}"));
-                json!({"protocolVersion":version,"capabilities":{"tools":{},"resources":{}},"serverInfo":{"name":"openbve-studio","version":env!("CARGO_PKG_VERSION")}})
+                json!({"protocolVersion":version,"capabilities":{"tools":{},"resources":{"subscribe":true}},"serverInfo":{"name":"openbve-studio","version":env!("CARGO_PKG_VERSION")}})
             }
             "ping" => json!({}),
             _ if !self.ready => return Some(error(id, -32002, "MCP session not initialized")),
             "tools/list" => json!({"tools":TOOLS.iter().map(Tool::descriptor).collect::<Vec<_>>()}),
             "resources/list" => {
                 json!({"resources":RESOURCES.iter().map(|(uri,name,_)|json!({"uri":uri,"name":name,"mimeType":"application/json"})).collect::<Vec<_>>()})
+            }
+            "resources/subscribe" | "resources/unsubscribe" => {
+                if p["uri"] != ASSET_RELOAD_URI {
+                    return bad();
+                }
+                if method == "resources/unsubscribe" {
+                    self.reload_revision = None;
+                } else if self.reload_revision.is_none() {
+                    match call("asset_reload", &json!({})) {
+                        Ok(v) => self.reload_revision = Some(v["revision"].as_u64().unwrap_or(0)),
+                        Err(e) => return Some(error(id, -32603, e.to_string())),
+                    }
+                }
+                json!({})
             }
             "resources/read" => {
                 let Some(uri) = p["uri"].as_str() else {
@@ -411,6 +446,22 @@ impl Session {
         };
         Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
     }
+
+    fn line(&mut self, line: &str, call: &mut Call<'_>) -> Option<Value> {
+        match serde_json::from_str::<Value>(line) {
+            Ok(request) => self.receive(&request, call),
+            Err(_) => Some(error(&Value::Null, -32700, "Parse error")),
+        }
+    }
+}
+
+fn reply(output: &mut impl Write, response: Option<Value>) -> Result<()> {
+    if let Some(value) = response {
+        serde_json::to_writer(&mut *output, &value)?;
+        writeln!(output)?;
+        output.flush()?;
+    }
+    Ok(())
 }
 
 fn messages(
@@ -420,19 +471,39 @@ fn messages(
 ) -> Result<()> {
     let mut session = Session::default();
     for line in input.lines() {
-        let line = line?;
-        let response = match serde_json::from_str::<Value>(&line) {
-            Ok(request) => session.receive(&request, &mut call),
-            Err(_) => Some(error(&Value::Null, -32700, "Parse error")),
-        };
-        if let Some(reply) = response {
-            serde_json::to_writer(&mut output, &reply)?;
-            writeln!(output)?;
-            output.flush()?;
-        }
+        reply(&mut output, session.line(&line?, &mut call))?;
     }
     Ok(())
 }
+
+// A single writer serializes responses and unsolicited notifications. Stdin
+// may be idle indefinitely while the user edits an asset in the GUI.
+fn bridge_messages(
+    input: Receiver<io::Result<String>>,
+    mut output: impl Write,
+    port: u16,
+) -> Result<()> {
+    let mut session = Session::default();
+    let tick = crossbeam_channel::tick(Duration::from_millis(500));
+    let mut call = |name: &str, args: &Value| {
+        if name != "asset_reload" {
+            logging::record(Level::Info, "mcp", format!("bridge call {name}"));
+        }
+        forward(port, name, args)
+    };
+    loop {
+        let response = crossbeam_channel::select! {
+            recv(input) -> line => match line {
+                Ok(line)=>session.line(&line?,&mut call),
+                Err(_)=>break,
+            },
+            recv(tick) -> _ => session.poll_reload(&mut call),
+        };
+        reply(&mut output, response)?;
+    }
+    Ok(())
+}
+
 impl EditorApp {
     fn direct() -> Result<Self> {
         use eframe::egui_wgpu;
@@ -455,7 +526,9 @@ impl EditorApp {
         Ok(app)
     }
     fn invoke(&mut self, name: &str, args: &Value) -> Result<Value> {
-        logging::record(Level::Info, "mcp", format!("call {name}"));
+        if name != "asset_reload" {
+            logging::record(Level::Info, "mcp", format!("call {name}"));
+        }
         if self.offscreen
             && matches!(
                 name,
@@ -479,6 +552,29 @@ impl EditorApp {
         result
     }
     pub(super) fn process_bridge(&mut self) {
+        if let Some(job) = self
+            .console
+            .terminal
+            .as_ref()
+            .and_then(|terminal| terminal.bridge.jobs.try_recv().ok())
+        {
+            let result = job
+                .args
+                .as_str()
+                .context("missing Studio command")
+                .and_then(|line| {
+                    logging::record(
+                        Level::Info,
+                        "studio",
+                        format!(
+                            "Terminal · {}",
+                            line.split_whitespace().next().unwrap_or_default()
+                        ),
+                    );
+                    self.repl(line).map(Value::String)
+                });
+            let _ = job.reply.send(result);
+        }
         let Some(job) = self
             .bridge
             .as_ref()
@@ -496,10 +592,17 @@ pub fn serve(route: Option<PathBuf>, port: Option<u16>) -> Result<()> {
     let stdin = io::stdin();
     let stdout = io::stdout();
     if let Some(port) = port {
-        return messages(stdin.lock(), stdout.lock(), |name, args| {
-            logging::record(Level::Info, "mcp", format!("bridge call {name}"));
-            forward(port, name, args)
-        });
+        let (tx, input) = bounded(8);
+        thread::Builder::new()
+            .name("mcp-stdio".into())
+            .spawn(move || {
+                for line in stdin.lock().lines() {
+                    if tx.send(line).is_err() {
+                        break;
+                    }
+                }
+            })?;
+        return bridge_messages(input, stdout.lock(), port);
     }
     let mut app = EditorApp::direct()?;
     if let Some(path) = route {
@@ -524,13 +627,22 @@ pub(super) struct Bridge {
     jobs: Receiver<Job>,
     stop: Sender<()>,
     worker: Option<thread::JoinHandle<()>>,
+    terminal: bool,
 }
 impl Drop for Bridge {
     fn drop(&mut self) {
         logging::record(
             Level::Info,
             "mcp",
-            format!("GUI bridge stopped 127.0.0.1:{}", self.port),
+            format!(
+                "{} stopped 127.0.0.1:{}",
+                if self.terminal {
+                    "Studio terminal"
+                } else {
+                    "GUI bridge"
+                },
+                self.port
+            ),
         );
         let _ = self.stop.try_send(());
         if let Some(handle) = self.worker.take() {
@@ -540,6 +652,10 @@ impl Drop for Bridge {
 }
 impl Bridge {
     pub(super) fn start(port: u16) -> Result<Self> {
+        Self::listen(port, None)
+    }
+    fn listen(port: u16, session: Option<Arc<str>>) -> Result<Self> {
+        let terminal = session.is_some();
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
         let port = listener.local_addr()?.port();
         listener.set_nonblocking(true)?;
@@ -552,10 +668,11 @@ impl Bridge {
                 loop {
                     match listener.accept() {
                         Ok((stream, _)) if Arc::strong_count(&slots) <= 8 => {
+                            let session = session.clone();
                             let (slot, tx) = (slots.clone(), tx.clone());
                             thread::spawn(move || {
                                 let _guard = slot;
-                                if let Err(e) = serve_local(stream, tx) {
+                                if let Err(e) = serve_local(stream, tx, session.as_deref()) {
                                     logging::record(Level::Warn, "mcp", format!("bridge: {e}"))
                                 }
                             });
@@ -571,16 +688,28 @@ impl Bridge {
                     }
                 }
             })?;
-        logging::record(Level::Info, "mcp", format!("GUI bridge 127.0.0.1:{port}"));
+        logging::record(
+            Level::Info,
+            "mcp",
+            format!(
+                "{} 127.0.0.1:{port}",
+                if terminal {
+                    "Studio terminal"
+                } else {
+                    "GUI bridge"
+                }
+            ),
+        );
         Ok(Self {
             port,
             jobs,
             stop,
             worker: Some(worker),
+            terminal,
         })
     }
 }
-fn serve_local(mut stream: TcpStream, tx: Sender<Job>) -> Result<()> {
+fn serve_local(mut stream: TcpStream, tx: Sender<Job>, session: Option<&str>) -> Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(4)))?;
     stream.set_write_timeout(Some(Duration::from_secs(15)))?;
     let mut line = Vec::new();
@@ -590,12 +719,21 @@ fn serve_local(mut stream: TcpStream, tx: Sender<Job>) -> Result<()> {
         "invalid bridge frame"
     );
     let (name, args): (String, Value) = serde_json::from_slice(&line[MAGIC.len()..])?;
-    // Validate again at the GUI trust boundary, independent of the stdio peer.
-    ensure!(
-        TOOLS.iter().any(|t| t.name == name && t.accepts(&args))
-            || matches!(name.as_str(), "selection" | "stations") && args == json!({}),
-        "invalid operation"
-    );
+    // Separate listeners. The terminal only accepts a Studio REPL line,
+    // and the public MCP bridge never accepts that private operation.
+    if let Some(expected) = session {
+        ensure!(
+            name == expected && args.is_string(),
+            "invalid terminal request"
+        );
+    } else {
+        ensure!(
+            TOOLS.iter().any(|t| t.name == name && t.accepts(&args))
+                || matches!(name.as_str(), "selection" | "stations" | "asset_reload")
+                    && args == json!({}),
+            "invalid operation"
+        );
+    }
     let (reply, rx) = bounded(1);
     tx.try_send(Job { name, args, reply })
         .map_err(|_| anyhow!("bridge unavailable"))?;
@@ -610,8 +748,9 @@ fn serve_local(mut stream: TcpStream, tx: Sender<Job>) -> Result<()> {
     Ok(())
 }
 pub(super) fn forward(port: u16, name: &str, args: &Value) -> Result<Value> {
-    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
-        .with_context(|| format!("enable GUI bridge on 127.0.0.1:{port}"))?;
+    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).with_context(|| {
+        format!("Studio connection closed on 127.0.0.1:{port} · reopen from the editor")
+    })?;
     stream.set_read_timeout(Some(Duration::from_secs(200)))?;
     stream.write_all(MAGIC)?;
     writeln!(stream, "{}", json!([name, args]))?;
@@ -624,9 +763,196 @@ pub(super) fn forward(port: u16, name: &str, args: &Value) -> Result<Value> {
     Ok(response["value"].take())
 }
 
+/// A console launched by this desktop uses an ephemeral local channel.
+/// It neither enables nor depends on the opt-in MCP server.
+pub(super) struct Terminal {
+    pub(super) bridge: Bridge,
+    pub(super) session: Arc<str>,
+}
+
+impl Terminal {
+    pub(super) fn start() -> Result<Self> {
+        let mut bytes = [0u8; 24];
+        getrandom::fill(&mut bytes).map_err(|err| anyhow!("{err}"))?;
+        let session: Arc<str> = bytes
+            .iter()
+            .map(|v| format!("{v:02x}"))
+            .collect::<String>()
+            .into();
+        Ok(Self {
+            bridge: Bridge::listen(0, Some(session.clone()))?,
+            session,
+        })
+    }
+}
+
+/// Send a domain command to the editor that opened this prompt.
+pub fn studio_command(args: Vec<String>) -> Result<String> {
+    let port = std::env::var("BVE_STUDIO_PORT")
+        .context("Open Terminal with F12 in the editor")?
+        .parse()?;
+    let session =
+        std::env::var("BVE_STUDIO_SESSION").context("Open Terminal with F12 in the editor")?;
+    let line = if args.is_empty() {
+        "help".to_string()
+    } else {
+        let line = args.join(" ");
+        if let Some((verb, path)) = line
+            .split_once(' ')
+            .filter(|(cmd, _)| matches!(*cmd, "open" | "snap"))
+        {
+            format!("{verb} {}", std::path::absolute(path)?.display())
+        } else {
+            line
+        }
+    };
+    let result = forward(port, &session, &Value::String(line))?;
+    Ok(result
+        .as_str()
+        .context("unexpected editor response")?
+        .to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn studio_commands_reach_only_the_launching_editor() -> Result<()> {
+        let mut app = EditorApp::direct()?;
+        let terminal = Terminal::start()?;
+        let port = terminal.bridge.port;
+        let session = terminal.session.clone();
+        app.console.terminal = Some(terminal);
+        assert!(app.bridge.is_none());
+        let client = thread::spawn(move || -> Result<()> {
+            assert!(forward(port, "get_editor_status", &json!({})).is_err());
+            let reply = forward(port, &session, &json!("status"))?;
+            let status: Value = serde_json::from_str(reply.as_str().context("status string")?)?;
+            assert!(status["bridge_port"].is_null());
+            assert!(forward(port, &session, &json!("shell")).is_err());
+            Ok(())
+        });
+        let start = Instant::now();
+        while !client.is_finished() {
+            app.process_bridge();
+            ensure!(start.elapsed().as_secs() < 15, "Studio prompt timeout");
+            thread::sleep(Duration::from_millis(2));
+        }
+        client
+            .join()
+            .map_err(|_| anyhow!("Studio command test failed"))?
+    }
+
+    // Only the domain CLI runs here. No CMD, Bash or terminal launcher.
+    #[test]
+    #[ignore = "set BVE_SMOKE_EXE and BVE_EAST to check the external Studio client"]
+    fn external_studio_commands_on_real_route() -> Result<()> {
+        let exe = std::env::var_os("BVE_SMOKE_EXE").context("editor executable")?;
+        let route = PathBuf::from(std::env::var_os("BVE_EAST").context("route")?);
+        let original = std::fs::read(&route)?;
+        let mut app = EditorApp::direct()?;
+        app.load_route(&route, false)?;
+        let terminal = Terminal::start()?;
+        let port = terminal.bridge.port;
+        let session = terminal.session.clone();
+        app.console.terminal = Some(terminal);
+        let client = thread::spawn(move || -> Result<()> {
+            let run = |args: &[&str]| -> Result<String> {
+                let out = std::process::Command::new(&exe)
+                    .arg("--studio")
+                    .args(args)
+                    .env("BVE_STUDIO_PORT", port.to_string())
+                    .env("BVE_STUDIO_SESSION", session.as_ref())
+                    .output()?;
+                ensure!(
+                    out.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                Ok(String::from_utf8(out.stdout)?)
+            };
+            ensure!(run(&["welcome"])?.contains("openBVE Studio"));
+            ensure!(run(&["help"])?.contains("inspect-block"));
+            run(&["station", "SHT"])?;
+            let status: Value = serde_json::from_str(&run(&["status"])?)?;
+            ensure!(
+                status["track_pos"] == 27000.0 && status["bridge_port"].is_null(),
+                "wrong camera position or bridge"
+            );
+            run(&["inspect-block", "27000"])?;
+            run(&["tp", "27050"])?;
+            Ok(())
+        });
+        let start = Instant::now();
+        while !client.is_finished() {
+            app.poll_stream();
+            app.process_bridge();
+            ensure!(start.elapsed().as_secs() < 60, "Studio command timeout");
+            thread::sleep(Duration::from_millis(3));
+        }
+        client.join().map_err(|_| anyhow!("client failure"))??;
+        ensure!(app.track_pos == 27050. && !app.is_dirty() && std::fs::read(&route)? == original);
+        Ok(())
+    }
+
+    #[test]
+    fn bridge_publishes_reload_while_stdin_is_idle() -> Result<()> {
+        // The writer sends each flushed line separately, just like the
+        // client's stdio reader. No artificial requests drive the polling.
+        struct Lines(Vec<u8>, Sender<Value>);
+        impl Write for Lines {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                let value = serde_json::from_slice(&self.0)?;
+                self.0.clear();
+                self.1.send(value).map_err(io::Error::other)
+            }
+        }
+        let bridge = Bridge::start(0)?;
+        let port = bridge.port;
+        let (tx, input) = bounded(8);
+        let (out, rx) = bounded(8);
+        let client = thread::spawn(move || bridge_messages(input, Lines(Vec::new(), out), port));
+        let timeout = Duration::from_secs(5);
+        let message = |v: Value| tx.send(Ok(v.to_string()));
+        let subscription = |id: u32, method: &str| json!({"jsonrpc":"2.0","method":method,"id":id,"params":{"uri":ASSET_RELOAD_URI}});
+        message(
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}),
+        )?;
+        message(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))?;
+        assert_eq!(rx.recv_timeout(timeout)?["id"], 1);
+        message(subscription(2, "resources/subscribe"))?;
+        let initial = bridge.jobs.recv_timeout(timeout)?;
+        assert_eq!(initial.name, "asset_reload");
+        initial.reply.send(Ok(json!({"revision":0})))?;
+        assert_eq!(rx.recv_timeout(timeout)?["id"], 2);
+        let notice = json!({"revision":1,"path":"sign.csv","assets":2});
+        let poll = bridge.jobs.recv_timeout(timeout)?;
+        assert_eq!(poll.name, "asset_reload");
+        poll.reply.send(Ok(notice.clone()))?;
+        assert_eq!(
+            rx.recv_timeout(timeout)?,
+            json!({"jsonrpc":"2.0","method":"notifications/resources/updated","params":{"uri":ASSET_RELOAD_URI}})
+        );
+        let again = bridge.jobs.recv_timeout(timeout)?;
+        again.reply.send(Ok(notice))?;
+        message(subscription(3, "resources/unsubscribe"))?;
+        assert_eq!(
+            rx.recv_timeout(timeout)?["id"],
+            3,
+            "no duplicate notification"
+        );
+        assert!(bridge
+            .jobs
+            .recv_timeout(Duration::from_millis(650))
+            .is_err());
+        drop(tx);
+        client.join().map_err(|_| anyhow!("proxy thread"))??;
+        Ok(())
+    }
     #[test]
     fn lifecycle_batch_notifications_and_tool_boundary() {
         let mut session = Session::default();
@@ -656,7 +982,7 @@ mod tests {
         assert_eq!(batch.as_array().map(Vec::len), Some(2));
         assert_eq!(
             batch[1]["result"]["resources"].as_array().map(Vec::len),
-            Some(5)
+            Some(6)
         );
         for args in [
             json!({"name":"shell"}),

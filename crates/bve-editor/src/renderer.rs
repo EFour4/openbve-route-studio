@@ -177,6 +177,8 @@ pub struct RenderSettings {
     pub gradient_only: bool,
     /// Cyan Track 0 overlay.
     pub alignment: bool,
+    /// Mute route scenery behind the separately drawn local asset.
+    pub local_edit: bool,
     /// GPU-only preview for edited primary-rail blocks.
     pub smooth_straight: bool,
 }
@@ -193,6 +195,7 @@ impl Default for RenderSettings {
             gradient_only: false,
             alignment: true,
             smooth_straight: false,
+            local_edit: false,
         }
     }
 }
@@ -881,12 +884,81 @@ impl RouteRenderer {
         self.procedural_mesh_ids.len()
     }
 
+    pub(crate) fn upload_edit(&mut self, asset: &LoadedAsset, previous: Option<&LoadedAsset>) {
+        if previous.is_some_and(|old| self.update_edit_vertices(old, asset)) {
+            return;
+        }
+        self.retire(std::slice::from_ref(&asset.key));
+        self.upload_asset(asset, true);
+        self.uploaded_assets.insert(asset.key.clone());
+    }
+
+    // Local previews have one part with private geometry. Check the entire
+    // layout before writing any buffers so a fallback leaves no partial edits.
+    fn update_edit_vertices(&mut self, previous: &LoadedAsset, asset: &LoadedAsset) -> bool {
+        if previous.key != asset.key
+            || asset.key.unmodified_geometry()
+            || !asset.textures.is_empty()
+        {
+            return false;
+        }
+        let Some(gpu) = self.gpu_assets.get_mut(&asset.key) else {
+            return false;
+        };
+        let ([old], [new], [part]) = (
+            previous.parts.as_slice(),
+            asset.parts.as_slice(),
+            gpu.parts.as_mut_slice(),
+        ) else {
+            return false;
+        };
+        if old.submeshes.len() != new.submeshes.len() || part.submeshes.len() != new.submeshes.len()
+        {
+            return false;
+        }
+        let batches = old
+            .submeshes
+            .iter()
+            .zip(&new.submeshes)
+            .zip(&part.submeshes);
+        for ((a, b), &id) in batches.clone() {
+            let buffer = &self.gpu_meshes[id].vertex_buffer;
+            if !buffer.usage().contains(wgpu::BufferUsages::COPY_DST)
+                || buffer.size() != std::mem::size_of_val(b.gpu_vertices.as_slice()) as u64
+                || a.gpu_vertices.len() != b.gpu_vertices.len()
+                || a.single_index_count != b.single_index_count
+                || a.double_index_count != b.double_index_count
+                || a.material.class != b.material.class
+                || a.material.diffuse != b.material.diffuse
+                || a.material.emissive != b.material.emissive
+                || a.texture != b.texture
+                || a.gpu_indices != b.gpu_indices
+            {
+                return false;
+            }
+        }
+        for ((a, b), &id) in batches {
+            let bytes: &[u8] = bytemuck::cast_slice(&b.gpu_vertices);
+            if bytes != bytemuck::cast_slice::<_, u8>(&a.gpu_vertices) {
+                self.queue
+                    .write_buffer(&self.gpu_meshes[id].vertex_buffer, 0, bytes);
+            }
+        }
+        part.local = new.local;
+        part.uv_shift = new.uv_shift;
+        part.bounds = new.bounds;
+        gpu.bounds = asset.local_bounds();
+        self.invalidate_view();
+        true
+    }
+
     /// Retire transient span variants when a rail drag changes the gap.
     /// Material textures stay shared. Procedural meshes occupy a fixed prefix.
     pub(crate) fn retire(&mut self, keys: &[AssetKey]) {
         self.invalidate_view();
         self.bundle = None;
         let mut removed = Vec::new();
+        self.pending_assets.retain(|key| !keys.contains(key));
         for key in keys {
             self.uploaded_assets.remove(key);
             if let Some(asset) = self.gpu_assets.remove(key) {
@@ -1052,7 +1124,7 @@ impl RouteRenderer {
             let Some(asset) = library.get(&key) else {
                 continue;
             };
-            let (textures_uploaded, textures_failed) = self.upload_asset(asset);
+            let (textures_uploaded, textures_failed) = self.upload_asset(asset, false);
             stats.textures_uploaded += textures_uploaded;
             stats.textures_failed += textures_failed;
             self.uploaded_assets.insert(key);
@@ -1067,7 +1139,7 @@ impl RouteRenderer {
         self.upload_pending(library, f64::INFINITY)
     }
 
-    fn upload_asset(&mut self, asset: &LoadedAsset) -> (usize, usize) {
+    fn upload_asset(&mut self, asset: &LoadedAsset, editable: bool) -> (usize, usize) {
         let mut uploaded_textures = 0_usize;
         let mut failed_textures = 0_usize;
         for decoded in &asset.textures {
@@ -1117,7 +1189,7 @@ impl RouteRenderer {
                         if !submesh.is_drawable() {
                             continue;
                         }
-                        if let Some(mesh_id) = self.upload_submesh(submesh) {
+                        if let Some(mesh_id) = self.upload_submesh(submesh, editable) {
                             submeshes.push(mesh_id);
                         }
                     }
@@ -1146,7 +1218,7 @@ impl RouteRenderer {
         (uploaded_textures, failed_textures)
     }
 
-    fn upload_submesh(&mut self, submesh: &CpuSubMesh) -> Option<usize> {
+    fn upload_submesh(&mut self, submesh: &CpuSubMesh, editable: bool) -> Option<usize> {
         if submesh.gpu_vertices.is_empty() || submesh.gpu_indices.is_empty() {
             return None;
         }
@@ -1155,7 +1227,11 @@ impl RouteRenderer {
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("bve-mesh-vertices"),
                 contents: bytemuck::cast_slice(&submesh.gpu_vertices),
-                usage: wgpu::BufferUsages::VERTEX,
+                usage: if editable {
+                    wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST
+                } else {
+                    wgpu::BufferUsages::VERTEX
+                },
             });
         let index_buffer = self
             .device
@@ -1450,7 +1526,12 @@ impl RouteRenderer {
                     continue;
                 }
                 let base = placement.world * part.local;
-                let mut instance = InstanceRaw::from_world(base, input.pose.position, [1.0; 4]);
+                let tint = if input.settings.local_edit {
+                    [0.48, 0.52, 0.58, 1.]
+                } else {
+                    [1.; 4]
+                };
+                let mut instance = InstanceRaw::from_world(base, input.pose.position, tint);
                 if input.settings.smooth_straight
                     && !gpu_asset.animated
                     && matches!(order, DrawLayer::Rail(0))
@@ -2418,6 +2499,52 @@ mod tests {
     };
     use crate::camera::{free_fly_pose, FreeFlyState};
     use glam::{DMat4, DVec3};
+
+    #[test]
+    fn local_edit_reuses_vertex_buffers_until_material_or_topology_changes() -> anyhow::Result<()> {
+        let gpu = crate::headless::create_gpu_context()?;
+        let mut renderer = super::RouteRenderer::new(&gpu.device, &gpu.queue);
+        let initial = renderer.gpu_meshes.len();
+        let path = std::path::Path::new("panel.csv");
+        let mut mesh = bve_formats::parse_csv(
+            "CreateMeshBuilder\nAddVertex,0,0,0\nAddVertex,1,0,0\nAddVertex,0,1,0\nAddFace,0,1,2\n",
+            path,
+        )?;
+        let preview = |mesh: &bve_formats::Mesh| {
+            crate::asset::preview_mesh(path, mesh, &Default::default(), &Default::default())
+        };
+        let original = preview(&mesh);
+        let key = &original.key;
+        renderer.upload_edit(&original, None);
+        let buffers = |renderer: &super::RouteRenderer| {
+            let id = renderer.gpu_assets[key].parts[0].submeshes[0];
+            let uploaded = &renderer.gpu_meshes[id];
+            (
+                uploaded.vertex_buffer.clone(),
+                uploaded.index_buffer.clone(),
+            )
+        };
+        let first = buffers(&renderer);
+        mesh.submeshes[0].vertices[1].position.x = 2.;
+        let moved = preview(&mesh);
+        renderer.upload_edit(&moved, Some(&original));
+        assert_eq!(first, buffers(&renderer));
+        assert_eq!(renderer.gpu_assets[key].bounds.max.x, 2.);
+        mesh.submeshes[0].material.color = [0, 100, 255, 255];
+        let recoloured = preview(&mesh);
+        renderer.upload_edit(&recoloured, Some(&moved));
+        let second = buffers(&renderer);
+        assert_ne!(first, second);
+        mesh.submeshes[0].faces[0].indices.reverse();
+        let reversed = preview(&mesh);
+        renderer.upload_edit(&reversed, Some(&recoloured));
+        assert_ne!(second, buffers(&renderer));
+        assert_eq!(renderer.gpu_meshes.len(), initial + 1);
+        renderer.retire(std::slice::from_ref(key));
+        assert_eq!(renderer.gpu_meshes.len(), initial);
+        assert!(!renderer.gpu_assets.contains_key(key));
+        Ok(())
+    }
 
     #[test]
     fn pooled_batches_preserve_draw_and_transparency_order_between_frames() {

@@ -47,7 +47,7 @@
 //! # Limitations
 //!
 //! * Only the documented active keys of `[Include]` and `[Object]` are parsed
-//!   into structured fields. Directions, damping, `Axles`, `TextureOverride`,
+//!   into structured fields. Damping, `Axles`, `TextureOverride`,
 //!   obsolete `Scale*`/`*Script`/`*RPN` keys and unknown keys remain available
 //!   through the raw text and through generic [`AnimatedDocument::set_object_value`]
 //!   patches; they are not interpreted here.
@@ -273,6 +273,12 @@ pub struct ObjectBlock {
     pub states: Vec<String>,
     /// Parsed non-negative `RefreshRate` in seconds; defaults to `0.0`.
     pub refresh_rate: f64,
+    /// Translation directions for the X/Y/Z functions in object space.
+    pub translation_axes: [[f64; 3]; 3],
+    /// Rotation axes, in X/Y/Z evaluation order.
+    pub rotation_axes: [[f64; 3]; 3],
+    /// UV shift directions for the X/Y functions.
+    pub texture_axes: [[f64; 2]; 2],
     /// Parsed `StateFunction`.
     pub state_function: Option<FunctionExpr>,
     /// Source text of `StateFunction`.
@@ -1213,6 +1219,9 @@ fn parse_object(lines: &[RawLine], span: SectionSpan, source_path: &Path) -> Res
         position: [0.0; 3],
         states: Vec::new(),
         refresh_rate: 0.0,
+        translation_axes: [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]],
+        rotation_axes: [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]],
+        texture_axes: [[1., 0.], [0., 1.]],
         state_function: None,
         state_function_source: None,
         translate_x_function: None,
@@ -1277,8 +1286,31 @@ fn parse_object(lines: &[RawLine], span: SectionSpan, source_path: &Path) -> Res
                 )
             })?;
             block.set_function(function_key, value.to_owned(), expression);
+        } else if key.to_ascii_lowercase().ends_with("direction") {
+            // Legacy directions were previously raw, so retain malformed lines
+            // and fall back to the last valid axis instead of rejecting a file.
+            let axis = match key.to_ascii_lowercase().as_str() {
+                "translatexdirection" => &mut block.translation_axes[0][..],
+                "translateydirection" => &mut block.translation_axes[1][..],
+                "translatezdirection" => &mut block.translation_axes[2][..],
+                "rotatexdirection" => &mut block.rotation_axes[0][..],
+                "rotateydirection" => &mut block.rotation_axes[1][..],
+                "rotatezdirection" => &mut block.rotation_axes[2][..],
+                "textureshiftxdirection" => &mut block.texture_axes[0][..],
+                "textureshiftydirection" => &mut block.texture_axes[1][..],
+                _ => continue,
+            };
+            if let Ok(numbers) = value
+                .split(',')
+                .map(|n| n.trim().parse::<f64>())
+                .collect::<std::result::Result<Vec<_>, _>>()
+            {
+                if numbers.len() == axis.len() && numbers.iter().all(|x| x.is_finite()) {
+                    axis.copy_from_slice(&numbers);
+                }
+            }
         }
-        // Every other key (directions, damping, RPN/Script, Axles,
+        // Every other key (damping, RPN/Script, Axles,
         // TextureOverride, unknown) is preserved raw and not validated.
     }
     Ok(block)

@@ -144,7 +144,8 @@ fn thumbnail(img: &image::RgbaImage) -> Result<String> {
 }
 
 impl EditorApp {
-    fn require_idle(&self) -> Result<()> {
+    pub(super) fn require_idle(&self) -> Result<()> {
+        ensure!(self.local.is_none(), "finish local asset editing first");
         ensure!(
             !self.studio.table.pending_service(),
             "apply or discard the pending train service first"
@@ -197,7 +198,7 @@ impl EditorApp {
             })
         });
         json!({
-            "route":route,"selection":self.selection(),"track_pos":self.track_pos,"rail":self.track_rail,
+            "local_asset":self.local.as_ref().map(|e|e.status()),"last_asset_reload":self.reload_notice,"route":route,"selection":self.selection(),"track_pos":self.track_pos,"rail":self.track_rail,
             "fps":self.fps, "route_load_ms":self.route_load_ms,"scene_build_ms":self.scene_build_ms, "camera":pose,"mode":format!("{:?}",self.mode),"time_seconds":self.studio.time,"playing":self.studio.play,
             "draw_distance_m":self.settings.draw_distance_m,
             "last_frame":{"draw_calls":self.last_stats.draw_calls,"visible_instances":self.last_stats.visible_instances,
@@ -468,13 +469,17 @@ impl EditorApp {
             .wgpu_state
             .device
             .push_error_scope(wgpu::ErrorFilter::Validation);
-        self.renderer.extras.clear();
-        self.renderer.hidden.clear();
-        self.scene_extras(
-            egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w as f32, h as f32)),
-            pose,
-            usize::MAX,
-        );
+        if self.local.is_some() {
+            self.local_extras();
+        } else {
+            self.renderer.extras.clear();
+            self.renderer.hidden.clear();
+            self.scene_extras(
+                egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w as f32, h as f32)),
+                pose,
+                usize::MAX,
+            );
+        }
         let route = self.route.as_ref().context("route")?;
         self.renderer.ensure_target(w, h);
         self.renderer.upload_all(&route.library);
@@ -483,7 +488,7 @@ impl EditorApp {
             library: &route.library,
             pose: &pose,
             settings: &self.settings,
-            selected_entity: self.selected,
+            selected_entity: self.selected.filter(|_| self.local.is_none()),
         });
         let rgba = self.renderer.read_target_rgba().map_err(anyhow::Error::msg);
         let err = pollster::block_on(scope.pop()).map(|e| e.to_string());
@@ -506,7 +511,27 @@ impl EditorApp {
     }
     pub(super) fn operation(&mut self, name: &str, a: &Value) -> Result<Value> {
         self.poll_stream();
+        if self.local.is_some() {
+            ensure!(
+                !matches!(
+                    name,
+                    "teleport_camera"
+                        | "set_camera"
+                        | "configure_workspace"
+                        | "pick_viewport"
+                        | "jump_to_source"
+                        | "clear_selection"
+                        | "set_playback"
+                        | "configure_view"
+                        | "animation_bench"
+                        | "preview_signal"
+                ),
+                "finish local editing first"
+            );
+        }
         match name {
+            "inspect_asset_mesh" => self.inspect_asset_mesh(a),
+            "asset_reload" => Ok(self.reload_notice.clone()),
             "get_editor_status" => Ok(self.status()),
             "get_route_settings" => self.route_settings(),
             "edit_route_settings" => self.edit_settings(a),
@@ -654,10 +679,23 @@ impl EditorApp {
             )
                 .into())
             }
+            ("welcome", []) => {
+                let route = self
+                    .route
+                    .as_ref()
+                    .map(|r| r.scene.route_path.display().to_string())
+                    .unwrap_or_else(|| tr(self.locale, "No route open", "尚未開啟路線").to_owned());
+                let bridge = self.bridge.as_ref().map_or_else(
+                    || tr(self.locale, "Off", "關閉").to_owned(),
+                    |b| format!("127.0.0.1:{}", b.port),
+                );
+                return Ok(format!("openBVE Studio   |   {}   |   MCP {bridge}\n{route}\n{:.3} km   {} {}\n\n  studio help     studio status     studio station SHT     studio tp 27000\n  {}\n",tr(self.locale,"Live editor","即時編輯器"),self.track_pos/1000.,tr(self.locale,"Rail","軌道"),self.track_rail,tr(self.locale,"Use studio before editor commands. Other input goes to your shell.","編輯器指令請加上 studio 前綴，其他輸入由系統殼層執行。")));
+            }
             ("status", []) => self.status(),
             ("open", _) => self.operation("open_route", &json!({"path":tail}))?,
             ("reload" | "undo" | "redo", []) => self.operation(cmd, &json!({}))?,
             ("tp", [m] | [m, _]) => {
+                self.require_idle()?;
                 self.teleport(
                     TrackPos(m.parse()?),
                     RailIndex(words.get(1).map(|s| s.parse()).transpose()?.unwrap_or(0)),

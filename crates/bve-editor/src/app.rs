@@ -91,6 +91,7 @@ mod alignment;
 mod captures;
 mod commands;
 mod console;
+mod local;
 #[path = "mcp.rs"]
 pub mod mcp;
 mod objects;
@@ -148,6 +149,9 @@ impl PanelCache {
 
 /// Main editor application state.
 pub struct EditorApp {
+    local: Option<Box<local::Editor>>,
+    edit_asset: Option<PathBuf>,
+    reload_notice: serde_json::Value,
     panels: PanelCache,
     console: console::StudioConsole,
     bridge: Option<mcp::Bridge>,
@@ -213,11 +217,22 @@ impl EditorApp {
         wgpu_state: eframe::egui_wgpu::RenderState,
         initial_route: Option<PathBuf>,
     ) -> Self {
-        install_cjk(&cc.egui_ctx);
-        Locale::default().select(&cc.egui_ctx);
+        let has_cjk = install_cjk(&cc.egui_ctx);
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
         let mut app = Self::with_renderer(wgpu_state);
         app.restore_prefs(&cc.egui_ctx);
+        if !has_cjk && app.locale != Locale::En {
+            // Minimal Linux desktops may only ship Latin fonts. Keep the
+            // controls readable without changing the saved language on disk.
+            app.locale = Locale::En;
+            app.studio.prefs.english = true;
+            app.locale.select(&cc.egui_ctx);
+            logging::record(
+                Level::Warn,
+                "fonts",
+                "No supported CJK font found. Using English. Install Noto Sans CJK to display Chinese.",
+            );
+        }
         if let Some(route) = initial_route {
             if let Err(error) = app.load_route(&route, false) {
                 app.last_error = Some(format!("{error:#}"));
@@ -242,6 +257,9 @@ impl EditorApp {
         let error = pollster::block_on(scope.pop()).map(|e| e.to_string());
         logging::validation(error.as_deref());
         Self {
+            local: None,
+            edit_asset: None,
+            reload_notice: serde_json::json!({"revision":0}),
             panels: Default::default(),
             console: Default::default(),
             bridge: None,
@@ -850,7 +868,10 @@ impl EditorApp {
         }
 
         // F frames the selected entity (or marker) and switches to Orbit.
-        if !wants_keyboard && ui.input(|input| input.key_pressed(egui::Key::F)) {
+        if self.local.is_none()
+            && !wants_keyboard
+            && ui.input(|input| input.key_pressed(egui::Key::F))
+        {
             if let Some(selected) = self.selected {
                 self.frame_entity(selected);
                 ui.ctx().request_repaint();
@@ -1363,6 +1384,11 @@ impl EditorApp {
             .show(ui, |ui| {
                 ui.add_space(4.0);
                 ui.heading(lang.tr("Inspector"));
+                let can_edit = self.selected.and_then(|id|self.route.as_ref()?.scene.entity(id))
+                    .and_then(|e|e.asset.as_ref()?.key.as_ref()).is_some();
+                if can_edit && ui.button(tr(lang,"Enter mesh editing (Tab)","進入網格編輯 (Tab)")).on_hover_text(tr(lang,"Edit the source mesh or animated assembly in place. Tab returns to the route.","直接編輯網格或動畫組件，再按 Tab 返回路線。")).clicked(){
+                    self.edit_asset=self.selected.and_then(|id|self.route.as_ref()?.scene.entity(id)?.asset.as_ref()?.key.as_ref()).map(|key|key.path().to_owned());
+                }
                 self.log_inspector(ui);
                 self.block_inspector(ui);
                 let key=self.route.as_ref().and_then(|r| {
@@ -1415,7 +1441,9 @@ impl EditorApp {
     fn draw_viewport(&mut self, ui: &mut egui::Ui) {
         let lang = Locale::current(ui);
         let ppp = ui.ctx().pixels_per_point();
-        self.guide(ui);
+        if self.local.is_none() {
+            self.guide(ui);
+        }
         let viewport_rect = ui.available_rect_before_wrap();
         let response = ui.allocate_rect(viewport_rect, egui::Sense::click_and_drag());
         let rect = response.rect;
@@ -1482,6 +1510,10 @@ impl EditorApp {
             return;
         };
         self.cached_pose = Some(pose_before);
+        if self.local.is_some() {
+            self.draw_local_scene(ui, &response, rect, pose_before);
+            return;
+        }
         self.studio.cursor = response.hover_pos().and_then(|pt| {
             let r = self.route.as_ref()?;
             let ray = pose_before.pixel_ray(
@@ -1619,6 +1651,8 @@ impl EditorApp {
         let ctx = ui.ctx().clone();
         self.update_fps();
         self.process_bridge();
+        #[cfg(not(test))]
+        self.poll_terminal(&ctx);
         if console::terminal_key(&ctx) {
             self.open_terminal();
         }
@@ -1626,6 +1660,31 @@ impl EditorApp {
         self.mode_before_ui = self.mode;
         self.poll_stream();
         self.upload_pending();
+
+        if self.local.is_none() {
+            if let Some(path) = self.edit_asset.take() {
+                self.open_local(Some(path));
+            } else if !ctx.text_edit_focused()
+                && !self.browser.open
+                && self.selected.is_some()
+                && ctx.input_mut(|i| {
+                    local::consume_shortcut(i, egui::Modifiers::NONE, egui::Key::Tab)
+                })
+            {
+                self.open_local(None);
+            }
+        }
+        if self.local.is_some() {
+            self.local_ui(ui);
+            // Pointer and keyboard events request immediate frames. Idle
+            // local views need only service the bridge and stream progress.
+            if self.streaming || ctx.input(|i| i.pointer.any_down()) || self.local.is_none() {
+                ctx.request_repaint();
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(50));
+            }
+            return;
+        }
 
         // Accept drag-and-dropped route files.
         let mut pending_drop: Option<PathBuf> = None;

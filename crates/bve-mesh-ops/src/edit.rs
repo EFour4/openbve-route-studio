@@ -133,6 +133,24 @@ impl Selection {
         Self::default()
     }
 
+    /// Checks explicit builder membership without expanding its faces.
+    #[must_use]
+    pub fn contains_submesh(&self, index: usize) -> bool {
+        self.submeshes.contains(&index)
+    }
+
+    /// Checks explicit face membership during incremental box selection.
+    #[must_use]
+    pub fn contains_face(&self, id: FaceId) -> bool {
+        self.faces.contains(&id)
+    }
+
+    /// Checks explicit vertex membership during incremental box selection.
+    #[must_use]
+    pub fn contains_vertex(&self, id: VertexId) -> bool {
+        self.vertices.contains(&id)
+    }
+
     /// Selects every submesh, face, and vertex currently present in `mesh`.
     ///
     /// An empty mesh produces an empty selection. Because resolution is

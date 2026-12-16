@@ -12,15 +12,18 @@ fn screen() -> egui::Rect {
 }
 
 fn capture(renderer: &RouteRenderer, name: &str) -> Result<()> {
+    capture_named(renderer, &format!("m4_2_1-{name}"))
+}
+fn capture_named(renderer: &RouteRenderer, name: &str) -> Result<()> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../docs")
-        .join(format!("m4_2_1-{name}.png"));
+        .join(format!("{name}.png"));
     let data = renderer.read_target_rgba().map_err(anyhow::Error::msg)?;
     image::save_buffer(path, &data, SIZE[0], SIZE[1], image::ColorType::Rgba8)?;
     Ok(())
 }
 
-fn draw_ui(
+pub(super) fn draw_ui(
     output: &RouteRenderer,
     app: &mut EditorApp,
     ctx: &egui::Context,
@@ -29,6 +32,16 @@ fn draw_ui(
     let out = ctx.run_ui(
         egui::RawInput {
             screen_rect: Some(screen()),
+            modifiers: events
+                .iter()
+                .find_map(|event| {
+                    if let egui::Event::Key { modifiers, .. } = event {
+                        Some(*modifiers)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_default(),
             events,
             ..Default::default()
         },
@@ -181,21 +194,14 @@ fn timetable(
     Ok(())
 }
 
-#[test]
-#[ignore = "requires local route packs and a GPU"]
-fn capture_real() -> Result<()> {
-    let logs = tempfile::tempdir()?;
-    logging::init(Some(logs.path().join("capture.log")), Level::Info)?;
-    let gpu = headless::create_gpu_context()?;
-    println!("{}", gpu.adapter_summary);
-    let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+pub(super) fn setup_ui(gpu: &headless::GpuContext) -> (RouteRenderer, EditorApp, egui::Context) {
     let format = wgpu::TextureFormat::Rgba8Unorm;
     let painter = egui_wgpu::Renderer::new(&gpu.device, format, Default::default());
     let state = egui_wgpu::RenderState {
-        adapter: gpu.adapter,
+        adapter: gpu.adapter.clone(),
         available_adapters: vec![],
         device: gpu.device.clone(),
-        queue: gpu.queue,
+        queue: gpu.queue.clone(),
         target_format: format,
         renderer: Arc::new(egui::epaint::mutex::RwLock::new(painter)),
         surface_config: egui_wgpu::SurfaceConfig::HIGH_THROUGHPUT,
@@ -206,12 +212,24 @@ fn capture_real() -> Result<()> {
     studio::typography(&ctx, 1.);
     let mut output = RouteRenderer::new(&state.device, &state.queue);
     output.ensure_target(SIZE[0], SIZE[1]);
-    let raw_ctx = egui::Context::default();
     let mut app = EditorApp::with_renderer(state);
     app.studio.rate = 1.;
     app.studio.distance = 5.;
     app.locale = Locale::ZhHantHk;
     app.locale.select(&ctx);
+    (output, app, ctx)
+}
+
+#[test]
+#[ignore = "requires local route packs and a GPU"]
+fn capture_real() -> Result<()> {
+    let logs = tempfile::tempdir()?;
+    logging::init(Some(logs.path().join("capture.log")), Level::Info)?;
+    let gpu = headless::create_gpu_context()?;
+    println!("{}", gpu.adapter_summary);
+    let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let (output, mut app, ctx) = setup_ui(&gpu);
+    let raw_ctx = egui::Context::default();
     for var in ["BVE_EAST", "BVE_TML", "BVE_KW", "BVE_CBTC"] {
         let Some(path) = std::env::var_os(var) else {
             continue;
@@ -415,5 +433,162 @@ fn capture_real() -> Result<()> {
         }
     }
     ensure!(pollster::block_on(scope.pop()).is_none());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires GPU and BVE_EAST pointing at East Rail ver2022 R"]
+fn capture_m5() -> Result<()> {
+    let path = std::env::var_os("BVE_EAST").context("Set BVE_EAST to the East Rail route CSV")?;
+    let logs = tempfile::tempdir()?;
+    logging::init(Some(logs.path().join("capture-m5.log")), Level::Info)?;
+    let gpu = headless::create_gpu_context()?;
+    println!("{}", gpu.adapter_summary);
+    let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let (output, mut app, ctx) = setup_ui(&gpu);
+    let start = Instant::now();
+    app.load_route(Path::new(&path), false)?;
+    app.workspace(0);
+    while app.streaming {
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        app.poll_stream();
+        app.upload_pending();
+        ensure!(start.elapsed().as_secs() < 120, "stream timeout");
+    }
+    app.renderer
+        .upload_all(&app.route.as_ref().context("route")?.library);
+    app.track_pos = 27000.;
+    app.mode = CameraMode::TrackFollow;
+    for animated in [false, true] {
+        let name = if animated {
+            "P3_9SHT.animated"
+        } else {
+            "sht_name1.b3d"
+        };
+        let r = app.route.as_ref().context("route")?;
+        let placement = r
+            .scene
+            .placements
+            .iter()
+            .find(|p| {
+                p.asset
+                    .path()
+                    .file_name()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(name))
+            })
+            .context(name)?;
+        let source = placement.asset.path().to_owned();
+        let original = std::fs::read(&source)?;
+        let world = placement.world;
+        app.selected = Some(placement.entity);
+        app.open_local(None);
+        ensure!(app.local.is_some(), "open {name}: {:?}", app.last_error);
+        let (target, yaw, pitch, distance) = if animated {
+            (DVec3::new(-3.6, 4.12, 0.), 2.88, -0.12, 1.36)
+        } else {
+            let rot = DMat4::from_rotation_y((-70_f64).to_radians());
+            (
+                rot.transform_point3(DVec3::new(0., 1.1, 2.5)) + DVec3::new(-1.5, 1., 0.),
+                2.24,
+                0.13,
+                2.92,
+            )
+        };
+        let forward = world.z_axis.truncate();
+        app.orbit = OrbitState {
+            target: world.transform_point3(target),
+            yaw: yaw + forward.x.atan2(forward.z),
+            pitch,
+            distance,
+        };
+        app.cached_pose = app.current_pose();
+        for _ in 0..5 {
+            draw_ui(&output, &mut app, &ctx, vec![])?;
+        }
+        if animated {
+            for part in ["P3C3.csv", "#2", "0.0"] {
+                let labels = draw_ui(&output, &mut app, &ctx, vec![])?;
+                let point = labels
+                    .iter()
+                    .find(|(s, _)| {
+                        if part.starts_with('#') || part == "0.0" {
+                            s == part
+                        } else {
+                            s.contains(part)
+                        }
+                    })
+                    .with_context(|| format!("missing {part}: {labels:?}"))?
+                    .1;
+                for pressed in [true, false] {
+                    draw_ui(
+                        &output,
+                        &mut app,
+                        &ctx,
+                        vec![
+                            egui::Event::PointerMoved(point),
+                            egui::Event::PointerButton {
+                                pos: point,
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: egui::Modifiers::NONE,
+                            },
+                        ],
+                    )?;
+                }
+                if part == "0.0" {
+                    // 10:23:04 gives timetable page two, also visible on the PIDS clock.
+                    draw_ui(
+                        &output,
+                        &mut app,
+                        &ctx,
+                        vec![egui::Event::Text("37384".into())],
+                    )?;
+                    draw_ui(
+                        &output,
+                        &mut app,
+                        &ctx,
+                        vec![egui::Event::Key {
+                            key: egui::Key::Enter,
+                            physical_key: Some(egui::Key::Enter),
+                            pressed: true,
+                            repeat: false,
+                            modifiers: egui::Modifiers::NONE,
+                        }],
+                    )?;
+                }
+                draw_ui(&output, &mut app, &ctx, vec![egui::Event::PointerGone])?;
+            }
+            let status = app.inspect_asset_mesh(&serde_json::json!({}))?;
+            ensure!(
+                status["selected"] == 2 && status["preview_state"] == 2 && status["time"] == 37384.,
+                "state selection or clock failed: {:?}",
+                status["time"]
+            );
+        }
+        for _ in 0..8 {
+            draw_ui(&output, &mut app, &ctx, vec![])?;
+        }
+        ensure!(
+            app.last_stats.checker_draws == 0,
+            "{name} fallback material"
+        );
+        capture_named(
+            &output,
+            if animated {
+                "m5-animated-formula-editor"
+            } else {
+                "m5-tab-mesh-uv-editor"
+            },
+        )?;
+        println!(
+            "{name} · {} draws · {} checker",
+            app.last_stats.draw_calls, app.last_stats.checker_draws
+        );
+        app.leave_local();
+        ensure!(std::fs::read(&source)? == original, "source was modified");
+    }
+    if let Some(err) = pollster::block_on(scope.pop()) {
+        anyhow::bail!("GPU validation: {err}");
+    }
     Ok(())
 }

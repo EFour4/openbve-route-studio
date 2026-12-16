@@ -12,7 +12,7 @@ use std::process::ExitCode;
 use anyhow::{anyhow, Context as _};
 
 const USAGE: &str = "\
-openBVE 3D Route & Asset Studio — Milestone 4 route editor
+openBVE 3D Route & Asset Studio — Milestone 5 route and asset editor
 
 USAGE:
   bve-editor [--route <route.csv>]
@@ -45,6 +45,8 @@ Viewport controls:
                 Shift adjusts speed (5 m/s .. 500 m/s).
   Orbit:        Alt+Left drag (or F frame selected) to orbit/frame the picked
                 object or marker; wheel zooms.
+  Asset:        Tab on a mesh or animation opens its local editor. Tab returns.
+  Terminal:     F12 or Ctrl+backtick opens a separate system terminal.
   Picking:      Left-click in the 3D viewport to pick a placed instance or marker.
   View:         Toolbar layer toggles, procedural rail overlay, grid, and the
                 full-route alignment overlay.
@@ -62,7 +64,12 @@ fn main() -> ExitCode {
 }
 
 fn run() -> anyhow::Result<ExitCode> {
-    let mut args = std::env::args().skip(1);
+    let mut args = std::env::args().skip(1).peekable();
+    if args.peek().is_some_and(|a| a == "--studio") {
+        args.next();
+        println!("{}", bve_editor::app::mcp::studio_command(args.collect())?);
+        return Ok(ExitCode::SUCCESS);
+    }
     let mut route: Option<PathBuf> = None;
     let mut logfile = None;
     let mut level = Level::Info;

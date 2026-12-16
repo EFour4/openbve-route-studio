@@ -676,6 +676,19 @@ impl EditorApp {
                                     .show(ui, |ui| {
                                         for e in items {
                                             let key = AssetKey::new(&e.resolved_path);
+                                            if ui
+                                                .small_button(tr(
+                                                    lang,
+                                                    "Enter mesh editing (Tab)",
+                                                    "進入網格編輯 (Tab)",
+                                                ))
+                                                .on_hover_text(
+                                                    e.resolved_path.display().to_string(),
+                                                )
+                                                .clicked()
+                                            {
+                                                self.edit_asset = Some(e.resolved_path.clone());
+                                            }
                                             let stats = r.library.stats(&key).map_or_else(
                                                 || lang.tr("Load on placement").to_string(),
                                                 |s| format!("{} V  {} △", s.vertices, s.triangles),

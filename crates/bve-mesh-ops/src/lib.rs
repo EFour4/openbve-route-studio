@@ -13,6 +13,8 @@
 pub mod edit;
 pub mod error;
 pub mod loft;
+mod subdivision;
+pub use subdivision::subdivide_z;
 
 pub use edit::{
     create_box, create_cylinder, create_plane, face_normal, flip_faces, offset_uv, project_box_uv,
