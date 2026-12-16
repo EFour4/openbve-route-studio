@@ -1,0 +1,20 @@
+[package]
+name = "bve-mesh-ops"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "In-editor mesh editing primitives and track-spline lofting for openBVE assets"
+
+[dependencies]
+bve-core = { path = "../bve-core" }
+bve-formats = { path = "../bve-formats" }
+glam.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

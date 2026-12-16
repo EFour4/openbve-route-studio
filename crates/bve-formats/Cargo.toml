@@ -1,0 +1,21 @@
+[package]
+name = "bve-formats"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Readers and structured writers for openBVE MeshBuilder CSV/B3D, Wavefront OBJ/MTL, animated objects, and colour-key textures"
+
+[dependencies]
+bve-core = { path = "../bve-core" }
+glam.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+encoding_rs.workspace = true
+image.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
