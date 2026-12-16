@@ -424,7 +424,16 @@ struct DrawRecord {
 // ---------------------------------------------------------------------------
 
 /// Main offscreen route renderer.
+pub(crate) struct Extra {
+    pub key: Option<AssetKey>,
+    pub world: DMat4,
+    pub uv: [f64; 2],
+    pub tint: [f32; 4],
+}
+/// GPU route renderer and per-frame preview geometry.
 pub struct RouteRenderer {
+    pub(crate) extras: Vec<Extra>,
+    pub(crate) hidden: std::collections::HashSet<usize>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     shader: wgpu::ShaderModule,
@@ -657,6 +666,8 @@ impl RouteRenderer {
             failed_textures: HashMap::new(),
             gpu_meshes: Vec::new(),
             gpu_assets: HashMap::new(),
+            extras: vec![],
+            hidden: Default::default(),
             procedural_mesh_ids: HashMap::new(),
             uploaded_assets: HashSet::new(),
             uploaded_texture_keys: HashSet::new(),
@@ -1079,6 +1090,9 @@ impl RouteRenderer {
 
         // --- Asset placements -------------------------------------------------
         for placement in &input.scene.placements {
+            if self.hidden.contains(&placement.entity) {
+                continue;
+            }
             let Some(entity) = input.scene.entities.get(placement.entity) else {
                 continue;
             };
@@ -1151,6 +1165,61 @@ impl RouteRenderer {
             }
         }
 
+        for extra in &self.extras {
+            let layer = opaque.entry(DrawLayer::Object).or_default();
+            if let Some(key) = &extra.key {
+                let Some(gpu) = self.gpu_assets.get(key) else {
+                    continue;
+                };
+                if let Some(asset) = input.library.get(key) {
+                    if !cull_visible(
+                        &asset.local_bounds().transformed(extra.world),
+                        input.pose,
+                        &frustum,
+                        &cull_settings,
+                        &mut stats,
+                    ) {
+                        continue;
+                    }
+                }
+                for part in &gpu.parts {
+                    let mut instance = InstanceRaw::from_world(
+                        extra.world * part.local,
+                        input.pose.position,
+                        extra.tint,
+                    );
+                    instance.uv_bias[0] = (part.uv_shift[0] + extra.uv[0]) as f32;
+                    instance.uv_bias[1] = (part.uv_shift[1] + extra.uv[1]) as f32;
+                    for &id in &part.submeshes {
+                        for range in &self.gpu_meshes[id].ranges {
+                            let mut pipeline = range.pipeline;
+                            if extra.tint[3] < 1. {
+                                pipeline.class = PipelineClass::AlphaBlend;
+                            }
+                            push_instance(layer, &mut alpha, &mut additive, id, pipeline, instance);
+                        }
+                    }
+                }
+            } else if let Some(&id) = self.procedural_mesh_ids.get(&ProceduralMeshKind::UnitBox) {
+                let tint = extra.tint;
+                let pipeline = PipelineKey::new(
+                    if tint[3] < 1. {
+                        PipelineClass::AlphaBlend
+                    } else {
+                        PipelineClass::Opaque
+                    },
+                    FaceMode::Double,
+                );
+                push_instance(
+                    layer,
+                    &mut alpha,
+                    &mut additive,
+                    id,
+                    pipeline,
+                    InstanceRaw::from_world(extra.world, input.pose.position, tint),
+                );
+            }
+        }
         // --- Procedural markers and rail fallbacks ---------------------------
         for entity in &input.scene.entities {
             if !input.settings.visibility.layers.is_visible(entity.layer) {
@@ -1976,7 +2045,13 @@ fn append_batch_iter<I>(
         let (index_start, index_count) = if mesh.procedural {
             (0, mesh.full_index_count)
         } else {
-            match mesh.ranges.iter().find(|range| range.pipeline == pipeline) {
+            // Each GPU mesh has one material and one range per face mode.
+            // Ghosts override the blend class, keeping the original index spans.
+            match mesh
+                .ranges
+                .iter()
+                .find(|range| range.pipeline.face == pipeline.face)
+            {
                 Some(range) => (range.start, range.count),
                 None => continue,
             }

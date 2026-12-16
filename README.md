@@ -15,7 +15,8 @@ Milestones 1–4 cover lossless parsing, assets, 3D inspection and [interactive 
 | M3.2.1–3.2.2 | Curved platform attachments, wall and dike lifetimes, filler geometry and trackbed depth | Complete |
 | M3.2.3 | Legacy CSV defaults, VB6 numbers, recoverable indexing and Inspector diagnostics | Complete |
 | M4 | Track/beacon/signal gizmos, bitfield inspector, section/link visualisation, undo/redo | Ready for review |
-| M5 | `Tab` local asset edit mode, mesh/UV/normal/colour-key tools, `.animated` and lofting UI | Not started |
+| M4.1 | Authoring workspaces, route protection, playback, alignment, imports, splines and traffic | In review with limitations below |
+| M5 | `Tab` local asset edit mode, mesh/UV/normal/colour-key tools and animated file editing | Not started |
 
 ## Workspace layout
 
@@ -706,10 +707,10 @@ toolbar and Outliner show `*`, file ID and filename for each modified CST.
 
 | Action | Control |
 | --- | --- |
-| Move, rotate, slide along the rail | **W**, **E**, **T** with a selection. Drag a coloured axis or ring. Hold the right mouse button to use Free-Fly movement keys while selected. |
+| Move, rotate, slide along the rail | **W**, **E**, **G** with a selection. Drag a coloured axis or ring. Hold the right mouse button to use Free-Fly movement keys while selected. |
 | Orientation and snapping | **Track chord / 軌道弦線** or **Local / 物件本地**. **Snap** offers 0.01, 0.1, 0.5 or 1 m and 1°, 5° or 15°. Slide follows the selected rail. |
 | Alignment | Enable **Track handles / 線形控制點**. Select a red radius, green grade, blue ground height or gold secondary rail diamond. Use the Inspector for cant, exact numbers and rail offsets. |
-| Place an object | Open **Asset palette / 物件庫面板**, search by ID or path, choose a declaration and click a rail. **Mesh stats** loads an unused asset on demand. |
+| Place an object | Open **Asset palette / 物件庫面板**, search by ID or path, choose a declaration and click a rail. Selecting a declaration opens its turntable preview. |
 | Place a beacon | Choose **+ Beacon / ＋應答器** and click a rail for its mileage. Native beacons are relative to rail 0. |
 | Duplicate and remove | **Ctrl+D** duplicates a FreeObj at the same position. Move the selected copy. **Delete** removes a FreeObj or beacon. **Esc** cancels placement or a drag. |
 | Inspect signalling | **Section colors / 閉塞區間分色** highlights blocks. The signals layer shows links to gates. Select a beacon for its target. Edit a section's semicolon-separated aspects or use **Live signal aspect / 信號燈號即時預覽** on a section or SigF. |
@@ -723,10 +724,12 @@ external changes and encoding errors, keep the first sibling `.bak` by default,
 and replace each file via a temporary file in its own directory. Replacement
 is atomic per file. A disk failure partway through a multi-file save can leave
 the remaining files dirty. A copy exports the root and loaded includes into a
-**new folder** you name, preserving relative paths and the original dirty state.
+**new folder** you name, preserving relative paths. By default the editor opens
+the saved package with a fresh history. Clear **Switch active route to saved copy**
+to stay on the original with its unsaved changes.
 Includes outside the route folder require separate handling. Object and sound
 libraries stay in their existing locations. The two local UserData trees on F:
-are protected from in-place saves.
+are protected by default. See the M4.1 save controls below.
 
 Patches retain original encodings, comments and untouched tokens such as
 `0.9`. Relocation emits a self-contained Track command in the root file.
@@ -772,6 +775,110 @@ the 42 km timing fixture, sparse rail selection, multi-file save and undo,
 and red → green → red GPU readback. The timing measures integration alone.
 The fixture includes a 300 m curve, a 30‰ grade and rail 10002. The full
 workspace suite also checks bit 31, schema packing and sparse-rail lofting.
+
+## Milestone 4.1 — Route authoring workspaces
+
+Use Rust 1.96 or newer for the pinned Polysmelt importer. The workspace builds
+with one version each of eframe and egui (0.35.0), wgpu (29.0.4 via eframe) and
+glam (0.34.3). The UI opens in 繁體中文 unless the saved language is English.
+
+[Layout](docs/m4_1-blender-shell.png) · [Preferences](docs/m4_1-preferences.png) ·
+[Import and turntable](docs/m4_1-asset-importer.png) · [Timetable and AI traffic](docs/m4_1-timetable-ai-trains.png)
+
+### Navigation, playback and saving
+
+- **T** toggles the left shelf. **W / E / G** select translation, rotation
+  and rail slide. The top tabs switch between 路線佈局, 線形與換軌, 信號與應答器,
+  時間表與 AI 列車, 連續樣條 and 物件與轉檔. The viewport header contains the
+  camera, station jumps and overlays.
+- **Ctrl+,** opens 偏好設定. Search the seven categories and choose **Apply &
+  save preferences**. On Windows the file is `%APPDATA%/openBVE Studio/preferences.json`.
+  **Save & Load** controls the UserData lock, first backup and copy switching.
+- **Ctrl+S** opens a review of changed route lines and newly referenced traffic
+  XML. **Unlock & Overwrite with .bak** authorises one direct save with backup.
+  The saved preference stays locked. **Save a copy…** opens a destination picker.
+  Use an unused package name. The active copy can reuse the original Object
+  root and neighbouring Train library. Libraries are not duplicated.
+- **Space** or **Play** advances the clock at 0.25×, 1×, 2×, 5×, 10× or 30×.
+  The initial clock uses the first station's arrival or departure, falling back
+  to 18:27:08. Drag or type the time and adjust distance, speed, doors and
+  section in the footer. The turntable shares this clock. Dynamic layers cache
+  their state, local transform and UV shift between refreshes. The signal
+  inspector can override traffic-driven aspects.
+
+### Alignment and placement
+
+- Click a rail to edit its containing block. Edit the range in metres for a
+  longer run. The end is the first restored block. Radius, cant, pitch and
+  ground height affect the common alignment. Drag the red or green handle for
+  curve or grade. **在此軌道試乘** selects the rail for Track-Follow. Play with
+  a nonzero cruise speed to advance the cab.
+- **Player path crossover** uses two opposite circular arcs over an even
+  number of blocks. It requires a straight, level alignment and a parallel target
+  that remains active with constant offsets to the end. The wizard resamples
+  other rails at the joints, swaps the target and player paths, and compensates
+  downstream FreeObj mileage for the shorter longitudinal projection. The
+  transition consumes arc length. Exact fixed-mileage preservation of every
+  scenery type, nonparallel turnouts and curved approaches remain unsupported.
+  Review the result before saving. **Ctrl+Z** reverses the route changes together.
+- **物件庫面板** groups declarations by path and allows registration from the
+  Object library. Drag the preview to orbit and scroll to zoom. In the viewport,
+  rotate the ghost by wheel or **[ / ]**, offset it with **Shift+drag**, then
+  click repeatedly to stamp. **Esc** ends placement.
+- **File → Import / Convert 3D Object** reads static DirectX X, glTF/GLB,
+  FBX, OBJ/MTL, USD, OMSI O3D v1–3 and native CSV/B3D. Select metres, centimetres
+  or millimetres, check orientation in the turntable, then export to a new pack
+  as B3D, CSV or text X. Enable registration to start placing. For complex FBX,
+  USD or Blend input, configure Blender in **File Paths** and enable the CLI
+  bridge. It runs in the background with auto-execution disabled.
+  Conversion flattens rest geometry and base-colour textures. Rigs, animation
+  tracks and full PBR materials do not round-trip. Encrypted O3D is rejected.
+  The [OMSI format reference](https://openomsi.org/docs/formats/models-cfg-and-o3d/)
+  describes the local pivot and parent-space vertex coordinates.
+- In **Spline**, pick two rail blocks or type the start and end. FreeObj
+  runs support interval, offset taper and tangent/chord orientation. Wall and
+  Dike runs use left-side definitions, Pole uses the zero-additional-rail table,
+  and Rail changes the structure type. Wall, Dike and Pole runs emit end
+  commands. Check for existing runs before overlapping them. **Loft** accepts
+  five presets or custom pairs such as `-2,0;2,0;2,-0.3;-2,-0.3`. Enable
+  live preview and commit to export slices in the local attachment frame.
+  Route edits undo together. Exported object packs remain on disk.
+
+### Schedule and traffic
+
+Times use whole seconds. For example, `18.5930` plus 45 seconds gives
+`19.0015`. The editor accepts `HH:MM:SS` and supports hours beyond 23.
+Use explicit next-day hours for overnight runs. Scroll the timetable
+horizontally to reach sounds, alarms, system and timetable index. **↗**
+moves the camera and sets the clock 15 seconds before arrival. Shift an
+entire service, enable ripple for downstream edits, or estimate run times
+from line limits. Red run times indicate schedule or speed conflicts.
+Drag the graph to scrub. The headway check compares player and preceding
+waypoints within 25 m and 60 seconds. It is a preview heuristic.
+
+**前車跟馳** edits Train.Folder, Train.Interval and Track.PreTrain. Generate
+waypoints using a signed offset in seconds. Preceding trains drive section
+occupancy in the animated preview. **沿線 AI 列車** loads route references
+or a selected [TrackFollowingObject XML](https://openbve-project.net/documentation_hugo/en/routes/xml/trackfollowingobject.html).
+Choose a consist, pick rail waypoints and edit direction, dwell, speed and
+acceleration. Apply to create a versioned UTF-8 XML companion and change the
+route reference in one history step. The new XML is written on reviewed
+save. Existing XML versions remain available. Playback uses per-leg
+acceleration, cruise and braking. Cars follow their axle chords with
+`train.dat` and `extensions.cfg` dimensions or procedural fallback bodies.
+Pass-through speed transitions and train signalling are approximations.
+
+### Verification scope
+
+The East Rail read-only check on an RTX 5070 Ti loaded 1,476 assets with
+zero failed uploads and zero wgpu validation errors. The route reported 257
+non-fatal parser diagnostics. The release 42 km fixture averaged about 0.11 ms
+for integration alone. Full scene rebuild, BVH and sustained playback across
+all routes have no verified 2 ms or 60 FPS guarantee. Tests exercise mocked
+library locks, copy/undo, day rollover, TFO and consist sampling, GPU PIDS
+page changes, translucent placement, alignment, lofting and format conversions.
+The optional Blender bridge and complex production assets still need manual
+compatibility checks.
 
 ## Real-content validation
 
@@ -826,13 +933,13 @@ discovery addition.
 
 ## Scope notes and known limitations
 
-- Local mesh, UV, normal, animated file and lofting tools remain scheduled for M5.
-- Animated objects use a deterministic preview time. Signal aspect previews
-  override the section variable. Train simulation and distant audio are outside this editor.
+- Local mesh, UV, normal and animated file editing remain scheduled for M5.
+- Headless route snapshots retain the deterministic preview context. GUI playback
+  and the dedicated GPU playback test use a variable clock. Distant audio is outside this editor.
 - Centre forms and cracks use a four-corner fit. Meshes with irregular edge
   profiles may require manual inspection.
-- `.obj`/MTL mesh and OBJ texture paths resolve through `bve-formats`; `.x` assets and
-  DDS textures are not supported.
+- `.obj`/MTL mesh and OBJ texture paths resolve through `bve-formats`; DirectX X also loads natively.
+  The native texture decoder has no general DDS support.
 - Texture uploads use a single mip level with linear filtering. Alpha-blended
   batches use approximate back-to-front ordering. Animated parts retain authored
   object order. Additive draws use read-only depth.

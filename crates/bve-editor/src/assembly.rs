@@ -28,9 +28,9 @@ use crate::paths::LoadContext;
 /// Maximum `.animated` include/state recursion depth.
 const MAX_DEPTH: usize = 16;
 /// File extensions tried when an animated reference omits or mistypes one.
-const MESH_EXTENSIONS: &[&str] = &["b3d", "csv", "obj", "animated"];
+const MESH_EXTENSIONS: &[&str] = &["b3d", "csv", "obj", "x", "animated"];
 /// State/include extensions that may themselves be `.animated`.
-const ANIMATED_EXTENSIONS: &[&str] = &["animated", "b3d", "csv", "obj"];
+const ANIMATED_EXTENSIONS: &[&str] = &["animated", "b3d", "csv", "obj", "x"];
 
 /// One mesh reference emitted by preview assembly.
 #[derive(Clone, Debug)]
@@ -112,7 +112,7 @@ fn assemble_path(
     }
     match extension_lower(path).as_deref() {
         Some("animated") => {}
-        Some("b3d") | Some("csv") | Some("obj") => {
+        Some("b3d") | Some("csv") | Some("obj") | Some("x") => {
             result.parts.push(AssemblyPart {
                 mesh_path: path.to_path_buf(),
                 local_transform: parent,

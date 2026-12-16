@@ -117,6 +117,17 @@ pub fn preview(
     } else {
         None
     };
+    preview_spline(scene, doc, old, new, library, next)
+}
+
+pub(crate) fn preview_spline(
+    scene: &mut RouteScene,
+    doc: &RouteDocument,
+    old: &Draft,
+    new: &Draft,
+    library: &AssetLibrary,
+    next: Option<TrackSpline>,
+) -> Result<()> {
     let delta = world(&scene.spline, old)
         .zip(world(&scene.spline, new))
         .map(|(a, b)| b * a.inverse());

@@ -219,6 +219,9 @@ pub struct RouteIndex {
     pub warnings: Vec<RouteWarning>,
     /// Global lighting and sky changes.
     pub environment: Environment,
+    /// Authored traffic and timetable references, including expanded includes.
+    #[serde(default)]
+    pub traffic: Vec<crate::traffic::Directive>,
     /// Pole run changes in track order.
     pub poles: Vec<crate::PoleCommand>,
     /// Route-level interpretation options.
@@ -278,6 +281,12 @@ impl RouteIndex {
         self.commands
             .iter()
             .map(|command| command.track_pos)
+            .chain(
+                self.traffic
+                    .iter()
+                    .filter(|v| v.name == "track.pretrain")
+                    .map(|v| v.position),
+            )
             .max_by(|left, right| left.0.total_cmp(&right.0))
             .unwrap_or(TrackPos::ZERO)
     }
@@ -988,6 +997,87 @@ impl RouteDocument {
         self.set_arguments(node, &[(argument_index, value.to_owned())])
     }
 
+    /// Apply a transaction with one semantic rebuild. Fully-qualified declarations
+    /// precede Track. Track lines use the route's native distance units.
+    pub fn batch(&mut self, ops: &[crate::traffic::Patch]) -> Result<()> {
+        use crate::traffic::Patch;
+        let mut next = self.clone();
+        let mut inserts = Vec::new();
+        for op in ops {
+            match op {
+                Patch::Insert(p, s) => {
+                    if s.contains([',', '\r', '\n'])
+                        || p.is_some_and(|v| !v.0.is_finite() || v.0 < 0.)
+                    {
+                        return Err(CoreError::syntax(
+                            self.asset_roots().route_dir(),
+                            1,
+                            "invalid insertion",
+                        ));
+                    }
+                    inserts.push((*p, s));
+                }
+                Patch::Set(id, _, _) | Patch::Delete(id) => {
+                    let file = next
+                        .files
+                        .values_mut()
+                        .find(|f| f.expr(*id).is_some())
+                        .ok_or(CoreError::UnknownNode(*id))?;
+                    if let Patch::Set(_, index, value) = op {
+                        if value.contains([',', ';', '；', '\r', '\n']) {
+                            return Err(self.syntax_for_node(*id, "invalid field"));
+                        }
+                        let raw = file.expr(*id).ok_or(CoreError::UnknownNode(*id))?.raw();
+                        let text = parse_invocation(raw)
+                            .and_then(|inv| replace_argument(raw, &inv, *index, value))
+                            .ok_or_else(|| self.syntax_for_node(*id, "unpatchable field"))?;
+                        file.replace_expr_raw(*id, text);
+                    } else {
+                        file.remove_expr(*id);
+                    }
+                }
+            }
+        }
+        // Calculate anchors before inserting. Looking up the next mileage
+        // after editing the file would mistake a freshly added position marker
+        // for a neighbouring command's original marker.
+        let mut ordered = inserts
+            .into_iter()
+            .map(|(pos, s)| (pos.and_then(|p| next.first_root_line_after(p)), pos, s))
+            .collect::<Vec<_>>();
+        ordered.sort_by(|a, b| {
+            a.1.map(|v| v.0)
+                .partial_cmp(&b.1.map(|v| v.0))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let tail = next
+            .files
+            .get(&next.root)
+            .ok_or(CoreError::UnknownFile(next.root))?
+            .line_count();
+        for (line, p, s) in ordered.into_iter().rev() {
+            if let Some(pos) = p {
+                let ids = next.insert_root_line(Some(line.unwrap_or(tail)), pos, s)?;
+                if ids.len() != 2 {
+                    return Err(CoreError::syntax(
+                        self.asset_roots().route_dir(),
+                        1,
+                        "invalid track command",
+                    ));
+                }
+            } else {
+                let f = next
+                    .files
+                    .get_mut(&next.root)
+                    .ok_or(CoreError::UnknownFile(next.root))?;
+                f.insert_line(0, s, f.dominant_terminator(), &mut next.allocator);
+            }
+        }
+        next.reindex()?;
+        *self = next;
+        Ok(())
+    }
+
     /// Patch multiple argument tokens atomically, retaining the untouched spelling.
     pub fn set_arguments(&mut self, node: CstNodeId, updates: &[(usize, String)]) -> Result<()> {
         let (file_id, line_number, raw) = self
@@ -1574,31 +1664,46 @@ impl RouteDocument {
 
     fn first_root_line_after(&self, track_pos: TrackPos) -> Option<usize> {
         let root_file = self.files.get(&self.root)?;
-        self.index
-            .commands
-            .iter()
-            .filter(|command| {
-                command.track_pos > track_pos && command.origin.span.file == self.root
-            })
-            .find_map(|command| {
-                // Position markers may live on a separate line. Inserting
-                // between one and its first command silently moves the latter.
-                let (line, _) = root_file.locate_expr(command.origin.node)?;
-                (0..=line)
-                    .rev()
-                    .find(|&i| {
-                        root_file.line(i).is_some_and(|l| {
-                            l.exprs().iter().any(|e| {
-                                let raw = e.raw().split(";;").next().unwrap_or_default().trim();
-                                parse_position_value(raw, &self.index.options.units_of_length)
-                                    .ok()
-                                    .flatten()
-                                    .is_some_and(|p| (p - command.track_pos.0).abs() < 1e-7)
-                            })
+        let locate = |(position, origin): (TrackPos, CommandOrigin)| {
+            if position <= track_pos || origin.span.file != self.root {
+                return None;
+            }
+            // Position markers may live on a separate line. Inserting
+            // between one and its first command silently moves the latter.
+            let (line, _) = root_file.locate_expr(origin.node)?;
+            (0..=line)
+                .rev()
+                .find(|&i| {
+                    root_file.line(i).is_some_and(|l| {
+                        l.exprs().iter().any(|e| {
+                            let raw = e.raw().split(";;").next().unwrap_or_default().trim();
+                            parse_position_value(raw, &self.index.options.units_of_length)
+                                .ok()
+                                .flatten()
+                                .is_some_and(|p| (p - position.0).abs() < 1e-7)
                         })
                     })
-                    .or(Some(line))
+                })
+                .or(Some(line))
+        };
+        let command = self
+            .index
+            .commands
+            .iter()
+            .map(|v| (v.track_pos, v.origin))
+            .find_map(locate);
+        let train = self
+            .index
+            .traffic
+            .iter()
+            .filter(|v| {
+                v.name == "track.pretrain"
+                    && v.position > track_pos
+                    && v.origin.span.file == self.root
             })
+            .min_by(|a, b| a.position.0.total_cmp(&b.position.0))
+            .and_then(|v| locate((v.position, v.origin)));
+        command.into_iter().chain(train).min()
     }
 
     /// Checks whether the next semantic expression in a file explicitly sets a
@@ -1886,6 +1991,7 @@ struct IndexBuilder {
     pending: Vec<PendingTrack>,
     asset_roots: AssetRoots,
     environment: Environment,
+    traffic: Vec<crate::traffic::Directive>,
     assets: Vec<(AssetDeclaration, CommandOrigin)>,
 }
 
@@ -1910,6 +2016,7 @@ impl Default for IndexBuilder {
             pending: Vec::new(),
             asset_roots: AssetRoots::default(),
             environment: Environment::default(),
+            traffic: Vec::new(),
             assets: Vec::new(),
         }
     }
@@ -2111,6 +2218,28 @@ impl IndexBuilder {
             raw_name.to_ascii_lowercase()
         };
 
+        if matches!(
+            effective.as_str(),
+            "train.folder" | "train.interval" | "track.pretrain" | "route.tfoxml" | "track.tfoxml"
+        ) || effective.starts_with("train.timetable")
+            || effective.starts_with("timetable.")
+        {
+            self.traffic.push(crate::traffic::Directive {
+                origin,
+                position: TrackPos(self.current_track_pos),
+                name: effective,
+                values: (0..invocation.args.len())
+                    .map(|i| {
+                        invocation
+                            .arg(expanded, i)
+                            .unwrap_or_default()
+                            .trim()
+                            .to_string()
+                    })
+                    .collect(),
+            });
+            return Ok(());
+        }
         if effective == "with" {
             let prefix = invocation
                 .arg(expanded, 0)
@@ -2762,6 +2891,7 @@ impl IndexBuilder {
             rail_cycles: self.rail_cycles,
             warnings: self.warnings,
             environment: self.environment,
+            traffic: self.traffic,
             options: options.clone(),
             ..RouteIndex::default()
         };

@@ -307,6 +307,35 @@ fn animated_signal_gpu_aspect_and_uv() -> Result<()> {
         );
         if value == 1 {
             assert_ne!(scene.placements[0].asset, scene.placements[1].asset);
+            // An opaque signal must also draw through the placement ghost path.
+            let input = FrameInput {
+                scene: &scene,
+                library: &library,
+                pose: &camera,
+                settings: &settings,
+                selected_entity: None,
+            };
+            renderer
+                .hidden
+                .extend(scene.placements.iter().map(|p| p.entity));
+            let _ = renderer.render(&input);
+            let background = renderer.read_target_rgba().map_err(anyhow::Error::msg)?;
+            renderer.extras.push(crate::renderer::Extra {
+                key: Some(keys[0].clone()),
+                world: scene.placements[0].world,
+                uv: [0.; 2],
+                tint: [1., 1., 1., 0.5],
+            });
+            let _ = renderer.render(&input);
+            let ghost = renderer.read_target_rgba().map_err(anyhow::Error::msg)?;
+            assert!(
+                ghost[i + 1] > background[i + 1] && ghost[i + 1] < 255,
+                "green channel {} -> {}",
+                background[i + 1],
+                ghost[i + 1]
+            );
+            renderer.hidden.clear();
+            renderer.extras.clear();
         }
     }
     let error = pollster::block_on(scope.pop());

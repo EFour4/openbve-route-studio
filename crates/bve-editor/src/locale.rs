@@ -36,6 +36,7 @@ impl Locale {
             "W Move" => "W 平移",
             "E Rotate" => "E 旋轉",
             "T Slide" => "T 沿軌滑動",
+            "G Slide" => "G 沿軌滑動",
             "Track chord" => "軌道弦線",
             "Local" => "物件本地",
             "Snap" => "步進吸附",

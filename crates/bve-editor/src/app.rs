@@ -85,7 +85,19 @@ impl OutlinerTab {
     }
 }
 
+mod alignment;
+mod objects;
+mod playback;
+mod studio;
+mod timetable;
 mod workbench;
+use crate::asset::AssetKey;
+use bve_core::{
+    traffic::{Clock, Patch},
+    TrackPos,
+};
+use glam::DMat4;
+use studio::{tr, Studio};
 
 struct LoadedRoute {
     history: crate::edits::History,
@@ -96,6 +108,7 @@ struct LoadedRoute {
 
 /// Main editor application state.
 pub struct EditorApp {
+    studio: Studio,
     work: workbench::Workspace,
     route: Option<LoadedRoute>,
     route_path: Option<PathBuf>,
@@ -160,6 +173,7 @@ impl EditorApp {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
         let renderer = RouteRenderer::new(&wgpu_state.device, &wgpu_state.queue);
         let mut app = Self {
+            studio: Studio::default(),
             work: Default::default(),
             route: None,
             route_path: None,
@@ -215,6 +229,7 @@ impl EditorApp {
             outliner_filter: String::new(),
             nearby_radius: NEARBY_DEFAULT_M,
         };
+        app.restore_prefs(&cc.egui_ctx);
         if let Some(route) = initial_route {
             if let Err(error) = app.load_route(&route, false) {
                 app.last_error = Some(format!("{error:#}"));
@@ -235,7 +250,20 @@ impl EditorApp {
             return Ok(());
         }
         let load_started = Instant::now();
-        let document = RouteDocument::load(path)
+        let mut options = bve_core::RouteLoadOptions::default();
+        if let Some(root) = self
+            .studio
+            .copy_root
+            .as_ref()
+            .filter(|(dst, _)| dst == path)
+            .map(|(_, root)| root.clone())
+            .or_else(|| {
+                (!self.studio.prefs.home.is_empty()).then(|| PathBuf::from(&self.studio.prefs.home))
+            })
+        {
+            options = options.with_object_root(root);
+        }
+        let document = RouteDocument::load_with_options(path, options)
             .with_context(|| format!("failed to load route {}", path.display()))?;
         let route_load_ms = load_started.elapsed().as_secs_f64() * 1000.0;
         let scene_started = Instant::now();
@@ -282,8 +310,7 @@ impl EditorApp {
             self.track_rail = 0;
             self.track_view = TrackView::Cab;
             self.reference_track_pos = initial_track_pos;
-            self.settings = RenderSettings::default();
-            self.fly_speed = DEFAULT_FLY_SPEED;
+            self.viewport_defaults();
             self.outliner_tab = OutlinerTab::Stations;
             self.outliner_filter.clear();
             self.nearby_radius = NEARBY_DEFAULT_M;
@@ -292,6 +319,9 @@ impl EditorApp {
         let mut route_warnings = document.index().warnings.clone();
         route_warnings.sort_by_key(|w| w.message.ends_with("preserved in CST"));
         self.work = Default::default();
+        self.work.no_backup = !self.studio.prefs.backup;
+        self.work.gizmo.snap = self.studio.prefs.snap;
+        self.studio.open_route(&document, &scene);
         self.route = Some(LoadedRoute {
             history: crate::edits::History::new(document),
             route_warnings,
@@ -561,7 +591,7 @@ impl EditorApp {
                 return;
             };
             let mut visible = self.settings.visibility;
-            if self.work.placing.is_some() {
+            if self.work.placing == Some(-1) || self.studio.pick_stop {
                 for layer in Layer::ALL {
                     if layer != Layer::Rails {
                         *visible.layers.toggle_mut(layer) = false;
@@ -620,6 +650,7 @@ impl EditorApp {
             return;
         };
         self.pick_at(&ray);
+        self.studio_pick();
         self.place_at_hit();
     }
 
@@ -641,7 +672,7 @@ impl EditorApp {
         } else {
             0.0
         };
-        if scroll.abs() > 0.01 {
+        if scroll.abs() > 0.01 && !self.work.placing.is_some_and(|id| id >= 0) {
             match self.mode {
                 CameraMode::Orbit => {
                     let factor = (-f64::from(scroll) * 0.0015).exp();
@@ -678,7 +709,10 @@ impl EditorApp {
         // Orbit: Alt + left drag rotates around the target. Plain left-drag is
         // also accepted in Orbit mode (a click still picks; a drag orbits).
         let _ = alt;
-        if self.mode == CameraMode::Orbit && response.dragged_by(egui::PointerButton::Primary) {
+        if self.mode == CameraMode::Orbit
+            && !(shift && self.work.placing.is_some())
+            && response.dragged_by(egui::PointerButton::Primary)
+        {
             let delta = ui.input(|input| input.pointer.delta());
             if delta != egui::Vec2::ZERO {
                 self.orbit.yaw += f64::from(delta.x) * 0.007;
@@ -755,12 +789,6 @@ impl EditorApp {
                         });
                     if self.locale != lang {
                         self.locale.select(ui.ctx());
-                    }
-                    ui.strong(lang.tr("openBVE Route Studio"));
-                    ui.label(egui::RichText::new(lang.tr("M4 viewport")).small().weak());
-                    ui.separator();
-                    if ui.button(lang.tr("Open Route…")).clicked() {
-                        self.browser.show();
                     }
                     let can_reload = self.route_path.is_some();
                     if ui
@@ -920,7 +948,7 @@ impl EditorApp {
                             ui.separator();
                         }
                     }
-                    ui.label(lang.tr("Draw distance"));
+                    ui.menu_button(tr(lang,"Overlays ▼","疊加層 ▼"),|ui|{ui.set_min_width(238.);ui.label(lang.tr("Draw distance"));
                     ui.add(
                         egui::Slider::new(
                             &mut self.settings.draw_distance_m,
@@ -942,8 +970,6 @@ impl EditorApp {
                         &mut self.settings.visibility.procedural_rails_overlay,
                         lang.tr("Procedural rails overlay"),
                     );
-                });
-                ui.horizontal_wrapped(|ui| {
                     ui.add(
                         egui::Slider::new(&mut self.settings.exposure, 0.5..=2.5)
                             .fixed_decimals(2)
@@ -959,7 +985,7 @@ impl EditorApp {
                     ui.add_enabled_ui(self.settings.sky, |ui| {
                         ui.checkbox(&mut self.settings.gradient_only, lang.tr("Gradient"));
                     });
-                    ui.checkbox(&mut self.settings.alignment, lang.tr("Alignment"));
+                    ui.checkbox(&mut self.settings.alignment, lang.tr("Alignment"));});
                     if route_info.is_some() {
                         ui.separator();
                         ui.label(local!(
@@ -1218,7 +1244,8 @@ impl EditorApp {
             .show(ui, |ui| {
                 ui.add_space(4.0);
                 ui.heading(lang.tr("Inspector"));
-                self.edit_inspector(ui);
+                self.block_inspector(ui);
+            self.edit_inspector(ui);
                 let Some(route) = self.route.as_ref() else {
                     ui.label(lang.tr("Open a route to inspect its stations, sections, signals, beacons and placed objects."));
                     return;
@@ -1339,10 +1366,11 @@ impl EditorApp {
                 self.on_primary_click(&response, rect, ppp, &pose_before);
             }
         }
-        if !captured {
+        if !captured && self.work.placing.is_none() {
             self.handle_viewport_input(ui, &response, rect, ppp);
         }
 
+        self.update_extras(ui, &response, rect, pose_before);
         // Recompute the final pose for rendering after input/state changes.
         let pose = self.current_pose().unwrap_or(pose_before);
         self.cached_pose = Some(pose);
@@ -1368,6 +1396,9 @@ impl EditorApp {
                 egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
                 egui::Color32::WHITE,
             );
+            if self.studio.prefs.compass {
+                studio::compass(&painter, rect, pose)
+            }
             let hud = match self.mode {
                 CameraMode::TrackFollow => {
                     lang.tr("Track-Follow · drag slider / Station Jump · click 3D objects to inspect · F frame selection")
@@ -1458,8 +1489,10 @@ impl eframe::App for EditorApp {
             self.sync_mode(self.mode_before_ui);
         }
 
+        self.shell(ui);
         self.draw_toolbar(ui);
         self.edit_toolbar(ui);
+        self.shelf(ui);
         self.draw_outliner(ui);
         self.draw_inspector(ui);
         egui::CentralPanel::default()
@@ -1469,6 +1502,7 @@ impl eframe::App for EditorApp {
                 self.draw_viewport(ui, frame, &mut pending_drop);
             });
         self.draw_open_dialog(&ctx);
+        self.studio_windows(&ctx);
         self.edit_dialogs(&ctx);
         // Continuous repaint for FPS, streaming progress and camera animation.
         ctx.request_repaint_after(Duration::from_millis(8));

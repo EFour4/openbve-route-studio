@@ -902,3 +902,42 @@ pub fn loft_track_spline(spline: &TrackSpline, options: &LoftOptions) -> Result<
     })?;
     Ok(mesh)
 }
+
+/// Slice world geometry into point-attachment local meshes ready for native FreeObj placement.
+pub fn loft_blocks(
+    spline: &TrackSpline,
+    options: &LoftOptions,
+    length: Meters,
+) -> Result<Vec<(TrackPos, Mesh)>> {
+    if !length.0.is_finite()
+        || length.0 <= 0.
+        || options.end.0 <= options.start.0
+        || (options.end.0 - options.start.0) / length.0 > 10000.
+    {
+        return Err(crate::MeshOpError::invalid_data("invalid slice interval"));
+    }
+    let mut start = options.start;
+    let mut output = vec![];
+    while start.0 < options.end.0 {
+        let mut slice = options.clone();
+        slice.start = start;
+        slice.end = TrackPos((start.0 + length.0).min(options.end.0));
+        if slice.end.0 <= start.0 {
+            return Err(crate::MeshOpError::invalid_data("non-advancing slice"));
+        }
+        let inverse = spline
+            .attachment_frame(slice.rail, start)
+            .ok_or_else(|| crate::MeshOpError::invalid_data("inactive track"))?
+            .inverse();
+        let mut mesh = loft_track_spline(spline, &slice)?;
+        for sub in &mut mesh.submeshes {
+            for v in &mut sub.vertices {
+                v.position = inverse.transform_point3(v.position);
+                v.normal = inverse.transform_vector3(v.normal);
+            }
+        }
+        output.push((start, mesh));
+        start = slice.end;
+    }
+    Ok(output)
+}

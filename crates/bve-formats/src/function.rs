@@ -1011,6 +1011,18 @@ fn guard(value: f64) -> f64 {
 }
 
 impl FunctionExpr {
+    /// Whether evaluating this syntax tree may read the simulation context.
+    pub fn is_dynamic(&self) -> bool {
+        fn dynamic(node: &Expr) -> bool {
+            match node {
+                Expr::Variable { .. } => true,
+                Expr::Number(_) => false,
+                Expr::Call { args, .. } => args.iter().any(dynamic),
+            }
+        }
+        dynamic(&self.root)
+    }
+
     /// Evaluates the formula against `context`.
     ///
     /// The result is always finite: any non-finite, indeterminate or non-real

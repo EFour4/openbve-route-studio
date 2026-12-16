@@ -14,7 +14,7 @@ license = "MIT"
 rust-version = "1.85"
 
 [workspace.dependencies]
-glam = { version = "0.34.3", features = ["serde"] }
+glam = { version = "=0.34.3", features = ["serde"] }
 serde = { version = "1.0.230", features = ["derive"] }
 thiserror = "2.0.21"
 encoding_rs = "0.8.35"

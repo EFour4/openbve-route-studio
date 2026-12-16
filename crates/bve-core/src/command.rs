@@ -82,6 +82,24 @@ pub fn parse_invocation(raw: &str) -> Option<Invocation> {
             break;
         }
     }
+    // Train.Timetable(3).Day and .Timetable(3).Night have an indexed head
+    // followed by a filename argument, unlike a parenthesised function call.
+    if raw[core_start..name_end]
+        .to_ascii_lowercase()
+        .ends_with("timetable")
+        && bytes.get(name_end) == Some(&b'(')
+    {
+        let close = find_matching_paren(raw, name_end, core_end)?;
+        let tail = &raw[close + 1..core_end];
+        if tail.starts_with('.') {
+            name_end = close
+                + 1
+                + tail
+                    .bytes()
+                    .take_while(|b| *b == b'.' || b.is_ascii_alphabetic())
+                    .count();
+        }
+    }
     let raw_name = &raw[core_start..name_end];
     if raw_name == "." || raw_name.ends_with('.') {
         return None;

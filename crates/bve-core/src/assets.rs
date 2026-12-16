@@ -233,6 +233,22 @@ pub struct AssetRoots {
 }
 
 impl AssetRoots {
+    /// Existing train libraries in either conventional layout.
+    pub fn train_roots(&self) -> Vec<PathBuf> {
+        let mut roots = Vec::new();
+        // An exported copy can keep an explicit Object root in its original
+        // library. Look there as well as beside the active route.
+        let bases = std::iter::once(&self.route_dir).chain(self.object_roots.first());
+        for dir in bases.flat_map(|p| p.ancestors().take(8)) {
+            for path in [dir.join("Train"), dir.join("Railway/Train")] {
+                if path.is_dir() {
+                    push_unique(&mut roots, path)
+                }
+            }
+        }
+        roots
+    }
+
     /// Discovers conventional `Object` and `Sound` roots for a route file.
     ///
     /// An explicit object root is tried first. Standard layouts
@@ -372,7 +388,7 @@ impl AssetRoots {
                 return (found, true);
             }
             if !has_extension {
-                for extension in ["b3d", "csv", "animated", "obj"] {
+                for extension in ["b3d", "csv", "animated", "obj", "x"] {
                     let mut with_extension = candidate.clone();
                     with_extension.set_extension(extension);
                     if let Some(found) = resolve_case_insensitive_path(&with_extension) {

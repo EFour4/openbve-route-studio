@@ -20,7 +20,7 @@ pub use edit::{
     toggle_double_sided, translate, FaceId, ProjectionAxis, Selection, VertexId,
 };
 pub use error::{MeshOpError, Result};
-pub use loft::{loft_track_spline, LoftOptions};
+pub use loft::{loft_blocks, loft_track_spline, LoftOptions};
 
 /// A 2D cross-section coordinate in native openBVE local axes.
 ///

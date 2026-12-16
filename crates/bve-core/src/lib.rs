@@ -34,6 +34,7 @@ mod numeric;
 pub mod rails;
 pub mod route;
 pub mod track;
+pub mod traffic;
 pub mod units;
 
 pub use alignment::{

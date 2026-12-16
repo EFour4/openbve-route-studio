@@ -602,7 +602,7 @@ fn load_asset_inner(
                     ));
                     continue;
                 }
-                let mut mesh = match read_mesh_for_path(&part.mesh_path) {
+                let mesh = match read_mesh_for_path(&part.mesh_path) {
                     Ok(mesh) => mesh,
                     Err(error) => {
                         warnings.push(format!(
@@ -612,12 +612,15 @@ fn load_asset_inner(
                         continue;
                     }
                 };
+                let embedded = mesh.images;
+                let mut mesh = mesh.mesh;
                 prepare_variant(&mut mesh, &key.1);
                 let source_path = part.mesh_path.clone();
                 let mut submeshes = Vec::new();
                 for submesh in &mesh.submeshes {
                     if let Some(submesh) = prepare_submesh(
                         submesh,
+                        &embedded,
                         &source_path,
                         context,
                         claims,
@@ -645,14 +648,17 @@ fn load_asset_inner(
             }
         }
         _ => {
-            let mut mesh =
+            let mesh =
                 read_mesh_for_path(path).map_err(|error| format!("{}: {error}", path.display()))?;
+            let embedded = mesh.images;
+            let mut mesh = mesh.mesh;
             prepare_variant(&mut mesh, &key.1);
             let source_path = path.to_path_buf();
             let mut submeshes = Vec::new();
             for submesh in &mesh.submeshes {
                 if let Some(submesh) = prepare_submesh(
                     submesh,
+                    &embedded,
                     &source_path,
                     context,
                     claims,
@@ -808,17 +814,22 @@ fn fit_span(mesh: &mut Mesh, [near, far]: [f64; 2]) {
     }
 }
 
-fn read_mesh_for_path(path: &Path) -> Result<Mesh, String> {
+fn read_mesh_for_path(path: &Path) -> Result<bve_formats::interchange::Import, String> {
     let extension = path
         .extension()
         .map(|extension| extension.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
-    match extension.as_str() {
+    let mesh = match extension.as_str() {
+        "x" => return bve_formats::interchange::load(path, 1., false).map_err(|e| e.to_string()),
         "csv" | "b3d" => read_mesh_file(path).map_err(|error| error.to_string()),
         "obj" => read_obj(path).map_err(|error| error.to_string()),
         "animated" => Err("nested animated file must be flattened by assembly".to_owned()),
         other => Err(format!("unsupported mesh extension '.{other}'")),
-    }
+    }?;
+    Ok(bve_formats::interchange::Import {
+        mesh,
+        ..Default::default()
+    })
 }
 
 fn mesh_bounds_to_aabb(mesh: &Mesh) -> Aabb {
@@ -829,6 +840,7 @@ fn mesh_bounds_to_aabb(mesh: &Mesh) -> Aabb {
 
 fn prepare_submesh(
     submesh: &SubMesh,
+    embedded: &std::collections::BTreeMap<String, Vec<u8>>,
     source_path: &Path,
     context: &LoadContext,
     claims: &Arc<Mutex<HashSet<TextureKey>>>,
@@ -839,7 +851,11 @@ fn prepare_submesh(
     let mut texture_ref = TextureRef::White;
     if let Some(reference) = material.daytime_texture.as_deref() {
         let base_dir = source_path.parent().unwrap_or_else(|| Path::new("."));
-        match context.resolve_reference(base_dir, reference, TEXTURE_EXTENSIONS) {
+        let packed = embedded.get(reference);
+        match packed
+            .map(|_| source_path.join(reference))
+            .or_else(|| context.resolve_reference(base_dir, reference, TEXTURE_EXTENSIONS))
+        {
             Some(resolved) => {
                 let key = TextureKey::new(resolved, material.transparent_color);
                 let should_decode = {
@@ -848,7 +864,11 @@ fn prepare_submesh(
                 };
                 if should_decode {
                     let color_key = key.transparent.map(ColorKey::from);
-                    let image = load_texture_with_key(key.path.path(), color_key)
+                    let image = packed
+                        .map_or_else(
+                            || load_texture_with_key(key.path.path(), color_key),
+                            |bytes| bve_formats::decode_texture(bytes, color_key),
+                        )
                         .map_err(|error| error.to_string());
                     if let Err(error) = &image {
                         warnings.push(format!(
