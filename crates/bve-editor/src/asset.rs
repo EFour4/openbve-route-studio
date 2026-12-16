@@ -31,7 +31,7 @@ use crossbeam_channel::{unbounded, Receiver, Sender};
 use glam::{DMat4, DVec3};
 use rayon::prelude::*;
 
-use crate::assembly::assemble_animated;
+use crate::assembly::assemble_at_aspect;
 use crate::geom::Aabb;
 use crate::meshdata::{GpuVertex, PipelineClass, RenderMaterial};
 use crate::paths::LoadContext;
@@ -79,6 +79,7 @@ pub struct AssetKey(Arc<PathBuf>, Variant);
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 enum Variant {
     Original,
+    Aspect(u32),
     Rail,
     Mirror,
     Span([u64; 2]),
@@ -86,6 +87,18 @@ enum Variant {
 }
 
 impl AssetKey {
+    /// Keep versions of a shared animated signal distinct across sections.
+    pub fn aspect(mut self, aspect: u32) -> Self {
+        self.1 = if aspect == 0 {
+            Variant::Original
+        } else {
+            Variant::Aspect(aspect)
+        };
+        self
+    }
+    pub(crate) fn is_span(&self) -> bool {
+        matches!(self.1, Variant::Span(_))
+    }
     pub(crate) fn rail(mut self) -> Self {
         self.1 = Variant::Rail;
         self
@@ -570,7 +583,11 @@ fn load_asset_inner(
         }
         "animated" => {
             animated = true;
-            let assembly = assemble_animated(path, context)?;
+            let aspect = match key.1 {
+                Variant::Aspect(n) => n,
+                _ => 0,
+            };
+            let assembly = assemble_at_aspect(path, context, aspect)?;
             warnings.extend(assembly.warnings);
             for part in assembly.parts {
                 let ext = part

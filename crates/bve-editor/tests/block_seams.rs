@@ -6,7 +6,7 @@ use bve_core::{IntegrationOptions, RailIndex, RouteDocument, TrackPos};
 use bve_editor::scene::{EntityKind, RouteScene};
 use glam::{DMat3, DMat4, DVec3};
 
-fn placement(scene: &RouteScene, kind: EntityKind, rail: u8, pos: f64) -> Result<DMat4> {
+fn placement(scene: &RouteScene, kind: EntityKind, rail: u32, pos: f64) -> Result<DMat4> {
     scene
         .placements
         .iter()
@@ -17,7 +17,7 @@ fn placement(scene: &RouteScene, kind: EntityKind, rail: u8, pos: f64) -> Result
         .with_context(|| format!("missing {kind:?} on rail {rail} at {pos}"))
 }
 
-fn joint(scene: &RouteScene, rail: u8, pos: f64) -> Result<f64> {
+fn joint(scene: &RouteScene, rail: u32, pos: f64) -> Result<f64> {
     let a = placement(scene, EntityKind::Rail, rail, pos)?;
     let b = placement(scene, EntityKind::Rail, rail, pos + 25.0)?;
     let end = a.transform_point3(DVec3::Z * 25.0);

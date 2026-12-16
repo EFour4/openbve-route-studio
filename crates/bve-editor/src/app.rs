@@ -1,6 +1,6 @@
-//! `eframe`/`egui` workspace for the Milestone 3 3D viewport.
+//! `eframe`/`egui` workspace for the Milestone 4 route editor.
 //!
-//! Layout: top toolbar, left route outliner, center 3D viewport, right read-only
+//! Layout: top toolbar, left route outliner, center 3D viewport, right editable
 //! inspector. The viewport is rendered offscreen by [`RouteRenderer`] and
 //! displayed as an `egui` native texture, so the main scene has a real
 //! depth/stencil target independent of egui's own render pass.
@@ -85,7 +85,10 @@ impl OutlinerTab {
     }
 }
 
+mod workbench;
+
 struct LoadedRoute {
+    history: crate::edits::History,
     route_warnings: Vec<bve_core::RouteWarning>,
     scene: RouteScene,
     library: AssetLibrary,
@@ -93,6 +96,7 @@ struct LoadedRoute {
 
 /// Main editor application state.
 pub struct EditorApp {
+    work: workbench::Workspace,
     route: Option<LoadedRoute>,
     route_path: Option<PathBuf>,
     renderer: RouteRenderer,
@@ -104,7 +108,7 @@ pub struct EditorApp {
     mode_before_ui: CameraMode,
     cached_pose: Option<CameraPose>,
     track_pos: f64,
-    track_rail: u8,
+    track_rail: u32,
     track_view: TrackView,
     reference_track_pos: f64,
     fly: FreeFlyState,
@@ -156,6 +160,7 @@ impl EditorApp {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
         let renderer = RouteRenderer::new(&wgpu_state.device, &wgpu_state.queue);
         let mut app = Self {
+            work: Default::default(),
             route: None,
             route_path: None,
             renderer,
@@ -225,6 +230,10 @@ impl EditorApp {
     /// Loads a route, builds its scene, resets streamed state, and starts
     /// non-blocking asset streaming. On failure the previous route is kept.
     fn load_route(&mut self, path: &Path, preserve_view: bool) -> Result<()> {
+        if self.is_dirty() {
+            self.work.discard = Some((path.to_owned(), preserve_view));
+            return Ok(());
+        }
         let load_started = Instant::now();
         let document = RouteDocument::load(path)
             .with_context(|| format!("failed to load route {}", path.display()))?;
@@ -237,12 +246,7 @@ impl EditorApp {
         let stream = AssetStream::spawn(asset_keys, context).map_err(|error| anyhow!(error))?;
         let initial_track_pos = scene.initial_track_pos();
         let extent = scene.extent;
-        let max_rail = scene
-            .entities
-            .iter()
-            .map(|entity| entity.rail)
-            .max()
-            .unwrap_or(0);
+        let rail_ids = scene.rail_ids();
 
         // Commit point: everything below cannot fail.
         self.renderer.reset_assets();
@@ -267,7 +271,9 @@ impl EditorApp {
 
         if preserve_view {
             self.track_pos = self.track_pos.clamp(0.0, extent);
-            self.track_rail = self.track_rail.min(max_rail);
+            if !rail_ids.contains(&self.track_rail) {
+                self.track_rail = 0;
+            }
             self.reference_track_pos = self.track_pos;
         } else {
             self.mode = CameraMode::TrackFollow;
@@ -285,7 +291,9 @@ impl EditorApp {
         // Put actionable recoveries before unimplemented simulation commands.
         let mut route_warnings = document.index().warnings.clone();
         route_warnings.sort_by_key(|w| w.message.ends_with("preserved in CST"));
+        self.work = Default::default();
         self.route = Some(LoadedRoute {
+            history: crate::edits::History::new(document),
             route_warnings,
             scene,
             library: AssetLibrary::new(),
@@ -491,6 +499,7 @@ impl EditorApp {
         };
         self.mode = CameraMode::Orbit;
         self.selected = Some(entity_id);
+        self.select_entity();
         self.selected_hit = None;
     }
 
@@ -508,6 +517,7 @@ impl EditorApp {
         self.track_pos = target;
         self.reference_track_pos = target;
         self.selected = Some(entity);
+        self.select_entity();
         self.selected_hit = None;
         self.selected_jump = Some(station_index);
     }
@@ -550,12 +560,20 @@ impl EditorApp {
             let Some(route) = self.route.as_ref() else {
                 return;
             };
+            let mut visible = self.settings.visibility;
+            if self.work.placing.is_some() {
+                for layer in Layer::ALL {
+                    if layer != Layer::Rails {
+                        *visible.layers.toggle_mut(layer) = false;
+                    }
+                }
+            }
             self.pick_index.as_ref().and_then(|index| {
                 index.pick(
                     ray,
                     &route.scene,
                     &route.library,
-                    &self.settings.visibility,
+                    &visible,
                     PICK_MAX_DISTANCE_M,
                 )
             })
@@ -566,6 +584,7 @@ impl EditorApp {
                 let entity_id = hit.entity;
                 let should_frame = self.mode == CameraMode::Orbit;
                 self.selected = Some(entity_id);
+                self.select_entity();
                 if should_frame {
                     self.frame_entity(entity_id);
                 }
@@ -573,6 +592,7 @@ impl EditorApp {
             }
             None => {
                 self.selected = None;
+                self.select_entity();
                 self.selected_hit = None;
             }
         }
@@ -600,6 +620,7 @@ impl EditorApp {
             return;
         };
         self.pick_at(&ray);
+        self.place_at_hit();
     }
 
     fn handle_viewport_input(
@@ -667,7 +688,11 @@ impl EditorApp {
         }
 
         // Free-fly WASD/QE movement.
-        if self.mode == CameraMode::FreeFly && !wants_keyboard {
+        if self.mode == CameraMode::FreeFly
+            && !wants_keyboard
+            && !ui.input(|i| i.modifiers.command)
+            && (self.work.current.is_none() || ui.input(|i| i.pointer.secondary_down()))
+        {
             let (forward, right, up) = ui.input(|input| {
                 let forward = axis(input.key_down(egui::Key::W), input.key_down(egui::Key::S));
                 let right = axis(input.key_down(egui::Key::D), input.key_down(egui::Key::A));
@@ -704,13 +729,7 @@ impl EditorApp {
             (
                 route.scene.extent,
                 route.scene.station_jumps.clone(),
-                route
-                    .scene
-                    .entities
-                    .iter()
-                    .map(|entity| entity.rail)
-                    .max()
-                    .unwrap_or(0),
+                route.scene.rail_ids(),
                 route.scene.asset_keys.len(),
                 route.library.loaded_count(),
                 route.library.failed_count(),
@@ -738,7 +757,7 @@ impl EditorApp {
                         self.locale.select(ui.ctx());
                     }
                     ui.strong(lang.tr("openBVE Route Studio"));
-                    ui.label(egui::RichText::new(lang.tr("M3 viewport")).small().weak());
+                    ui.label(egui::RichText::new(lang.tr("M4 viewport")).small().weak());
                     ui.separator();
                     if ui.button(lang.tr("Open Route…")).clicked() {
                         self.browser.show();
@@ -760,7 +779,7 @@ impl EditorApp {
                     ui.selectable_value(&mut self.mode, CameraMode::FreeFly, lang.tr("Free-Fly"));
                     ui.selectable_value(&mut self.mode, CameraMode::Orbit, lang.tr("Orbit"));
                     ui.separator();
-                    if let Some((extent, stations, max_rail, queued, loaded, failed, _)) = &route_info
+                    if let Some((extent, stations, rail_ids, queued, loaded, failed, _)) = &route_info
                     {
                         let selected_text = self
                             .selected_jump
@@ -832,13 +851,13 @@ impl EditorApp {
                                 local!(lang, "{failed_total} failed", "{failed_total} 項失敗"),
                             );
                         }
-                        let _ = (extent, max_rail);
+                        let _ = (extent, rail_ids);
                     } else {
                         ui.weak(lang.tr("No route loaded"));
                     }
                 });
                 ui.horizontal_wrapped(|ui| {
-                    if let Some((extent, _stations, max_rail, _queued, _loaded, _failed, _)) =
+                    if let Some((extent, _stations, rail_ids, _queued, _loaded, _failed, _)) =
                         route_info.as_ref()
                     {
                         let mode = self.mode;
@@ -859,7 +878,7 @@ impl EditorApp {
                                 .selected_text(format!("{}", self.track_rail))
                                 .width(52.0)
                                 .show_ui(ui, |ui| {
-                                    for rail in 0..=*max_rail {
+                                    for &rail in rail_ids {
                                         if ui
                                             .selectable_value(
                                                 &mut self.track_rail,
@@ -1124,6 +1143,7 @@ impl EditorApp {
             .show(ui, |ui| {
                 ui.add_space(4.0);
                 ui.heading(lang.tr("Route Outliner"));
+                self.dirty_label(ui);
                 ui.add(
                     egui::TextEdit::singleline(&mut self.outliner_filter)
                         .hint_text(lang.tr("Filter label, raw command, asset path…"))
@@ -1175,6 +1195,7 @@ impl EditorApp {
                     });
                 if let Some(id) = clicked {
                     self.selected = Some(id);
+                    self.select_entity();
                     self.selected_hit = None;
                     let station_index = self.route.as_ref().and_then(|route| {
                         route
@@ -1197,12 +1218,7 @@ impl EditorApp {
             .show(ui, |ui| {
                 ui.add_space(4.0);
                 ui.heading(lang.tr("Inspector"));
-                ui.label(
-                    egui::RichText::new(lang.tr("READ-ONLY · domain + lossless CST provenance"))
-                        .small()
-                        .weak(),
-                );
-                ui.separator();
+                self.edit_inspector(ui);
                 let Some(route) = self.route.as_ref() else {
                     ui.label(lang.tr("Open a route to inspect its stations, sections, signals, beacons and placed objects."));
                     return;
@@ -1237,7 +1253,7 @@ impl EditorApp {
                         ui.label(lang.tr("Selected entity no longer exists."));
                     }
                 } else {
-                    route_summary(ui, route, self);
+                    if self.work.current.is_none(){route_summary(ui, route, self);}
                 }
             });
     }
@@ -1316,13 +1332,16 @@ impl EditorApp {
         self.cached_pose = Some(pose_before);
 
         let alt = ui.input(|input| input.modifiers.alt);
-        if response.hovered() && !alt {
+        let captured = self.edit_viewport(ui, &response, rect, pose_before);
+        if !captured && response.hovered() && !alt {
             let wants_click = response.clicked_by(egui::PointerButton::Primary);
             if wants_click {
                 self.on_primary_click(&response, rect, ppp, &pose_before);
             }
         }
-        self.handle_viewport_input(ui, &response, rect, ppp);
+        if !captured {
+            self.handle_viewport_input(ui, &response, rect, ppp);
+        }
 
         // Recompute the final pose for rendering after input/state changes.
         let pose = self.current_pose().unwrap_or(pose_before);
@@ -1440,6 +1459,7 @@ impl eframe::App for EditorApp {
         }
 
         self.draw_toolbar(ui);
+        self.edit_toolbar(ui);
         self.draw_outliner(ui);
         self.draw_inspector(ui);
         egui::CentralPanel::default()
@@ -1449,6 +1469,7 @@ impl eframe::App for EditorApp {
                 self.draw_viewport(ui, frame, &mut pending_drop);
             });
         self.draw_open_dialog(&ctx);
+        self.edit_dialogs(&ctx);
         // Continuous repaint for FPS, streaming progress and camera animation.
         ctx.request_repaint_after(Duration::from_millis(8));
     }

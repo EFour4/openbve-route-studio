@@ -799,7 +799,7 @@ fn parse_pole(
         source.integer(mode, "AdditionalRails")?
     };
     let kind = StructureKind::Pole(crate::RailIndex(
-        u8::try_from(mode).map_err(|_| "invalid AdditionalRails")?,
+        u32::try_from(mode).map_err(|_| "invalid AdditionalRails")?,
     ));
     let index = if index.is_empty() {
         0

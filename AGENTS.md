@@ -20,7 +20,7 @@ This project is a native 3D WYSIWYG Route, Signaling, and Mesh/Animated Editor f
    - Store parsed files as a lossless token/line Concrete Syntax Tree (CST) mapped by `FileId` and `Span`. Modifying a `.Curve`, `.Rail`, `.Beacon`, `.SigF`, or `.FreeObj` updates only its specific CST node in-place or inserts cleanly at the sorted `TrackPos` block.
 
 ## 3. Idiomatic Rust Coding Standards
-- **Domain Newtypes**: Prohibit raw `f64`/`i32` primitive obsession across APIs. Enforce strong newtypes: `TrackPos(pub f64)`, `RailIndex(pub u8)`, `SectionIndex(pub usize)`, `StructureId(pub i32)`, `BeaconType(pub i32)`, `BeaconPayload(pub i32)`.
+- **Domain Newtypes**: Prohibit raw `f64`/`i32` primitive obsession across APIs. Enforce strong newtypes: `TrackPos(pub f64)`, `RailIndex(pub u32)` with sparse IDs mapped to dense storage (never allocate by maximum ID), `SectionIndex(pub usize)`, `StructureId(pub i32)`, `BeaconType(pub i32)`, `BeaconPayload(pub i32)`.
 - **Error Handling**: Zero `.unwrap()` or `.expect()` in `bve-core`, `bve-formats`, and `bve-mesh-ops`. Use `thiserror` with exact file path and line number diagnostics for libraries, and `anyhow::Result` in `bve-editor`.
 - **No Premature `unsafe`**: Forbid `unsafe` blocks except where strictly required by `bytemuck` (`#[derive(Pod, Zeroable)]`) for `wgpu` uniform/vertex buffers.
 - **Verification Gate**: After EVERY milestone or module edit, run:

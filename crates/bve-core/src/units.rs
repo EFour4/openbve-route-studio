@@ -157,7 +157,7 @@ impl AngleDegrees {
     Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
 )]
 #[repr(transparent)]
-pub struct RailIndex(pub u8);
+pub struct RailIndex(pub u32);
 
 impl RailIndex {
     /// The implicit primary rail.
@@ -165,13 +165,13 @@ impl RailIndex {
 
     /// Creates a rail index from its numeric value.
     #[must_use]
-    pub const fn new(value: u8) -> Self {
+    pub const fn new(value: u32) -> Self {
         Self(value)
     }
 
     /// Returns the numeric value.
     #[must_use]
-    pub const fn get(self) -> u8 {
+    pub const fn get(self) -> u32 {
         self.0
     }
 

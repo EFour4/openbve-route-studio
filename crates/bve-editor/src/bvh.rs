@@ -97,7 +97,7 @@ struct BuildTask {
     depth: usize,
 }
 
-/// An immutable bounding volume hierarchy over `Aabb` items.
+/// A refittable bounding volume hierarchy over `Aabb` items.
 ///
 /// Build it once with [`Bvh::build`] and query it as often as needed;
 /// [`Bvh::raycast`], [`Bvh::raycast_filtered`] and [`Bvh::query_aabb`] take
@@ -116,6 +116,28 @@ pub struct Bvh {
 }
 
 impl Bvh {
+    /// Refit moved items bottom-up. Fall back to repartitioning if the set
+    /// of valid items changed, for example after an asset finishes loading.
+    pub(crate) fn refit(&mut self, bounds: &[Aabb]) {
+        if bounds.len() != self.item_bounds.len()
+            || self.stats.items != bounds.len()
+            || bounds.iter().any(|b| !b.is_valid())
+        {
+            *self = Self::build(bounds);
+            return;
+        }
+        self.item_bounds.copy_from_slice(bounds);
+        for i in (0..self.nodes.len()).rev() {
+            let node = self.nodes[i];
+            let first = node.first_or_left as usize;
+            self.nodes[i].bounds = if node.count == 0 {
+                self.nodes[first].bounds.union(self.nodes[first + 1].bounds)
+            } else {
+                union_item_bounds(bounds, &self.indices[first..first + node.count as usize])
+            };
+        }
+    }
+
     /// Builds a BVH over all valid bounds in `bounds`.
     ///
     /// Item indices always refer to positions in `bounds`, even when some

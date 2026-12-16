@@ -1,10 +1,7 @@
 # openBVE 3D Route & Asset Studio
 
 Native Rust workspace for a WYSIWYG openBVE route, signalling, beacon, and 3D asset editor.
-The work is delivered milestone by milestone. This checkout contains the verified
-**Milestone 1** foundation, **Milestone 2** data/asset layers, and **Milestone 3**
-3D viewport/rendering/picking. Milestones 4 and 5 (gizmo mutation, undo/redo, mesh
-vertex editing, lofting UI) have deliberately not been started.
+Milestones 1–4 cover lossless parsing, assets, 3D inspection and [interactive route editing](#milestone-4--interactive-route-editing). The local mesh editor remains scheduled for Milestone 5.
 
 ## Milestone status
 
@@ -17,7 +14,7 @@ vertex editing, lofting UI) have deliberately not been started.
 | M3.2 | Track fillers, overhead line equipment, materials, daylight, PIDS preview and bilingual route browser | Complete |
 | M3.2.1–3.2.2 | Curved platform attachments, wall and dike lifetimes, filler geometry and trackbed depth | Complete |
 | M3.2.3 | Legacy CSV defaults, VB6 numbers, recoverable indexing and Inspector diagnostics | Complete |
-| M4 | Track/beacon/signal gizmos, bitfield inspector, section/link visualisation, undo/redo | Not started |
+| M4 | Track/beacon/signal gizmos, bitfield inspector, section/link visualisation, undo/redo | Ready for review |
 | M5 | `Tab` local asset edit mode, mesh/UV/normal/colour-key tools, `.animated` and lofting UI | Not started |
 
 ## Workspace layout
@@ -303,8 +300,7 @@ vertex editing, lofting UI) have deliberately not been started.
 
 `crates/bve-editor` is a native `eframe`/`egui` application with a real depth-tested
 `wgpu` viewport, `f64` cameras and RTE transforms, background asset streaming, CPU BVH
-picking, and a read-only inspector. M4/M5 mutation, gizmos, undo/redo and vertex
-editing are intentionally not implemented.
+picking, and the original read-only inspection tools. Milestone 4 adds editing to this viewport.
 
 ![Release GUI at LOW station: platform, canopy, running rails, track alignment overlay and station Inspector](docs/m3-low-station.png)
 
@@ -679,8 +675,8 @@ were byte-exact, counting repeat loads. The old checkout-local
 
 Two TMLDN 20481 Evening variants reference missing `60C.csv` and `60S.csv`
 in `TMLTFO2025\20481`. The loader skips missing alternatives and reports them.
-The Kwun Tong 2016 variants use rail IDs 10000–10002. These exceed the
-`RailIndex(u8)` range and are skipped with diagnostics.
+The Kwun Tong 2016 variants use rail IDs 10000–10002. The M3.2.3 sweep skipped
+those IDs. Milestone 4 widens the type and removes that limitation.
 
 The sweep recorded 22,882 diagnostics. Of these, 22,373 cover unsupported
 commands or unrecognized expressions retained in the CST, including repeated
@@ -701,6 +697,81 @@ GPU. TMLDN exceeded the 200 ms startup target.
 
 Formatting, Clippy with warnings denied, workspace tests (388 passed, one
 ignored doctest) and rustdoc with warnings denied all passed.
+
+## Milestone 4 — Interactive route editing
+
+Choose an object in the viewport or the Outliner. The Inspector edits the
+original command. Numeric fields support dragging and typed values. The title,
+toolbar and Outliner show `*`, file ID and filename for each modified CST.
+
+| Action | Control |
+| --- | --- |
+| Move, rotate, slide along the rail | **W**, **E**, **T** with a selection. Drag a coloured axis or ring. Hold the right mouse button to use Free-Fly movement keys while selected. |
+| Orientation and snapping | **Track chord / 軌道弦線** or **Local / 物件本地**. **Snap** offers 0.01, 0.1, 0.5 or 1 m and 1°, 5° or 15°. Slide follows the selected rail. |
+| Alignment | Enable **Track handles / 線形控制點**. Select a red radius, green grade, blue ground height or gold secondary rail diamond. Use the Inspector for cant, exact numbers and rail offsets. |
+| Place an object | Open **Asset palette / 物件庫面板**, search by ID or path, choose a declaration and click a rail. **Mesh stats** loads an unused asset on demand. |
+| Place a beacon | Choose **+ Beacon / ＋應答器** and click a rail for its mileage. Native beacons are relative to rail 0. |
+| Duplicate and remove | **Ctrl+D** duplicates a FreeObj at the same position. Move the selected copy. **Delete** removes a FreeObj or beacon. **Esc** cancels placement or a drag. |
+| Inspect signalling | **Section colors / 閉塞區間分色** highlights blocks. The signals layer shows links to gates. Select a beacon for its target. Edit a section's semicolon-separated aspects or use **Live signal aspect / 信號燈號即時預覽** on a section or SigF. |
+| History | **Ctrl+Z** undoes. **Ctrl+Y** or **Ctrl+Shift+Z** redoes. A finished drag or scrub is one step. History retains up to 64 transactions in memory. |
+| Review and save | **Ctrl+S** opens **Review changes / 檢視變更差異**. Review the original and revised lines before selecting **Save** or **Save a copy… / 另存副本…**. |
+
+### File safety and compatibility
+
+The editor never auto-saves. In-place saves preflight all modified sources for
+external changes and encoding errors, keep the first sibling `.bak` by default,
+and replace each file via a temporary file in its own directory. Replacement
+is atomic per file. A disk failure partway through a multi-file save can leave
+the remaining files dirty. A copy exports the root and loaded includes into a
+**new folder** you name, preserving relative paths and the original dirty state.
+Includes outside the route folder require separate handling. Object and sound
+libraries stay in their existing locations. The two local UserData trees on F:
+are protected from in-place saves.
+
+Patches retain original encodings, comments and untouched tokens such as
+`0.9`. Relocation emits a self-contained Track command in the root file.
+Moving a source expanded multiple times is rejected. Native Limit, Stop
+and Sta commands have mileage but no pose arguments. Their visual X, Y, yaw,
+pitch and roll persist in an adjacent `;@studio-pose` comment for the editor.
+OpenBVE ignores this metadata. Signal preview changes only the selected
+section's animated state, transforms and UV shifts. Preview changes stay out
+of the route and undo history.
+
+### Beacon payload schemas
+
+Signed decimal, unsigned decimal, hex and the 32 bit buttons share the same
+word. Bit 31 alone gives `0x80000000` or −2147483648. Expand **JSON schema**
+to edit the session definition or load a JSON file. This example is illustrative.
+Use the bit assignments supplied by the train plugin for each CBTC, TGMT or ATS route.
+
+```json
+[
+  {"name":"Speed (km/h)", "lsb":0, "msb":7, "scale":0.5},
+  {"name":"Distance (m)", "lsb":8, "msb":23, "offset":-100},
+  {"name":"PSD", "lsb":31, "msb":31, "labels":{"0":"Closed", "1":"Open"}}
+]
+```
+
+Each non-overlapping slice uses inclusive bit numbers 0 through 31. The
+display value is `raw × scale + offset`, with defaults 1 and 0. Edits invert
+that formula, round to the nearest code and clamp to the slice. Labels use
+unsigned raw codes. Unassigned bits retain their exact values.
+
+### Geometry and verification
+
+Rail IDs use `RailIndex(u32)`. Binary lookup in the sorted dense lifetime
+table and sparse active maps keep storage proportional to authored entries.
+The camera menu lists actual rails. Native gizmos use the unbanked attachment
+frame at the command's mileage. All new lines use the camera-relative
+reversed-depth pass. Alignment previews solve analytic blocks at joint
+spacing, update downstream placements and refit the picking BVH. Release
+reindexes the CST and rebuilds the full scene while retaining loaded assets.
+
+Run `cargo test -p bve-editor --lib authoring_tests -- --nocapture` for
+the 42 km timing fixture, sparse rail selection, multi-file save and undo,
+and red → green → red GPU readback. The timing measures integration alone.
+The fixture includes a 300 m curve, a 30‰ grade and rail 10002. The full
+workspace suite also checks bit 31, schema packing and sparse-rail lofting.
 
 ## Real-content validation
 
@@ -755,11 +826,9 @@ discovery addition.
 
 ## Scope notes and known limitations
 
-- Milestone 3 stops at read-only visualisation, navigation, picking and inspection.
-  No gizmo mutation, undo/redo, bitfield editing, vertex/UV/normal editing, `.animated`
-  editing or lofting UI (M4/M5) is implemented.
-- Animated objects use a deterministic preview snapshot. The editor does not
-  run a train simulation, play time-driven animations or reproduce distant audio.
+- Local mesh, UV, normal, animated file and lofting tools remain scheduled for M5.
+- Animated objects use a deterministic preview time. Signal aspect previews
+  override the section variable. Train simulation and distant audio are outside this editor.
 - Centre forms and cracks use a four-corner fit. Meshes with irregular edge
   profiles may require manual inspection.
 - `.obj`/MTL mesh and OBJ texture paths resolve through `bve-formats`; `.x` assets and

@@ -884,14 +884,14 @@ fn caps_are_created_only_when_requested() -> TestResult {
 
 #[test]
 fn secondary_rail_loft_uses_offset_origin_and_primary_frame() -> TestResult {
-    // Rail 1 starts 2 m left of Track 0 and rises 0.5 m; it shifts to 2.5 m
+    // Rail 10002 starts 2 m left of Track 0 and rises 0.5 m; it shifts to 2.5 m
     // left at 25 m and ends at 50 m. The route curves right with cant.
     let source = concat!(
         "With Track\r\n",
         "0, Track.Curve(300; 100)\r\n",
-        "0, Track.RailStart(1; -2; 0.5; 4)\r\n",
-        "25, Track.Rail(1; -2.5; 0.5; 4)\r\n",
-        "50, Track.RailEnd(1; -2.5; 0.5)\r\n",
+        "0, Track.RailStart(10002; -2; 0.5; 4)\r\n",
+        "25, Track.Rail(10002; -2.5; 0.5; 4)\r\n",
+        "50, Track.RailEnd(10002; -2.5; 0.5)\r\n",
     );
     let document = RouteDocument::from_text("secondary-loft.csv", source)?;
     let spline = document.index().integrate(
@@ -904,7 +904,7 @@ fn secondary_rail_loft_uses_offset_origin_and_primary_frame() -> TestResult {
     ];
     let point_count = profile.len();
     let options = LoftOptions::new(
-        RailIndex(1),
+        RailIndex(10002),
         TrackPos(0.0),
         TrackPos(50.0),
         profile.clone(),
@@ -912,7 +912,7 @@ fn secondary_rail_loft_uses_offset_origin_and_primary_frame() -> TestResult {
     )
     .with_step(Meters(1.0))
     .with_v_scale(0.25)
-    .with_name("rail 1 wall");
+    .with_name("rail 10002 wall");
     let mesh = loft_track_spline(&spline, &options)?;
     assert_eq!(mesh.validate(), Ok(()));
     let submesh = require(mesh.submeshes.first(), "secondary rail submesh")?;
@@ -927,8 +927,8 @@ fn secondary_rail_loft_uses_offset_origin_and_primary_frame() -> TestResult {
 
     for (ring_index, &position) in expected_positions.iter().enumerate() {
         let secondary = require(
-            spline.secondary_rail_at(RailIndex(1), TrackPos(position)),
-            "secondary rail 1 frame",
+            spline.secondary_rail_at(RailIndex(10002), TrackPos(position)),
+            "secondary rail 10002 frame",
         )?;
         let primary = require(spline.follow(TrackPos(position)), "primary frame")?;
         // Orientation comes from the primary follower; origin from the rail.
@@ -940,14 +940,14 @@ fn secondary_rail_loft_uses_offset_origin_and_primary_frame() -> TestResult {
                 submesh
                     .vertices
                     .get(ring_index * point_count + profile_index),
-                "rail 1 vertex",
+                "rail 10002 vertex",
             )?;
             let expected = secondary.world_position
                 + secondary.primary.side * local.x
                 + secondary.primary.up * local.y;
             assert_eq!(
                 vertex.position, expected,
-                "rail 1 vertex at {position} m profile {profile_index}"
+                "rail 10002 vertex at {position} m profile {profile_index}"
             );
             // It must also equal the primary frame's mapping of offset + local.
             let combined = primary.local_to_world(DVec3::new(
@@ -957,7 +957,7 @@ fn secondary_rail_loft_uses_offset_origin_and_primary_frame() -> TestResult {
             ));
             assert_vec_close(vertex.position, combined, 1.0e-12, "combined rail mapping");
             assert_eq!(vertex.uv.x, f64::from(u));
-            assert_close(vertex.uv.y, position * 0.25, 1.0e-12, "rail 1 v");
+            assert_close(vertex.uv.y, position * 0.25, 1.0e-12, "rail 10002 v");
         }
         // The rail origin is the secondary world position, not the primary's.
         let origin_vertex = require(
@@ -967,33 +967,33 @@ fn secondary_rail_loft_uses_offset_origin_and_primary_frame() -> TestResult {
         assert_eq!(origin_vertex.position, secondary.world_position);
         assert!(
             origin_vertex.position.distance(primary.world_position) > 1.0e-3,
-            "rail 1 offset must move the origin away from Track 0"
+            "rail 10002 offset must move the origin away from Track 0"
         );
     }
 
     // Far along the offset has interpolated to -2.5 m; after the rail's end the
     // schedule is undefined even though Track 0 continues.
     let rail_at_25 = require(
-        spline.secondary_rail_at(RailIndex(1), TrackPos(25.0)),
-        "rail 1 at 25 m",
+        spline.secondary_rail_at(RailIndex(10002), TrackPos(25.0)),
+        "rail 10002 at 25 m",
     )?;
-    assert_close(rail_at_25.offset.x.0, -2.5, 1.0e-12, "rail 1 x at 25 m");
-    assert_close(rail_at_25.offset.y.0, 0.5, 1.0e-12, "rail 1 y at 25 m");
+    assert_close(rail_at_25.offset.x.0, -2.5, 1.0e-12, "rail 10002 x at 25 m");
+    assert_close(rail_at_25.offset.y.0, 0.5, 1.0e-12, "rail 10002 y at 25 m");
     assert_eq!(
         rail_at_25.world_position,
         primary_at_25.local_to_world(DVec3::new(-2.5, 0.5, 0.0))
     );
     let rail_at_50 = require(
-        spline.secondary_rail_at(RailIndex(1), TrackPos(50.0)),
-        "rail 1 at 50 m",
+        spline.secondary_rail_at(RailIndex(10002), TrackPos(50.0)),
+        "rail 10002 at 50 m",
     )?;
     assert_eq!(
         rail_at_50.world_position,
         primary_at_50.local_to_world(DVec3::new(-2.5, 0.5, 0.0))
     );
     let rail_at_0 = require(
-        spline.secondary_rail_at(RailIndex(1), TrackPos(0.0)),
-        "rail 1 at 0 m",
+        spline.secondary_rail_at(RailIndex(10002), TrackPos(0.0)),
+        "rail 10002 at 0 m",
     )?;
     assert_eq!(
         rail_at_0.world_position,
@@ -1001,28 +1001,28 @@ fn secondary_rail_loft_uses_offset_origin_and_primary_frame() -> TestResult {
     );
 
     // Normals use the primary frame: the vertical rail-1 wall faces +side.
-    let top_vertex = require(submesh.vertices.get(2), "rail 1 top vertex")?;
+    let top_vertex = require(submesh.vertices.get(2), "rail 10002 top vertex")?;
     assert_vec_close(
         top_vertex.normal,
         primary_at_0.side,
         1.0e-12,
-        "rail 1 wall normal",
+        "rail 10002 wall normal",
     );
 
     // The rail has ended at 50 m: lofting beyond its lifetime must fail with a
     // diagnostic naming the rail and the first unsupported track position.
     let beyond = LoftOptions::new(
-        RailIndex(1),
+        RailIndex(10002),
         TrackPos(50.0),
         TrackPos(60.0),
         profile.clone(),
         Material::default(),
     )
     .with_step(Meters(1.0));
-    let message = invalid_message(loft_track_spline(&spline, &beyond), "rail 1 beyond end")?;
+    let message = invalid_message(loft_track_spline(&spline, &beyond), "rail 10002 beyond end")?;
     assert!(
-        message.contains("rail 1"),
-        "message {message:?} should name rail 1"
+        message.contains("rail 10002"),
+        "message {message:?} should name rail 10002"
     );
     assert!(
         message.contains("track position 51"),

@@ -11,7 +11,7 @@ use std::process::ExitCode;
 use anyhow::{anyhow, Context as _};
 
 const USAGE: &str = "\
-openBVE 3D Route & Asset Studio — Milestone 3 viewport
+openBVE 3D Route & Asset Studio — Milestone 4 route editor
 
 USAGE:
   bve-editor [--route <route.csv>]

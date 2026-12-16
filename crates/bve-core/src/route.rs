@@ -988,7 +988,8 @@ impl RouteDocument {
         self.set_arguments(node, &[(argument_index, value.to_owned())])
     }
 
-    fn set_arguments(&mut self, node: CstNodeId, updates: &[(usize, String)]) -> Result<()> {
+    /// Patch multiple argument tokens atomically, retaining the untouched spelling.
+    pub fn set_arguments(&mut self, node: CstNodeId, updates: &[(usize, String)]) -> Result<()> {
         let (file_id, line_number, raw) = self
             .files
             .iter()
@@ -1050,6 +1051,132 @@ impl RouteDocument {
             }
         }
         *self = candidate;
+        Ok(())
+    }
+
+    /// Restore CST snapshots from the same document, retaining the high-water
+    /// mark of the ID allocator so a branched edit cannot reuse a stale ID.
+    pub fn restore_files(&mut self, snapshots: &[CstFile]) -> Result<()> {
+        let mut next = self.clone();
+        for f in snapshots {
+            let old = next
+                .files
+                .get_mut(&f.id())
+                .filter(|v| v.path() == f.path())
+                .ok_or(CoreError::UnknownFile(f.id()))?;
+            *old = f.clone();
+        }
+        next.reindex()?;
+        *self = next;
+        Ok(())
+    }
+
+    /// Delete a track expression without removing its neighbours or position marker.
+    pub fn delete_track_command(&mut self, node: CstNodeId) -> Result<()> {
+        let id = self
+            .index
+            .command_at(node)
+            .ok_or(CoreError::UnknownNode(node))?
+            .origin
+            .span
+            .file;
+        let mut next = self.clone();
+        let file = next.files.get_mut(&id).ok_or(CoreError::UnknownFile(id))?;
+        if let Some(comment) = self.marker_comment(node) {
+            file.remove_expr(comment.id());
+        }
+        file.remove_expr(node).ok_or(CoreError::UnknownNode(node))?;
+        next.reindex()?;
+        *self = next;
+        Ok(())
+    }
+
+    /// Replace the variable-length list on a native section, preserving call syntax.
+    pub fn set_aspects(&mut self, node: CstNodeId, aspects: &[SignalAspect]) -> Result<()> {
+        self.require_kind(node, "Section", |k| {
+            matches!(k, RouteCommandKind::Section(_))
+        })?;
+        if aspects.is_empty() {
+            return Err(self.syntax_for_node(node, "empty aspect list"));
+        }
+        let mut next = self.clone();
+        let f = next
+            .files
+            .values_mut()
+            .find(|f| f.expr(node).is_some())
+            .ok_or(CoreError::UnknownNode(node))?;
+        let mut raw = f
+            .expr(node)
+            .ok_or(CoreError::UnknownNode(node))?
+            .raw()
+            .to_owned();
+        let call = parse_invocation(&raw).ok_or(CoreError::UnknownNode(node))?;
+        let list = aspects
+            .iter()
+            .map(|v| v.0.to_string())
+            .collect::<Vec<_>>()
+            .join(";");
+        if let (Some(a), Some(b)) = (call.args_start, call.args_end) {
+            raw.replace_range(a..b, &list);
+        } else {
+            raw.insert_str(call.core_end, &format!(" {list}"));
+        }
+        f.replace_expr_raw(node, raw);
+        next.reindex()?;
+        next.require_kind(
+            node,
+            "Section",
+            |k| matches!(k,RouteCommandKind::Section(s) if s.aspects==aspects),
+        )?;
+        *self = next;
+        Ok(())
+    }
+
+    fn marker_comment(&self, node: CstNodeId) -> Option<&crate::CstExpr> {
+        let f = self
+            .files
+            .get(&self.index.command_at(node)?.origin.span.file)?;
+        let (line, col) = f.locate_expr(node)?;
+        f.line(line)?
+            .exprs()
+            .get(col + 1)
+            .filter(|e| e.raw().starts_with(";@studio-pose "))
+    }
+
+    /// Editor-only offsets for commands whose native grammar has no pose fields.
+    pub fn marker_pose(&self, node: CstNodeId) -> Option<Pose6> {
+        let mut words = self.marker_comment(node)?.raw().split_whitespace().skip(1);
+        let mut number = || words.next()?.parse::<f64>().ok().filter(|v| v.is_finite());
+        Some(Pose6 {
+            x: Meters(number()?),
+            y: Meters(number()?),
+            yaw: crate::AngleDegrees(number()?),
+            pitch: crate::AngleDegrees(number()?),
+            roll: crate::AngleDegrees(number()?),
+        })
+    }
+
+    fn set_marker_pose(&mut self, node: CstNodeId, p: Pose6) -> Result<()> {
+        let id = self
+            .index
+            .command_at(node)
+            .ok_or(CoreError::UnknownNode(node))?
+            .origin
+            .span
+            .file;
+        let mut next = self.clone();
+        let f = next.files.get_mut(&id).ok_or(CoreError::UnknownFile(id))?;
+        let raw = format!(
+            ";@studio-pose {} {} {} {} {}",
+            p.x.0, p.y.0, p.yaw.0, p.pitch.0, p.roll.0
+        );
+        if let Some(old) = self.marker_comment(node) {
+            f.replace_expr_raw(old.id(), raw);
+        } else {
+            f.insert_after(node, raw, &mut next.allocator);
+        }
+        next.reindex()?;
+        *self = next;
         Ok(())
     }
 
@@ -1154,6 +1281,9 @@ impl RouteDocument {
             return Err(self.wrong_kind(node, "placed structure"));
         };
         let base = match kind {
+            RouteCommandKind::Limit(_)
+            | RouteCommandKind::Stop(_)
+            | RouteCommandKind::Station(_) => return self.set_marker_pose(node, pose),
             RouteCommandKind::FreeObj(_) => 2,
             RouteCommandKind::Beacon(_) => 4,
             RouteCommandKind::SigF(_) | RouteCommandKind::FunctionalSignal(_) => 2,
@@ -1222,7 +1352,18 @@ impl RouteDocument {
         new_pos: TrackPos,
     ) -> Result<Vec<CstNodeId>> {
         let mut candidate = self.clone();
+        let marker = self.marker_comment(node).map(|e| e.id());
+        if let Some(id) = marker {
+            for file in candidate.files.values_mut() {
+                if file.remove_expr(id).is_some() {
+                    break;
+                }
+            }
+        }
         let ids = candidate.relocate_command_in_place(node, new_pos)?;
+        if let (Some(pose), Some(&new_node)) = (self.marker_pose(node), ids.get(1)) {
+            candidate.set_marker_pose(new_node, pose)?;
+        }
         let command_node = ids.get(1).copied().ok_or_else(|| {
             self.syntax_for_node(node, "relocated line did not contain a command expression")
         })?;
@@ -1440,9 +1581,23 @@ impl RouteDocument {
                 command.track_pos > track_pos && command.origin.span.file == self.root
             })
             .find_map(|command| {
-                root_file
-                    .locate_expr(command.origin.node)
-                    .map(|(line, _)| line)
+                // Position markers may live on a separate line. Inserting
+                // between one and its first command silently moves the latter.
+                let (line, _) = root_file.locate_expr(command.origin.node)?;
+                (0..=line)
+                    .rev()
+                    .find(|&i| {
+                        root_file.line(i).is_some_and(|l| {
+                            l.exprs().iter().any(|e| {
+                                let raw = e.raw().split(";;").next().unwrap_or_default().trim();
+                                parse_position_value(raw, &self.index.options.units_of_length)
+                                    .ok()
+                                    .flatten()
+                                    .is_some_and(|p| (p - command.track_pos.0).abs() < 1e-7)
+                            })
+                        })
+                    })
+                    .or(Some(line))
             })
     }
 
@@ -1478,7 +1633,14 @@ impl RouteDocument {
         track_pos: TrackPos,
         command: &str,
     ) -> Result<Vec<CstNodeId>> {
-        let content = format!("{}, {}", format_number(track_pos.0), command.trim());
+        let unit = self
+            .index
+            .options
+            .units_of_length
+            .last()
+            .copied()
+            .unwrap_or(1.);
+        let content = format!("{}, {}", format_number(track_pos.0 / unit), command.trim());
         let root_id = self.root;
         let root = self
             .files
@@ -2606,7 +2768,7 @@ impl IndexBuilder {
         let mut curves = Vec::new();
         let mut pitches = Vec::new();
         let mut heights = Vec::new();
-        let mut last_rails: BTreeMap<u8, RailState> = BTreeMap::new();
+        let mut last_rails: BTreeMap<u32, RailState> = BTreeMap::new();
 
         for pending in self.pending {
             let mut kind = match pending.kind {
@@ -2689,7 +2851,7 @@ impl IndexBuilder {
 
 fn resolve_rail_intent(
     intent: RailIntent,
-    last_rails: &mut BTreeMap<u8, RailState>,
+    last_rails: &mut BTreeMap<u32, RailState>,
 ) -> RailCommand {
     let previous = last_rails.get(&intent.rail.0).copied().unwrap_or_default();
     let resets_cycle = !matches!(
@@ -2944,9 +3106,12 @@ fn required_rail_index(
 }
 
 fn parse_rail_index(text: &str, source: &mut Source<'_>) -> Result<RailIndex> {
+    if let Ok(id) = text.trim().parse::<u32>() {
+        return Ok(RailIndex(id));
+    }
     let value = parse_nonnegative(text, "RailIndex", source)?;
-    let rail = u8::try_from(value)
-        .map_err(|_| source.error(format!("RailIndex {value} must fit in 0..=255")))?;
+    let rail = u32::try_from(value)
+        .map_err(|_| source.error(format!("RailIndex {value} must fit in 0..=4294967295")))?;
     Ok(RailIndex::new(rail))
 }
 

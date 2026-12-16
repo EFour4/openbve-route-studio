@@ -402,7 +402,7 @@ enum DrawLayer {
     Ground,
     Filler,
     Structure,
-    Rail(u8),
+    Rail(u32),
     Object,
     Procedural,
 }
@@ -713,6 +713,43 @@ impl RouteRenderer {
     /// Number of procedural meshes reserved at the start of the mesh table.
     fn procedural_mesh_count(&self) -> usize {
         self.procedural_mesh_ids.len()
+    }
+
+    /// Retire transient span variants when a rail drag changes the gap.
+    /// Material textures stay shared. Procedural meshes occupy a fixed prefix.
+    pub(crate) fn retire(&mut self, keys: &[AssetKey]) {
+        let mut removed = Vec::new();
+        for key in keys {
+            self.uploaded_assets.remove(key);
+            if let Some(asset) = self.gpu_assets.remove(key) {
+                removed.extend(asset.parts.into_iter().flat_map(|p| p.submeshes));
+            }
+        }
+        if removed.is_empty() {
+            return;
+        }
+        let mut remap = vec![0; self.gpu_meshes.len()];
+        for i in removed {
+            remap[i] = usize::MAX;
+        }
+        let mut dest = 0;
+        let mut slots = remap.iter_mut();
+        self.gpu_meshes.retain(|_| {
+            let Some(slot) = slots.next() else {
+                return true;
+            };
+            if *slot == usize::MAX {
+                return false;
+            }
+            *slot = dest;
+            dest += 1;
+            true
+        });
+        for asset in self.gpu_assets.values_mut() {
+            for i in asset.parts.iter_mut().flat_map(|p| &mut p.submeshes) {
+                *i = remap[*i];
+            }
+        }
     }
 
     /// Clears streamed assets/textures when a new route is opened. Pipelines,
@@ -1231,7 +1268,13 @@ impl RouteRenderer {
                 }
             }
         }
-        let mut depth_lines: Vec<LineVertex> = Vec::new();
+        let mut depth_lines: Vec<LineVertex> = Vec::with_capacity(input.scene.overlays.len() * 2);
+        for &(points, color) in &input.scene.overlays {
+            depth_lines.extend(points.map(|p| LineVertex {
+                position: camera_relative_point(p, input.pose.position),
+                color,
+            }));
+        }
         if input.settings.visibility.show_grid {
             build_grid_lines(input.pose.position, &mut depth_lines);
         }
@@ -1832,7 +1875,7 @@ fn reflection() -> DMat4 {
 }
 
 /// `M_rh_rel = S * T(-camera_lh) * M_lh * S` cast to `f32` for the GPU.
-fn camera_relative_rh(world: DMat4, camera_lh: DVec3) -> Mat4 {
+pub(crate) fn camera_relative_rh(world: DMat4, camera_lh: DVec3) -> Mat4 {
     let s = reflection();
     let relative = DMat4::from_translation(-camera_lh) * world;
     (s * relative * s).as_mat4()

@@ -212,6 +212,8 @@ impl EntityKind {
 /// Exact CST/source provenance for an inspected item.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Provenance {
+    /// Editable expression identity, independent of line and entity order.
+    pub node: Option<CstNodeId>,
     /// Source `.csv` file path as loaded by `bve-core`.
     pub file: PathBuf,
     /// One-based physical line number in `file`.
@@ -291,7 +293,7 @@ impl AssetRef {
     }
 }
 
-/// Beacon domain data displayed in the read-only inspector.
+/// Beacon domain data displayed in the inspector.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BeaconInfo {
     /// Plugin-defined type.
@@ -357,7 +359,7 @@ pub struct Entity {
     /// Authored command track position in metres.
     pub source_track_pos: f64,
     /// Rail index the entity is attached to (0 when not rail-specific).
-    pub rail: u8,
+    pub rail: u32,
     /// Authored pose relative to the rail, when applicable.
     pub pose: Option<PoseDisplay>,
     /// CST provenance of the command that created/configured this entity.
@@ -453,6 +455,8 @@ pub struct SceneCounts {
 /// Fully planned route scene, ready for parallel asset streaming and rendering.
 #[derive(Clone, Debug)]
 pub struct RouteScene {
+    /// Native world-space segments, transformed only when filling the depth-tested line buffer.
+    pub overlays: Vec<([DVec3; 2], [f32; 4])>,
     /// Lighting and sky schedule.
     pub environment: bve_core::Environment,
     /// Authored sky images loaded by the normal asset queue.
@@ -488,6 +492,19 @@ pub struct RouteScene {
 }
 
 impl RouteScene {
+    /// Unique authored rail IDs, independent of the largest ID.
+    pub fn rail_ids(&self) -> Vec<u32> {
+        let mut ids = vec![0];
+        ids.extend(
+            self.entities
+                .iter()
+                .filter(|e| e.kind == EntityKind::Rail)
+                .map(|e| e.rail),
+        );
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
     /// Builds a complete scene from a loaded route document.
     ///
     /// Only route parsing and CPU scene planning happen here; assets are not
@@ -521,6 +538,7 @@ impl RouteScene {
         let provenance = build_provenance_index(document);
 
         let mut builder = SceneBuilder {
+            document,
             index,
             spline: &spline,
             extent,
@@ -599,6 +617,7 @@ impl RouteScene {
         let build_ms = started.elapsed().as_secs_f64() * 1000.0;
 
         let mut scene = Self {
+            overlays: vec![],
             environment: index.environment.clone(),
             backgrounds,
             route_path,
@@ -762,6 +781,7 @@ fn cycle_member(
 }
 
 struct SceneBuilder<'a> {
+    document: &'a RouteDocument,
     index: &'a RouteIndex,
     spline: &'a TrackSpline,
     extent: f64,
@@ -777,7 +797,7 @@ struct SceneBuilder<'a> {
     provenance: HashMap<CstNodeId, ProvenanceBase>,
     asset_cache: HashMap<(StructureKind, i32), ResolvedAsset>,
     signal_cache: HashMap<SignalIndex, ResolvedAsset>,
-    frame_cache: HashMap<(u8, u64), DMat4>,
+    frame_cache: HashMap<(u32, u64), DMat4>,
     provenance_cache: HashMap<(CstNodeId, String), Arc<Provenance>>,
 }
 
@@ -787,7 +807,7 @@ struct EntitySpec {
     label: String,
     track_pos: f64,
     source_track_pos: f64,
-    rail: u8,
+    rail: u32,
     pose: Option<PoseDisplay>,
     provenance: Arc<Provenance>,
     asset: Option<Arc<AssetRef>>,
@@ -943,6 +963,7 @@ impl<'a> SceneBuilder<'a> {
         }
         let value = if let Some(base) = self.provenance.get(&origin.node) {
             Provenance {
+                node: Some(origin.node),
                 file: base.file.clone(),
                 line: base.line,
                 raw: base.raw.clone(),
@@ -965,7 +986,7 @@ impl<'a> SceneBuilder<'a> {
 
     // Repeating structures use a longitudinal scale so the authored nominal
     // interval (not the mesh bounds, which often overlap) ends at the joint.
-    fn block_world(&mut self, rail: u8, start: f64) -> Option<DMat4> {
+    fn block_world(&mut self, rail: u32, start: f64) -> Option<DMat4> {
         let key = (rail, start.to_bits());
         if let Some(world) = self.frame_cache.get(&key) {
             return Some(*world);
@@ -988,7 +1009,7 @@ impl<'a> SceneBuilder<'a> {
         Some(world)
     }
 
-    fn block_or_primary(&mut self, rail: u8, start: f64) -> Option<DMat4> {
+    fn block_or_primary(&mut self, rail: u32, start: f64) -> Option<DMat4> {
         self.block_world(rail, start).or_else(|| {
             self.fallback_rail_frames += 1;
             self.block_world(0, start)
@@ -1008,7 +1029,7 @@ impl<'a> SceneBuilder<'a> {
         label: String,
         track_pos: f64,
         source_track_pos: f64,
-        rail: u8,
+        rail: u32,
         pose: Option<PoseDisplay>,
         provenance: Arc<Provenance>,
         resolved: ResolvedAsset,
@@ -1052,7 +1073,7 @@ impl<'a> SceneBuilder<'a> {
                 .or_default()
                 .push(command);
         }
-        let mut active: BTreeMap<u8, RailState> = BTreeMap::new();
+        let mut active: BTreeMap<u32, RailState> = BTreeMap::new();
         active.insert(
             0,
             RailState {
@@ -1106,7 +1127,7 @@ impl<'a> SceneBuilder<'a> {
             if !self.has_length(block_start) {
                 continue;
             }
-            let active_snapshot: Vec<(u8, RailState)> = active
+            let active_snapshot: Vec<(u32, RailState)> = active
                 .iter()
                 .map(|(rail, state)| (*rail, state.clone()))
                 .collect();
@@ -1274,7 +1295,7 @@ impl<'a> SceneBuilder<'a> {
         kind: EntityKind,
         table: StructureKind,
         table_label: &str,
-        rail: u8,
+        rail: u32,
         state: &SideState,
         block: usize,
         block_start: f64,
@@ -1966,6 +1987,11 @@ impl<'a> SceneBuilder<'a> {
             let Some(base) = self.primary_frame(limit.track_pos.0) else {
                 continue;
             };
+            let marker_pose = self
+                .document
+                .marker_pose(limit.origin.node)
+                .unwrap_or_default();
+            let base = pose_world(&base, &marker_pose);
             let provenance = self.command_provenance(limit.origin, "Track.Limit");
             let side = match limit.post {
                 -1 => -2.7,
@@ -2006,7 +2032,7 @@ impl<'a> SceneBuilder<'a> {
                 track_pos: limit.track_pos.0,
                 source_track_pos: limit.track_pos.0,
                 rail: 0,
-                pose: None,
+                pose: Some(marker_pose.into()),
                 provenance,
                 asset: None,
                 beacon: None,
@@ -2024,6 +2050,11 @@ impl<'a> SceneBuilder<'a> {
             let Some(base) = self.primary_frame(stop.track_pos.0) else {
                 continue;
             };
+            let marker_pose = self
+                .document
+                .marker_pose(stop.origin.node)
+                .unwrap_or_default();
+            let base = pose_world(&base, &marker_pose);
             let provenance = self.command_provenance(stop.origin, "Track.Stop");
             let side = if stop.direction < 0 { -2.8 } else { 2.8 };
             let procedural = vec![
@@ -2067,7 +2098,7 @@ impl<'a> SceneBuilder<'a> {
                 track_pos: stop.track_pos.0,
                 source_track_pos: stop.track_pos.0,
                 rail: 0,
-                pose: None,
+                pose: Some(marker_pose.into()),
                 provenance,
                 asset: None,
                 beacon: None,
@@ -2087,6 +2118,11 @@ impl<'a> SceneBuilder<'a> {
             let Some(base) = self.primary_frame(station.track_pos.0) else {
                 continue;
             };
+            let marker_pose = self
+                .document
+                .marker_pose(station.origin.node)
+                .unwrap_or_default();
+            let base = pose_world(&base, &marker_pose);
             let provenance = self.command_provenance(station.origin, "Track.Sta");
             let palette = [
                 [0.15, 0.75, 1.0, 1.0],
@@ -2155,7 +2191,7 @@ impl<'a> SceneBuilder<'a> {
                 track_pos: station.track_pos.0,
                 source_track_pos: station.track_pos.0,
                 rail: 0,
-                pose: None,
+                pose: Some(marker_pose.into()),
                 provenance,
                 asset: None,
                 beacon: None,

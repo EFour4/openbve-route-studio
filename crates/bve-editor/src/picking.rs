@@ -77,9 +77,20 @@ impl PickIndex {
     /// not require a rebuild.
     #[must_use]
     pub fn build(scene: &RouteScene, library: &AssetLibrary) -> Self {
+        let mut index = Self {
+            bvh: Bvh::default(),
+            shapes: Vec::new(),
+            build_ms: 0.,
+        };
+        index.refit(scene, library);
+        index
+    }
+
+    pub(crate) fn refit(&mut self, scene: &RouteScene, library: &AssetLibrary) {
         let started = Instant::now();
-        let mut shapes = Vec::new();
-        let mut bounds = Vec::new();
+        let shapes = &mut self.shapes;
+        shapes.clear();
+        let mut bounds = Vec::with_capacity(shapes.capacity());
 
         for placement in &scene.placements {
             let Some(asset) = library.get(&placement.asset) else {
@@ -114,12 +125,8 @@ impl PickIndex {
                 bounds.push(aabb);
             }
         }
-        let bvh = Bvh::build(&bounds);
-        Self {
-            bvh,
-            shapes,
-            build_ms: started.elapsed().as_secs_f64() * 1000.0,
-        }
+        self.bvh.refit(&bounds);
+        self.build_ms = started.elapsed().as_secs_f64() * 1000.;
     }
 
     /// Number of pickable shapes indexed.

@@ -707,7 +707,7 @@ mod tests {
         )
     }
 
-    fn rail_command(track_pos: f64, rail: u8, x: f64, y: f64) -> RailCommand {
+    fn rail_command(track_pos: f64, rail: u32, x: f64, y: f64) -> RailCommand {
         RailCommand {
             origin: CommandOrigin {
                 node: CstNodeId(1),

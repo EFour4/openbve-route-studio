@@ -121,7 +121,7 @@ fn numeric_prefixes_ties_whitespace_and_bounds() -> TestResult {
 #[test]
 fn errors_are_local_to_the_expression_and_original_include() -> TestResult {
     let dir = TempDir::new("legacy-includes")?;
-    dir.write("Config/part.csv","With Track\n.Rail 999;1;2,.Pitch oops,.FutureThing 5,.Pitch 20\n$If(0)\n.Crack 0;1\n$EndIf()\n25,.Ground,.Crack 0;1\n")?;
+    dir.write("Config/part.csv","With Track\n.Rail 4294967296;1;2,.Pitch oops,.FutureThing 5,.Pitch 20\n$If(0)\n.Crack 0;1\n$EndIf()\n25,.Ground,.Crack 0;1\n")?;
     let path=dir.write("Config/main.csv","$Include(Config\\part.csv:100;2;missing.csv;3)\nTrack.Section 0;2;;\nTrack.SigF\n$Include(main.csv)\n150,Track.Pitch 0\n")?;
     let doc = RouteDocument::load(path)?;
     let i = doc.index();
@@ -267,7 +267,7 @@ Structure.Rail(1.0) track.csv
 Texture.Background(nope) invalid.png
 Cycle.Ground(4) bad
 With Track
-0,.Pole 256,.Beacon 1
+0,.Pole 4294967296,.Beacon 1
 25,.FreeObj 0;3
 50,.RailType 0;1",
     )?;

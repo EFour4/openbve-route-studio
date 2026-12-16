@@ -341,6 +341,25 @@ impl CstFile {
         Some(())
     }
 
+    pub(crate) fn insert_after(
+        &mut self,
+        node: CstNodeId,
+        raw: String,
+        allocator: &mut IdAllocator,
+    ) -> Option<()> {
+        let (line, index) = self.locate_expr(node)?;
+        self.lines[line].exprs.insert(
+            index + 1,
+            CstExpr {
+                id: allocator.alloc_node(),
+                raw,
+                span: Span::default(),
+            },
+        );
+        self.refresh_spans();
+        Some(())
+    }
+
     /// Removes an expression. If it was the line's only expression, the whole
     /// line and its terminator are removed; otherwise exactly one comma
     /// separator is removed with it. Returns the removed raw text.

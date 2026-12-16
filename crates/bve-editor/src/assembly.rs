@@ -48,6 +48,7 @@ pub struct AssemblyPart {
 /// Flat preview assembly of an `.animated` file.
 #[derive(Clone, Debug, Default)]
 pub struct AssemblyResult {
+    aspect: u32,
     /// Emitted mesh parts. Nested `.animated` states/includes are flattened.
     pub parts: Vec<AssemblyPart>,
     /// Non-fatal issues encountered while resolving parts.
@@ -59,7 +60,19 @@ pub struct AssemblyResult {
 /// Returns `Err` only when the root file itself cannot be read or parsed;
 /// missing nested files become warnings and are skipped.
 pub fn assemble_animated(path: &Path, context: &LoadContext) -> Result<AssemblyResult, String> {
-    let mut result = AssemblyResult::default();
+    assemble_at_aspect(path, context, 0)
+}
+
+/// Evaluate every nested state, transform and atlas expression at the same aspect.
+pub fn assemble_at_aspect(
+    path: &Path,
+    context: &LoadContext,
+    aspect: u32,
+) -> Result<AssemblyResult, String> {
+    let mut result = AssemblyResult {
+        aspect,
+        ..Default::default()
+    };
     let mut stack = Vec::new();
     assemble_path(
         path,
@@ -206,6 +219,7 @@ fn assemble_object(
         return;
     }
     let preview = bve_formats::function::FunctionContext::new()
+        .with_variable("section", f64::from(result.aspect))
         .with_variable("time", 18. * 3600. + 27. * 60. + 8.)
         .with_variable("trackdistance", 5.)
         .with_variable("distancenextstation", 100.);

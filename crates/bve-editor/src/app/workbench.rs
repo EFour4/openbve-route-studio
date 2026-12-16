@@ -1,0 +1,727 @@
+//! Editing gestures and file actions share a single commit boundary.
+use super::*;
+use crate::{
+    asset::{load_assets_blocking, AssetKey},
+    edits,
+    gizmo::{Gizmo, Interaction, Mode, Pointer},
+    live,
+    payload::Decoder,
+    tools::Draft,
+};
+use bve_core::{
+    AssetKind, CstNodeId, RouteCommandKind as K, SectionIndex, StructureKind, TrackPos,
+};
+
+#[derive(Default)]
+pub(super) struct Workspace {
+    pub current: Option<Draft>,
+    pub discard: Option<(PathBuf, bool)>,
+    handle_pressed: bool,
+    transient: Vec<AssetKey>,
+    closing: bool,
+    allow_close: bool,
+    gizmo: Gizmo,
+    decoder: Decoder,
+    preview: Option<(SectionIndex, u32)>,
+    colors: bool,
+    palette: bool,
+    filter: String,
+    pub(super) placing: Option<i64>,
+    diff: Option<Vec<String>>,
+    no_backup: bool,
+    dirty_title: String,
+}
+
+impl LoadedRoute {
+    fn load_missing(&mut self, mut keys: Vec<AssetKey>) {
+        keys.retain(|k| {
+            !self.library.assets.contains_key(k) && !self.library.failed.contains_key(k)
+        });
+        if keys.is_empty() {
+            return;
+        }
+        for result in load_assets_blocking(&keys, &LoadContext::from_document(&self.history.doc)) {
+            self.library.insert(result);
+        }
+    }
+}
+impl EditorApp {
+    pub(super) fn is_dirty(&self) -> bool {
+        self.route
+            .as_ref()
+            .is_some_and(|r| !r.history.dirty.is_empty())
+    }
+    pub(super) fn dirty_label(&self, ui: &mut egui::Ui) {
+        if let Some(r) = &self.route {
+            if !r.history.dirty.is_empty() {
+                ui.colored_label(egui::Color32::GOLD, r.history.names());
+            }
+        }
+    }
+    fn modal(&self) -> bool {
+        self.browser.open
+            || self.work.diff.is_some()
+            || self.work.discard.is_some()
+            || self.work.closing
+    }
+    pub(super) fn select_entity(&mut self) {
+        self.work.current = self.route.as_ref().and_then(|r| {
+            let e = r.scene.entity(self.selected?)?;
+            if e.kind == EntityKind::Rail && !self.work.gizmo.handles {
+                return None;
+            }
+            Draft::read(&r.history.doc, e.provenance.node?)
+        });
+    }
+    fn node(&self) -> Option<CstNodeId> {
+        self.work.current.as_ref().map(|v| v.node)
+    }
+    fn select_node(&mut self, node: Option<CstNodeId>) {
+        let Some(r) = &self.route else { return };
+        self.selected_hit = None;
+        self.work.current = node.and_then(|n| Draft::read(&r.history.doc, n));
+        self.selected = node.and_then(|n| {
+            r.scene
+                .entities
+                .iter()
+                .find(|e| e.provenance.node == Some(n))
+                .map(|e| e.id)
+        });
+    }
+    fn present(&mut self, scene: RouteScene, node: Option<CstNodeId>) {
+        let Some(r) = &mut self.route else { return };
+        let keys = scene
+            .asset_keys
+            .iter()
+            .filter(|k| !self.streaming || !r.scene.asset_keys.contains(k))
+            .cloned()
+            .collect();
+        let expired = self
+            .work
+            .transient
+            .drain(..)
+            .filter(|k| !scene.asset_keys.contains(k))
+            .collect::<Vec<_>>();
+        self.renderer.retire(&expired);
+        for k in expired {
+            r.library.assets.remove(&k);
+            r.library.failed.remove(&k);
+        }
+        r.scene = scene;
+        r.load_missing(keys);
+        r.route_warnings = r.history.doc.index().warnings.clone();
+        r.scene.refresh_bounds(&r.library);
+        self.pick_stale = true;
+        self.pick_index = None;
+        self.work.preview = None;
+        self.select_node(node);
+    }
+    fn change(
+        &mut self,
+        edit: impl FnOnce(&mut RouteDocument) -> Result<Option<CstNodeId>>,
+    ) -> Result<()> {
+        let selection = self.node();
+        let Some(r) = &mut self.route else {
+            return Ok(());
+        };
+        let mut next = r.history.doc.clone();
+        let node = edit(&mut next)?;
+        let scene = RouteScene::build(&next)?;
+        r.history.commit(next, selection)?;
+        self.present(scene, node);
+        Ok(())
+    }
+    fn history_step(&mut self, redo: bool) -> Result<()> {
+        let selection = self.node();
+        if let Some(r) = &mut self.route {
+            if let Some((scene, node)) = r.history.step(redo, selection)? {
+                self.present(scene, node);
+            }
+        }
+        Ok(())
+    }
+    fn reset_draft(&mut self) {
+        self.work.gizmo.cancel();
+        if let Some(r) = &self.route {
+            if let Ok(scene) = RouteScene::build(&r.history.doc) {
+                self.present(scene, self.node());
+            }
+        }
+    }
+    fn finish(&mut self) {
+        let Some(d) = self.work.current.clone() else {
+            return;
+        };
+        if self
+            .route
+            .as_ref()
+            .and_then(|r| Draft::read(&r.history.doc, d.node))
+            .as_ref()
+            == Some(&d)
+        {
+            return;
+        }
+        if let Err(e) = self.change(|doc| d.apply(doc).map(Some)) {
+            self.last_error = Some(format!("{e:#}"));
+            self.reset_draft();
+        }
+    }
+    fn update_draft(&mut self, old: Draft) {
+        if let (Some(d), Some(r)) = (&self.work.current, &mut self.route) {
+            if d == &old {
+                return;
+            }
+            if let Err(e) = live::preview(&mut r.scene, &r.history.doc, &old, d, &r.library) {
+                self.last_error = Some(e.to_string());
+                self.work.current = Some(old);
+            }
+            if self
+                .work
+                .current
+                .as_ref()
+                .is_some_and(|v| matches!(v.kind, K::Rail(_)))
+            {
+                let mut transient = r
+                    .scene
+                    .placements
+                    .iter()
+                    .filter(|p| {
+                        p.asset.is_span() && r.scene.asset_keys.binary_search(&p.asset).is_err()
+                    })
+                    .map(|p| p.asset.clone())
+                    .collect::<Vec<_>>();
+                transient.sort();
+                transient.dedup();
+                let expired = self
+                    .work
+                    .transient
+                    .drain(..)
+                    .filter(|k| transient.binary_search(k).is_err())
+                    .collect::<Vec<_>>();
+                self.renderer.retire(&expired);
+                for k in expired {
+                    r.library.assets.remove(&k);
+                    r.library.failed.remove(&k);
+                }
+                r.load_missing(transient.clone());
+                if !transient.is_empty() {
+                    r.scene.refresh_bounds(&r.library);
+                }
+                self.work.transient = transient;
+            }
+            if let Some(index) = &mut self.pick_index {
+                index.refit(&r.scene, &r.library);
+                self.pick_stale = false;
+            } else {
+                self.pick_stale = true;
+            }
+        }
+    }
+    fn duplicate(&mut self) -> Result<()> {
+        let Some(d) = self
+            .work
+            .current
+            .clone()
+            .filter(|d| matches!(d.kind, K::FreeObj(_)))
+        else {
+            return Ok(());
+        };
+        self.change(|doc| {
+            let raw = doc
+                .files()
+                .find_map(|f| f.expr(d.node))
+                .ok_or_else(|| anyhow!("CST"))?
+                .raw();
+            let call = bve_core::parse_invocation(raw).ok_or_else(|| anyhow!("FreeObj"))?;
+            let copy = format!("Track.FreeObj{}", &raw[call.name_end..]);
+            edits::insert(doc, d.pos, &copy).map(Some)
+        })
+    }
+    fn remove_selection(&mut self) -> Result<()> {
+        let Some(d) = self
+            .work
+            .current
+            .clone()
+            .filter(|d| matches!(d.kind, K::FreeObj(_) | K::Beacon(_)))
+        else {
+            return Ok(());
+        };
+        self.change(|doc| {
+            doc.delete_track_command(d.node)?;
+            Ok(None)
+        })
+    }
+    pub(super) fn place_at_hit(&mut self) {
+        let Some(id) = self.work.placing else { return };
+        let (Some(r), Some(hit)) = (&self.route, &self.selected_hit) else {
+            return;
+        };
+        let Some(e) = r
+            .scene
+            .entity(hit.entity)
+            .filter(|e| e.kind == EntityKind::Rail)
+        else {
+            return;
+        };
+        let rail = e.rail;
+        let Some(frame) = r
+            .scene
+            .spline
+            .attachment_frame(RailIndex(rail), TrackPos(e.track_pos))
+        else {
+            return;
+        };
+        let dz = frame
+            .inverse()
+            .transform_point3(hit.point)
+            .z
+            .clamp(0., r.scene.block_length - 1e-6);
+        let pos = TrackPos((e.track_pos + dz).min(r.scene.extent));
+        let raw = if id < 0 {
+            "Track.Beacon 0;-1;0;0".to_owned()
+        } else {
+            format!("Track.FreeObj {rail};{id}")
+        };
+        self.work.placing = None;
+        if let Err(e) = self.change(|doc| edits::insert(doc, pos, &raw).map(Some)) {
+            self.last_error = Some(e.to_string());
+        }
+    }
+    pub(super) fn edit_inspector(&mut self, ui: &mut egui::Ui) {
+        let lang = Locale::current(ui);
+        let Some(r) = &mut self.route else { return };
+        let Some(d) = &mut self.work.current else {
+            return;
+        };
+        let old = d.clone();
+        let mut commit = false;
+        let mut aspect = None;
+        let height = ui.available_height() * 0.67;
+        egui::ScrollArea::vertical()
+            .id_salt("edit")
+            .max_height(height)
+            .show(ui, |ui| {
+                ui.push_id(d.node.0, |ui| {
+                    if matches!(d.kind, K::SigF(_) | K::Section(_)) {
+                        if let Some(target) = d.target(&r.history.doc) {
+                            if let Some(section) = r.history.doc.index().sections.get(target.0) {
+                                let max = section
+                                    .aspects
+                                    .iter()
+                                    .map(|v| v.0)
+                                    .max()
+                                    .unwrap_or(1)
+                                    .max(1);
+                                let mut value = self
+                                    .work
+                                    .preview
+                                    .filter(|(i, _)| *i == target)
+                                    .map_or(0, |(_, v)| v);
+                                ui.strong(lang.tr("Live signal aspect"));
+                                if ui
+                                    .add(
+                                        egui::Slider::new(&mut value, 0..=max)
+                                            .text(lang.tr("Aspect")),
+                                    )
+                                    .changed()
+                                {
+                                    aspect = Some((target, value));
+                                }
+                            }
+                        } else {
+                            ui.label(lang.tr("No governed section"));
+                        }
+                    }
+                    commit = d.inspector(ui, &mut self.work.decoder);
+                });
+            });
+        if let Some((i, v)) = aspect {
+            if let Some((prev, _)) = self.work.preview.filter(|(p, _)| *p != i) {
+                live::aspect(&mut r.scene, r.history.doc.index(), prev, 0);
+            }
+            let keys = live::aspect(&mut r.scene, r.history.doc.index(), i, v);
+            r.load_missing(keys);
+            r.scene.refresh_bounds(&r.library);
+            self.work.preview = Some((i, v));
+            self.pick_stale = true;
+        }
+        if commit {
+            self.finish();
+        } else {
+            self.update_draft(old);
+        }
+        ui.separator();
+    }
+    pub(super) fn edit_viewport(
+        &mut self,
+        ui: &egui::Ui,
+        response: &egui::Response,
+        rect: egui::Rect,
+        camera: CameraPose,
+    ) -> bool {
+        let disabled = self.modal();
+        let Some(r) = &mut self.route else {
+            return false;
+        };
+        let scene = &mut r.scene;
+        scene.overlays.clear();
+        live::links(
+            scene,
+            &r.history.doc,
+            self.work.current.as_ref(),
+            self.work.colors,
+            self.settings.visibility.layers.signals_sections,
+        );
+        if disabled {
+            return true;
+        }
+        let (mouse, down, press) = ui.input(|i| {
+            (
+                i.pointer.interact_pos(),
+                i.pointer.primary_down(),
+                i.pointer.primary_pressed() && !i.modifiers.alt,
+            )
+        });
+        if self.work.handle_pressed {
+            self.work.handle_pressed = down;
+            return true;
+        }
+        let p = mouse.unwrap_or(rect.min) - rect.min;
+        let pointer = Pointer {
+            camera,
+            size: DVec2::new(rect.width().into(), rect.height().into()),
+            mouse: DVec2::new(p.x.into(), p.y.into()),
+            press: press && response.hovered() && self.work.placing.is_none(),
+            down,
+        };
+        match self
+            .work
+            .gizmo
+            .interact(scene, &r.history.doc, self.work.current.as_ref(), pointer)
+        {
+            Interaction::None => false,
+            Interaction::Begin => true,
+            Interaction::Select(node) => {
+                self.work.handle_pressed = down;
+                self.select_node(Some(node));
+                true
+            }
+            Interaction::Release(d) => {
+                if let Some(old) = self.work.current.replace(*d) {
+                    self.update_draft(old);
+                }
+                self.finish();
+                true
+            }
+            Interaction::Update(d) => {
+                if let Some(old) = self.work.current.replace(*d) {
+                    self.update_draft(old);
+                }
+                true
+            }
+        }
+    }
+
+    pub(super) fn edit_toolbar(&mut self, ui: &mut egui::Ui) {
+        if self.route.is_none() {
+            return;
+        }
+        let lang = self.locale;
+        let keys = !self.modal() && !ui.ctx().egui_wants_keyboard_input();
+        let shortcut = |k| keys && ui.input(|i| i.modifiers.command && i.key_pressed(k));
+        use egui::Key;
+        let mut undo = shortcut(Key::Z) && !ui.input(|i| i.modifiers.shift);
+        let mut redo = shortcut(Key::Y) || (shortcut(Key::Z) && !undo);
+        let mut duplicate = shortcut(Key::D);
+        let mut delete = keys && ui.input(|i| i.key_pressed(Key::Delete));
+        let mut save = shortcut(Key::S);
+        if keys && ui.input(|i| i.key_pressed(Key::Escape)) {
+            if self.work.gizmo.active() {
+                self.reset_draft();
+            } else {
+                self.work.placing = None;
+                self.select_node(None);
+            }
+        }
+        let enabled = !self.modal() && !self.work.gizmo.active();
+        let hot = keys
+            && self.work.current.is_some()
+            && ui.input(|i| !i.modifiers.command && !i.pointer.secondary_down());
+        egui::Panel::top("authoring").show(ui, |ui| {
+            ui.add_enabled_ui(enabled, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    undo |= ui.button(lang.tr("Undo")).on_hover_text("Ctrl+Z").clicked();
+                    redo |= ui.button(lang.tr("Redo")).on_hover_text("Ctrl+Y").clicked();
+                    save |= ui
+                        .button(lang.tr("Save…"))
+                        .on_hover_text("Ctrl+S")
+                        .clicked();
+                    self.dirty_label(ui);
+                    ui.separator();
+                    let g = &mut self.work.gizmo;
+                    for (key, mode, name) in [
+                        (Key::W, Mode::Translate, "W Move"),
+                        (Key::E, Mode::Rotate, "E Rotate"),
+                        (Key::T, Mode::Slide, "T Slide"),
+                    ] {
+                        if hot && ui.input(|i| i.key_pressed(key)) {
+                            g.mode = mode;
+                        }
+                        ui.selectable_value(&mut g.mode, mode, lang.tr(name));
+                    }
+                    ui.selectable_value(&mut g.local, false, lang.tr("Track chord"));
+                    ui.selectable_value(&mut g.local, true, lang.tr("Local"));
+                    ui.checkbox(&mut g.snap, lang.tr("Snap"));
+                    egui::ComboBox::from_id_salt("metres")
+                        .width(60.)
+                        .selected_text(format!("{} m", g.step))
+                        .show_ui(ui, |ui| {
+                            for step in [0.01, 0.1, 0.5, 1.] {
+                                ui.selectable_value(&mut g.step, step, format!("{step} m"));
+                            }
+                        });
+                    egui::ComboBox::from_id_salt("degrees")
+                        .width(48.)
+                        .selected_text(format!("{}°", g.angle))
+                        .show_ui(ui, |ui| {
+                            for angle in [1., 5., 15.] {
+                                ui.selectable_value(&mut g.angle, angle, format!("{angle}°"));
+                            }
+                        });
+                    ui.separator();
+                    ui.checkbox(&mut g.handles, lang.tr("Track handles"));
+                    ui.checkbox(&mut self.work.colors, lang.tr("Section colors"));
+                    ui.toggle_value(&mut self.work.palette, lang.tr("Asset palette"));
+                    if ui.button(lang.tr("+ Beacon")).clicked() {
+                        self.work.placing = Some(-1);
+                    }
+                    if self.work.placing.is_some() {
+                        ui.colored_label(egui::Color32::GOLD, lang.tr("Pick rail · Esc cancel"));
+                    }
+                    if let Some(v) = &self.work.current {
+                        if matches!(v.kind, K::FreeObj(_)) {
+                            duplicate |= ui
+                                .button(lang.tr("Duplicate"))
+                                .on_hover_text("Ctrl+D")
+                                .clicked();
+                        }
+                        if matches!(v.kind, K::Beacon(_) | K::FreeObj(_)) {
+                            delete |= ui.button(lang.tr("Delete")).clicked();
+                        }
+                    }
+                })
+            });
+        });
+        if !enabled {
+            return;
+        }
+        let result = if undo || redo {
+            self.history_step(redo)
+        } else if duplicate {
+            self.duplicate()
+        } else if delete {
+            self.remove_selection()
+        } else {
+            Ok(())
+        };
+        if let Err(e) = result {
+            self.last_error = Some(e.to_string());
+        }
+        if save {
+            self.work.diff = self.route.as_ref().map(|r| r.history.diff());
+        }
+    }
+
+    pub(super) fn edit_dialogs(&mut self, ctx: &egui::Context) {
+        let lang = self.locale;
+        let Some(r) = &mut self.route else { return };
+        let name = r
+            .scene
+            .route_path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy();
+        let title = format!(
+            "{} — {name} {}",
+            lang.tr("openBVE Route Studio"),
+            r.history.names()
+        );
+        if title != self.work.dirty_title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.work.dirty_title = title;
+        }
+        if !r.history.dirty.is_empty()
+            && !self.work.allow_close
+            && ctx.input(|i| i.viewport().close_requested())
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.work.closing = true;
+        }
+        if self.work.palette {
+            let mut choice = None;
+            let mut inspect = None;
+            egui::Window::new(lang.tr("Asset palette"))
+                .open(&mut self.work.palette)
+                .default_width(360.)
+                .show(ctx, |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.work.filter)
+                            .hint_text(lang.tr("Filter label, raw command, asset path…")),
+                    );
+                    let search = self.work.filter.to_lowercase();
+                    let entries = r
+                        .history
+                        .doc
+                        .index()
+                        .assets
+                        .entries()
+                        .iter()
+                        .filter(|e| {
+                            e.kind == AssetKind::Structure(StructureKind::FreeObj)
+                                && (search.is_empty()
+                                    || e.declared_path.to_lowercase().contains(&search)
+                                    || e.index.to_string().contains(&search))
+                        })
+                        .collect::<Vec<_>>();
+                    egui::ScrollArea::both().max_height(390.).show_rows(
+                        ui,
+                        60.,
+                        entries.len(),
+                        |ui, rows| {
+                            for e in &entries[rows] {
+                                let key = AssetKey::new(&e.resolved_path);
+                                if r.library.stats(&key).is_none()
+                                    && e.exists
+                                    && ui.small_button(lang.tr("Mesh stats")).clicked()
+                                {
+                                    inspect = Some(key.clone());
+                                }
+                                let stats = r
+                                    .library
+                                    .stats(&key)
+                                    .map(|s| {
+                                        format!(
+                                            "{} V · {} △ · {} {}",
+                                            s.vertices,
+                                            s.triangles,
+                                            s.submeshes,
+                                            lang.tr("Submeshes")
+                                        )
+                                    })
+                                    .unwrap_or_else(|| lang.tr("Load on placement").into());
+                                if ui
+                                    .selectable_label(
+                                        false,
+                                        format!("#{}  {}\n{stats}", e.index, e.declared_path),
+                                    )
+                                    .clicked()
+                                {
+                                    choice = Some(e.index);
+                                }
+                            }
+                        },
+                    );
+                });
+            if let Some(key) = inspect {
+                r.load_missing(vec![key]);
+            }
+            if let Some(id) = choice {
+                self.work.placing = Some(id);
+                self.work.palette = false;
+            }
+        }
+        if let Some(diff) = &self.work.diff {
+            let mut done = false;
+            egui::Modal::new("save-preview".into()).show(ctx, |ui| {
+                ui.set_width(630.);
+                ui.heading(lang.tr("Review changes"));
+                ui.label(r.scene.route_path.to_string_lossy());
+                if diff.is_empty() {
+                    ui.label(lang.tr("No changes"));
+                }
+                egui::ScrollArea::both().max_height(360.).show_rows(
+                    ui,
+                    20.,
+                    diff.len(),
+                    |ui, rows| {
+                        for line in &diff[rows] {
+                            let color = if line.starts_with('+') {
+                                egui::Color32::LIGHT_GREEN
+                            } else if line.starts_with('−') {
+                                egui::Color32::LIGHT_RED
+                            } else {
+                                egui::Color32::GOLD
+                            };
+                            ui.label(egui::RichText::new(line).monospace().color(color));
+                        }
+                    },
+                );
+                let mut backup = !self.work.no_backup;
+                ui.checkbox(&mut backup, lang.tr("Keep first .bak"));
+                self.work.no_backup = !backup;
+                ui.horizontal(|ui| {
+                    let overwrite = ui
+                        .add_enabled(!diff.is_empty(), egui::Button::new(lang.tr("Save")))
+                        .clicked();
+                    let copy = if ui
+                        .button(lang.tr("Save a copy…"))
+                        .on_hover_text(lang.tr("New package folder"))
+                        .clicked()
+                    {
+                        rfd::FileDialog::new()
+                            .set_title(lang.tr("New package folder"))
+                            .set_file_name("Route-copy")
+                            .save_file()
+                    } else {
+                        None
+                    };
+                    if overwrite || copy.is_some() {
+                        match r.history.save(copy.as_deref(), backup) {
+                            Ok(()) => {
+                                done = true;
+                                self.last_error = copy.map(|p| {
+                                    format!("{} • {}", lang.tr("Exported copy"), p.display())
+                                });
+                            }
+                            Err(e) => {
+                                self.last_error = Some(format!("{e:#}"));
+                                done = true;
+                            }
+                        }
+                    }
+                    done |= ui.button(lang.tr("Cancel")).clicked();
+                });
+            });
+            if done {
+                self.work.diff = None;
+            }
+        } else if self.work.closing || self.work.discard.is_some() {
+            let mut discard = false;
+            egui::Modal::new("discard".into()).show(ctx, |ui| {
+                ui.heading(lang.tr("Discard unsaved changes?"));
+                ui.label(r.history.names());
+                ui.horizontal(|ui| {
+                    if ui.button(lang.tr("Cancel")).clicked() {
+                        self.work.closing = false;
+                        self.work.discard = None;
+                    }
+                    discard = ui.button(lang.tr("Discard")).clicked();
+                });
+            });
+            if discard {
+                if self.work.closing {
+                    self.work.allow_close = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                } else if let Some((path, preserve)) = self.work.discard.take() {
+                    let dirty = std::mem::take(&mut r.history.dirty);
+                    if let Err(e) = self.load_route(&path, preserve) {
+                        if let Some(r) = &mut self.route {
+                            r.history.dirty = dirty;
+                        }
+                        self.last_error = Some(e.to_string());
+                    }
+                }
+            }
+        }
+    }
+}

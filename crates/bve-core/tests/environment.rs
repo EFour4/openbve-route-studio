@@ -26,7 +26,7 @@ With Track
         assert_eq!(
             index
                 .assets
-                .structure(StructureKind::Pole(RailIndex(mode as u8)), StructureId(3))
+                .structure(StructureKind::Pole(RailIndex(mode as u32)), StructureId(3))
                 .ok_or("pole")?
                 .declared_path,
             *file

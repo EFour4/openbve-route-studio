@@ -207,11 +207,13 @@ impl SecondaryRailSchedule {
         start: TrackPos,
         track_pos: TrackPos,
     ) -> Option<RailOffset> {
-        let span = self
+        // Sorted dense lifetimes double as a sparse index, even after deserializing.
+        let end = self
             .spans
-            .iter()
-            .rev()
-            .find(|span| span.rail == rail && span.contains(start))?;
+            .partition_point(|s| s.rail < rail || (s.rail == rail && s.start <= start));
+        let span = self.spans[..end]
+            .last()
+            .filter(|s| s.rail == rail && s.contains(start))?;
         if !span.contains(track_pos) {
             return None;
         }
