@@ -512,6 +512,7 @@ impl EditorApp {
                 p.values = initial;
                 self.renderer.invalidate_view();
                 self.studio.live.invalidate();
+                self.panels.rebuild(&scene);
                 r.scene = scene;
                 r.scene.refresh_bounds(&r.library);
                 self.pick_stale = true;
@@ -609,6 +610,7 @@ impl EditorApp {
             self.studio.live.invalidate();
             self.work.refresh_variants(r, &mut self.renderer);
             if let Some(index) = &mut self.pick_index {
+                self.panels.hover = None;
                 index.refit(&r.scene, &r.library)
             }
         }

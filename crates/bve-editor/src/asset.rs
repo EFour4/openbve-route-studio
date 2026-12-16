@@ -15,6 +15,7 @@
 //!   is delivered incrementally over a crossbeam channel, so the UI can keep
 //!   rendering while assets stream in.
 
+use crate::logging::{self, Level};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -24,8 +25,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use bve_formats::{
-    load_texture_with_key, read_mesh_file, read_obj, BlendMode, ColorKey, Material, Mesh,
-    MeshSourceFormat, SubMesh, TextureImage,
+    read_mesh_file, read_obj, BlendMode, ColorKey, Material, Mesh, MeshSourceFormat, SubMesh,
+    TextureImage,
 };
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use glam::{DMat4, DVec3};
@@ -370,10 +371,18 @@ impl AssetLibrary {
     pub fn insert(&mut self, result: AssetLoadResult) {
         match result.result {
             Ok(asset) => {
+                for warning in &asset.warnings {
+                    logging::record(Level::Warn, "asset", warning);
+                }
                 self.failed.remove(&result.key);
                 self.assets.insert(result.key, asset);
             }
             Err(error) => {
+                logging::record(
+                    Level::Error,
+                    "asset",
+                    format!("{}: {error}", result.key.path().display()),
+                );
                 self.assets.remove(&result.key);
                 self.failed.insert(result.key, error);
             }
@@ -582,6 +591,18 @@ pub fn load_asset_job(
         key,
         result: outcome,
     }
+}
+
+fn load_texture_with_key(path: &Path, key: Option<ColorKey>) -> bve_formats::Result<TextureImage> {
+    let (image, reason) = bve_formats::texture::load_texture_diagnostic(path, key)?;
+    if let Some(reason) = reason {
+        logging::record(
+            Level::Info,
+            "asset",
+            format!("texture fallback {} · {reason}", path.display()),
+        );
+    }
+    Ok(image)
 }
 
 fn load_asset_inner(

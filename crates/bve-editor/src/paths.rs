@@ -6,6 +6,7 @@
 //! textures relative to a mesh file, `.animated` `States`/`[Include]` files,
 //! and optional fallback extensions for legacy content.
 
+use crate::logging::{self, Level};
 use std::path::{Path, PathBuf};
 
 use bve_core::{resolve_case_insensitive_path, RouteDocument};
@@ -76,11 +77,17 @@ impl LoadContext {
             .collect::<Vec<_>>()
             .join("/");
         let requested = Path::new(&normalized);
-        let mut candidates = Vec::new();
-        if requested.is_absolute() {
-            candidates.push(requested.to_path_buf());
+        let authored = if requested.is_absolute() {
+            requested.to_owned()
         } else {
-            candidates.push(base_dir.join(requested));
+            base_dir.join(requested)
+        };
+        // A direct hit needs neither the fallback search nor a diagnostic.
+        if authored.is_file() {
+            return Some(std::fs::canonicalize(&authored).unwrap_or(authored));
+        }
+        let mut candidates = vec![authored];
+        if !requested.is_absolute() {
             for root in &self.object_roots {
                 candidates.push(root.join(requested));
             }
@@ -106,40 +113,40 @@ impl LoadContext {
             candidates.push(dir.join(relative));
             candidates.extend(texture_dirs.map(|name| dir.join(name).join(relative)));
         }
+        let mut attempted = Vec::new();
+        let mut try_path = |path: &Path| {
+            attempted.push(path.display().to_string());
+            let found = find_exact(path)?;
+            logging::record(
+                Level::Info,
+                "asset",
+                format!(
+                    "fallback {reference} -> {} · tried {}",
+                    found.display(),
+                    attempted.join(" | ")
+                ),
+            );
+            Some(found)
+        };
         for candidate in &candidates {
-            if let Some(found) = find_exact(candidate) {
-                return Some(found);
+            if let Some(p) = try_path(candidate) {
+                return Some(p);
             }
         }
-        if fallback_extensions.is_empty() {
-            return None;
-        }
-        let has_extension = requested.extension().is_some_and(|ext| !ext.is_empty());
         for candidate in &candidates {
-            if has_extension {
-                // Replace the extension only when the authored one is absent
-                // from disk and a fallback is requested (some legacy content
-                // omits or mistypes `.b3d`/`.csv`).
-                for extension in fallback_extensions {
-                    let ext = extension.trim_start_matches('.');
-                    let with_ext = candidate.with_extension(ext);
-                    if let Some(found) = find_exact(&with_ext) {
-                        return Some(found);
-                    }
-                }
-            } else {
-                for extension in fallback_extensions {
-                    let ext = extension.trim_start_matches('.');
-                    let mut with_ext = candidate.clone().into_os_string();
-                    with_ext.push(".");
-                    with_ext.push(ext);
-                    let candidate = PathBuf::from(with_ext);
-                    if let Some(found) = find_exact(&candidate) {
-                        return Some(found);
-                    }
+            for extension in fallback_extensions {
+                if let Some(p) =
+                    try_path(&candidate.with_extension(extension.trim_start_matches('.')))
+                {
+                    return Some(p);
                 }
             }
         }
+        logging::record(
+            Level::Warn,
+            "asset",
+            format!("missing {reference} · tried {}", attempted.join(" | ")),
+        );
         None
     }
 }

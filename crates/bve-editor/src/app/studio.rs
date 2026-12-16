@@ -24,6 +24,7 @@ pub(super) struct Prefs {
     fly: f64,
     speed: f64,
     pub backup: bool,
+    pub mcp_port: u16,
     pub compass: bool,
     keys: bool,
     pub snap: bool,
@@ -42,6 +43,7 @@ impl Default for Prefs {
             fly: 30.,
             speed: 1.,
             backup: true,
+            mcp_port: 19527,
             compass: true,
             keys: true,
             snap: false,
@@ -87,6 +89,12 @@ pub(super) struct Studio {
     pub live: playback::Playback,
 }
 impl Studio {
+    pub(super) fn open_system(&mut self) {
+        self.settings = true;
+        self.filter.clear();
+        self.category = 7;
+    }
+
     pub fn open_route(&mut self, d: &RouteDocument, scene: &RouteScene) {
         self.time = d
             .index()
@@ -164,6 +172,7 @@ impl EditorApp {
             t("Keymap", "快捷鍵"),
             t("Save & Load", "儲存與載入"),
             t("File Paths", "檔案路徑"),
+            t("System & MCP", "系統與 MCP"),
         ];
         let st = &mut self.studio;
         let p = &mut st.prefs;
@@ -293,6 +302,11 @@ impl EditorApp {
                                 });
                             }
                             4 => {
+                                ui.label(t(
+                                    "Ctrl+Shift+L Studio Console",
+                                    "Ctrl+Shift+L Studio 主控台",
+                                ));
+                                ui.label(t("Ctrl+` / F12 Terminal", "Ctrl+` / F12 終端機"));
                                 ui.checkbox(
                                     &mut p.keys,
                                     t("Space plays or pauses", "空白鍵播放或暫停"),
@@ -330,6 +344,13 @@ impl EditorApp {
                                     ),
                                 );
                             }
+                            7 => console::system_preferences(
+                                ui,
+                                locale,
+                                &mut p.mcp_port,
+                                &mut self.bridge,
+                                &mut self.last_error,
+                            ),
                             _ => {
                                 for (name, val, exe) in [
                                     ("Blender", &mut p.blender, true),
@@ -436,7 +457,6 @@ impl EditorApp {
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.colored_label(egui::Color32::from_rgb(105, 198, 246), "openBVE   4.2.1");
                         for (menu, items) in [
                             (
                                 t("File", "檔案"),
@@ -478,16 +498,32 @@ impl EditorApp {
                             ),
                             (
                                 t("Window", "視窗"),
-                                vec![(12, t("Asset palette", "物件庫面板"))],
+                                vec![
+                                    (12, t("Asset palette", "物件庫面板")),
+                                    (
+                                        19,
+                                        t(
+                                            "Studio Console    Ctrl+Shift+L",
+                                            "Studio 主控台    Ctrl+Shift+L",
+                                        ),
+                                    ),
+                                    (18, t("Terminal    Ctrl+` / F12", "終端機    Ctrl+` / F12")),
+                                ],
                             ),
                             (t("Help", "說明"), vec![(13, t("Shortcuts", "快捷鍵"))]),
                         ] {
                             ui.menu_button(menu, |ui| {
+                                if menu == t("Help", "說明") {
+                                    console::log_actions(ui, l);
+                                    ui.separator();
+                                }
                                 for (id, label) in items {
                                     if ui.button(label).clicked() {
                                         ui.close();
                                         match id {
                                             0 => self.browser.show(),
+                                            18 => self.open_terminal(),
+                                            19 => self.console.open ^= true,
                                             14 => {
                                                 if let Some(path) = self.route_path.clone() {
                                                     if let Err(e) = self.load_route(&path, true) {

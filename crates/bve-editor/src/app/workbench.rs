@@ -113,6 +113,7 @@ impl EditorApp {
         self.renderer.invalidate_view();
         self.studio.live.invalidate();
         self.studio.refresh_traffic(&r.history);
+        self.panels.rebuild(&scene);
         r.scene = scene;
         r.load_missing(keys);
         r.route_warnings = r.history.doc.index().warnings.clone();
@@ -179,6 +180,7 @@ impl EditorApp {
             }
             self.renderer.invalidate_view();
             self.studio.live.invalidate();
+            self.panels.rows = None;
             if let Err(e) = live::preview(&mut r.scene, &r.history.doc, &old, d, &r.library) {
                 self.last_error = Some(e.to_string());
                 self.work.current = Some(old);
@@ -192,6 +194,7 @@ impl EditorApp {
                 self.work.refresh_variants(r, &mut self.renderer);
             }
             if let Some(index) = &mut self.pick_index {
+                self.panels.hover = None;
                 index.refit(&r.scene, &r.library);
                 self.pick_stale = false;
             } else {
@@ -425,6 +428,31 @@ impl EditorApp {
         }
     }
 
+    pub(super) fn history_keys(&mut self, ui: &egui::Ui) {
+        if self.modal()
+            || self.work.gizmo.active()
+            || self.route.is_none()
+            || ui.ctx().egui_wants_keyboard_input()
+        {
+            return;
+        }
+        let step = ui.input(|i| {
+            if !i.modifiers.command {
+                None
+            } else if i.key_pressed(egui::Key::Z) {
+                Some(i.modifiers.shift)
+            } else if i.key_pressed(egui::Key::Y) {
+                Some(true)
+            } else {
+                None
+            }
+        });
+        if let Some(redo) = step {
+            if let Err(e) = self.history_step(redo) {
+                self.last_error = Some(e.to_string());
+            }
+        }
+    }
     pub(super) fn edit_toolbar(&mut self, ui: &mut egui::Ui) {
         if self.route.is_none() {
             return;
@@ -432,8 +460,6 @@ impl EditorApp {
         let keys = !self.modal() && !ui.ctx().egui_wants_keyboard_input();
         let shortcut = |k| keys && ui.input(|i| i.modifiers.command && i.key_pressed(k));
         use egui::Key;
-        let undo = shortcut(Key::Z) && !ui.input(|i| i.modifiers.shift);
-        let redo = shortcut(Key::Y) || (shortcut(Key::Z) && !undo);
         let duplicate = shortcut(Key::D);
         let delete = keys && ui.input(|i| i.key_pressed(Key::Delete));
         let save = shortcut(Key::S);
@@ -470,9 +496,7 @@ impl EditorApp {
         if !enabled {
             return;
         }
-        let result = if undo || redo {
-            self.history_step(redo)
-        } else if duplicate {
+        let result = if duplicate {
             self.duplicate()
         } else if delete {
             self.remove_selection()

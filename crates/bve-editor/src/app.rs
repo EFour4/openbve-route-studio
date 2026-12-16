@@ -5,6 +5,7 @@
 //! displayed as an `egui` native texture, so the main scene has a real
 //! depth/stencil target independent of egui's own render pass.
 
+use crate::logging::{self, Level};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -88,6 +89,10 @@ impl OutlinerTab {
 mod alignment;
 #[cfg(test)]
 mod captures;
+mod commands;
+mod console;
+#[path = "mcp.rs"]
+pub mod mcp;
 mod objects;
 mod playback;
 mod studio;
@@ -108,8 +113,45 @@ struct LoadedRoute {
     library: AssetLibrary,
 }
 
+// Unchanged panels should cost proportional to the visible rows, even
+// when the route has tens of thousands of entities.
+#[derive(PartialEq)]
+struct OutlinerKey {
+    tab: OutlinerTab,
+    locale: Locale,
+    filter: String,
+    nearby: Option<(f64, f64)>,
+}
+struct OutlinerRows {
+    key: OutlinerKey,
+    rows: Vec<(EntityId, String, String)>,
+}
+struct HoverSample {
+    ray: crate::geom::Ray,
+    visibility: crate::scene::VisibilitySettings,
+    cursor: Option<(f64, u32)>,
+}
+#[derive(Default)]
+struct PanelCache {
+    rail_ids: Vec<u32>,
+    rows: Option<OutlinerRows>,
+    hover: Option<HoverSample>,
+}
+
+impl PanelCache {
+    fn rebuild(&mut self, scene: &RouteScene) {
+        self.rail_ids = scene.rail_ids();
+        self.rows = None;
+        self.hover = None;
+    }
+}
+
 /// Main editor application state.
 pub struct EditorApp {
+    panels: PanelCache,
+    console: console::StudioConsole,
+    bridge: Option<mcp::Bridge>,
+    offscreen: bool,
     studio: Studio,
     work: workbench::Workspace,
     route: Option<LoadedRoute>,
@@ -188,8 +230,22 @@ impl EditorApp {
         app
     }
     fn with_renderer(wgpu_state: eframe::egui_wgpu::RenderState) -> Self {
+        logging::record(
+            Level::Info,
+            "gpu",
+            format!("{:?}", wgpu_state.adapter.get_info()),
+        );
+        let scope = wgpu_state
+            .device
+            .push_error_scope(wgpu::ErrorFilter::Validation);
         let renderer = RouteRenderer::new(&wgpu_state.device, &wgpu_state.queue);
+        let error = pollster::block_on(scope.pop()).map(|e| e.to_string());
+        logging::validation(error.as_deref());
         Self {
+            panels: Default::default(),
+            console: Default::default(),
+            bridge: None,
+            offscreen: false,
             studio: Studio::default(),
             work: Default::default(),
             route: None,
@@ -256,6 +312,18 @@ impl EditorApp {
             self.work.discard = Some((path.to_owned(), preserve_view));
             return Ok(());
         }
+        let result = self.read_route(path, preserve_view);
+        if let Err(error) = &result {
+            logging::record(
+                Level::Error,
+                "route",
+                format!("{}: {error:#}", path.display()),
+            );
+        }
+        result
+    }
+    fn read_route(&mut self, path: &Path, preserve_view: bool) -> Result<()> {
+        logging::record(Level::Debug, "route", format!("loading {}", path.display()));
         let load_started = Instant::now();
         let mut options = bve_core::RouteLoadOptions::default();
         if let Some(root) = self
@@ -276,12 +344,13 @@ impl EditorApp {
         let scene_started = Instant::now();
         let scene = RouteScene::build(&document).context("failed to plan route scene")?;
         let scene_build_ms = scene_started.elapsed().as_secs_f64() * 1000.0;
+        logging::loaded(&document, route_load_ms, scene_build_ms);
         let context = LoadContext::from_document(&document);
         let asset_keys = scene.asset_keys.clone();
         let stream = AssetStream::spawn(asset_keys, context).map_err(|error| anyhow!(error))?;
         let initial_track_pos = scene.initial_track_pos();
         let extent = scene.extent;
-        let rail_ids = scene.rail_ids();
+        self.panels.rebuild(&scene);
 
         // Commit point: everything below cannot fail.
         self.renderer.reset_assets();
@@ -300,16 +369,19 @@ impl EditorApp {
         self.asset_events = 0;
         self.route_load_ms = route_load_ms;
         self.scene_build_ms = scene_build_ms;
+        self.console.location = None;
         self.route_path = Some(path.to_path_buf());
         #[cfg(not(test))]
-        self.browser.remember(path);
+        if !self.offscreen {
+            self.browser.remember(path);
+        }
         self.last_error = None;
         self.last_stats = FrameStats::default();
         self.cached_pose = None;
 
         if preserve_view {
             self.track_pos = self.track_pos.clamp(0.0, extent);
-            if !rail_ids.contains(&self.track_rail) {
+            if !self.panels.rail_ids.contains(&self.track_rail) {
                 self.track_rail = 0;
             }
             self.reference_track_pos = self.track_pos;
@@ -349,6 +421,11 @@ impl EditorApp {
         if events.is_empty() {
             return;
         }
+        logging::record(
+            Level::Trace,
+            "asset",
+            format!("processing {} stream events", events.len()),
+        );
         let mut finished = false;
         let mut changed = false;
         let mut failed_assets = 0_usize;
@@ -382,6 +459,16 @@ impl EditorApp {
             ));
         }
         if finished {
+            logging::record(
+                Level::Info,
+                "asset",
+                format!(
+                    "stream completed {}/{} jobs in {:.1} ms",
+                    self.asset_events,
+                    self.planned_jobs,
+                    self.stream_elapsed_ms.unwrap_or_default()
+                ),
+            );
             self.streaming = false;
             self.stream = None;
         }
@@ -576,8 +663,8 @@ impl EditorApp {
             self.frame_times.pop_front();
         }
         self.frame_times.push_back(dt);
-        let history: Vec<f32> = self.frame_times.iter().copied().collect();
-        self.fps = fps_from_history(&history, history.len());
+        let history = self.frame_times.make_contiguous();
+        self.fps = fps_from_history(history, history.len());
     }
 
     fn ensure_pick_index(&mut self) {
@@ -590,6 +677,7 @@ impl EditorApp {
             .as_ref()
             .map(|route| PickIndex::build(&route.scene, &route.library));
         self.pick_build_ms = started.elapsed().as_secs_f64() * 1000.0;
+        self.panels.hover = None;
         self.pick_stale = false;
     }
 
@@ -777,7 +865,7 @@ impl EditorApp {
             (
                 route.scene.extent,
                 route.scene.station_jumps.clone(),
-                route.scene.rail_ids(),
+                self.panels.rail_ids.clone(),
                 self.planned_jobs,
                 route.library.loaded_count(),
                 route.library.failed_count(),
@@ -957,7 +1045,7 @@ impl EditorApp {
                                 ui.set_min_width(238.);
                                 ui.label(lang.tr("Draw distance"));
                                 if ui.small_button(lang.tr("Reset")).clicked() {
-                                    self.settings.draw_distance_m = 3000.;
+                                    self.settings.draw_distance_m = DEFAULT_DRAW_DISTANCE_M;
                                 }
                                 ui.add(
                                     egui::Slider::new(
@@ -1203,7 +1291,27 @@ impl EditorApp {
                         self.reference_track_pos / 1000.0
                     ));
                 }
-                let rows = self.outliner_rows();
+                let key = OutlinerKey {
+                    tab: self.outliner_tab,
+                    locale: self.locale,
+                    filter: self.outliner_filter.clone(),
+                    nearby: (self.outliner_tab == OutlinerTab::Nearby)
+                        .then_some((self.reference_track_pos, self.nearby_radius)),
+                };
+                if self
+                    .panels
+                    .rows
+                    .as_ref()
+                    .is_none_or(|cached| cached.key != key)
+                {
+                    self.panels.rows = Some(OutlinerRows {
+                        key,
+                        rows: self.outliner_rows(),
+                    });
+                }
+                let Some(OutlinerRows { rows, .. }) = &self.panels.rows else {
+                    return;
+                };
                 ui.separator();
                 ui.small(local!(
                     lang,
@@ -1214,15 +1322,19 @@ impl EditorApp {
                 let mut clicked: Option<EntityId> = None;
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        for (id, label, tooltip) in rows {
-                            let selected = self.selected == Some(id);
+                    .show_rows(ui, ui.spacing().interact_size.y, rows.len(), |ui, range| {
+                        for (id, label, tooltip) in &rows[range] {
+                            let selected = self.selected == Some(*id);
                             let response = ui
-                                .push_id(id, |ui| ui.selectable_label(selected, label))
+                                .push_id(*id, |ui| {
+                                    ui.add(
+                                        egui::Button::selectable(selected, label.as_str())
+                                            .truncate(),
+                                    )
+                                })
                                 .inner;
-                            let response = response.on_hover_text(tooltip);
-                            if response.clicked() {
-                                clicked = Some(id);
+                            if response.on_hover_text(tooltip.as_str()).clicked() {
+                                clicked = Some(*id)
                             }
                         }
                     });
@@ -1251,6 +1363,7 @@ impl EditorApp {
             .show(ui, |ui| {
                 ui.add_space(4.0);
                 ui.heading(lang.tr("Inspector"));
+                self.log_inspector(ui);
                 self.block_inspector(ui);
                 let key=self.route.as_ref().and_then(|r| {
                     r.scene.entity(self.selected?)?.asset.as_ref()?.key.as_ref()
@@ -1312,7 +1425,10 @@ impl EditorApp {
         let width = (rect.width() * ppp).round().max(1.0) as u32;
         let height = (rect.height() * ppp).round().max(1.0) as u32;
         let recreated = self.renderer.ensure_target(width, height);
-        if recreated || self.texture_id.is_none() {
+        if recreated
+            || self.texture_id.is_none()
+            || self.registered_generation != self.renderer.target_generation()
+        {
             let generation = self.renderer.target_generation();
             if let Some(target) = self.renderer.target() {
                 // egui samples gamma bytes. A second sRGB decode here darkens the viewport.
@@ -1372,22 +1488,41 @@ impl EditorApp {
                 DVec2::new((pt.x - rect.left()).into(), (pt.y - rect.top()).into()),
                 DVec2::new(rect.width().into(), rect.height().into()),
             )?;
-            let hit = self.pick_index.as_ref()?.pick(
-                &ray,
-                &r.scene,
-                &r.library,
-                &self.settings.visibility,
-                PICK_MAX_DISTANCE_M,
-            )?;
-            let e = r.scene.entity(hit.entity)?;
-            let frame = r
-                .scene
-                .spline
-                .attachment_frame(RailIndex(e.rail), TrackPos(e.track_pos))?;
-            Some((
-                e.track_pos + frame.inverse().transform_point3(hit.point).z,
-                e.rail,
-            ))
+            if self.pick_stale {
+                return None;
+            }
+            if let Some(cached) = self
+                .panels
+                .hover
+                .as_ref()
+                .filter(|h| h.ray == ray && h.visibility == self.settings.visibility)
+            {
+                return cached.cursor;
+            }
+            let cursor = (|| {
+                let hit = self.pick_index.as_ref()?.pick(
+                    &ray,
+                    &r.scene,
+                    &r.library,
+                    &self.settings.visibility,
+                    PICK_MAX_DISTANCE_M,
+                )?;
+                let e = r.scene.entity(hit.entity)?;
+                let frame = r
+                    .scene
+                    .spline
+                    .attachment_frame(RailIndex(e.rail), TrackPos(e.track_pos))?;
+                Some((
+                    e.track_pos + frame.inverse().transform_point3(hit.point).z,
+                    e.rail,
+                ))
+            })();
+            self.panels.hover = Some(HoverSample {
+                ray,
+                visibility: self.settings.visibility,
+                cursor,
+            });
+            cursor
         });
 
         let alt = ui.input(|input| input.modifiers.alt);
@@ -1483,6 +1618,11 @@ impl EditorApp {
     fn workspace_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         self.update_fps();
+        self.process_bridge();
+        if console::terminal_key(&ctx) {
+            self.open_terminal();
+        }
+        self.console.hotkeys(&ctx);
         self.mode_before_ui = self.mode;
         self.poll_stream();
         self.upload_pending();
@@ -1512,6 +1652,8 @@ impl EditorApp {
         }
 
         self.shell(ui);
+        self.console_panel(ui);
+        self.history_keys(ui);
         let docked = self.route.is_some() && self.studio.table.open && !self.studio.table.floating;
         if docked {
             egui::CentralPanel::default().show(ui, |ui| self.timetable(ui));

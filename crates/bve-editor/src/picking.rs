@@ -167,13 +167,23 @@ impl PickIndex {
         if !max_distance.is_finite() || max_distance <= 0.0 {
             return None;
         }
-        let hit = self.bvh.raycast_filtered(ray, max_distance, |item| {
+        // Keep the exact hit from traversal. Repeating the winning mesh's
+        // triangle walk is particularly expensive for large station assemblies.
+        let mut best: Option<(usize, PickExact)> = None;
+        let (item, _) = self.bvh.raycast_filtered(ray, max_distance, |item| {
             let shape = self.shapes.get(item)?;
-            self.exact_hit(shape, scene, library, visibility, ray)
-                .map(|exact| exact.distance)
+            let exact = self.exact_hit(shape, scene, library, visibility, ray)?;
+            let distance = exact.distance;
+            if (0.0..=max_distance).contains(&distance)
+                && best.as_ref().is_none_or(|(_, old)| distance < old.distance)
+            {
+                best = Some((item, exact));
+            }
+            Some(distance)
         })?;
-        let shape = self.shapes.get(hit.0)?;
-        let exact = self.exact_hit(shape, scene, library, visibility, ray)?;
+        let shape = self.shapes.get(item)?;
+        let (winner, exact) = best?;
+        debug_assert_eq!(item, winner);
         Some(PickResult {
             entity: shape.entity,
             distance: exact.distance,
@@ -280,6 +290,16 @@ fn hit_asset(
         for submesh in &part.submeshes {
             if !submesh.is_drawable() {
                 continue;
+            }
+            if submesh.native_triangles.len() >= 8 {
+                let mut bounds = submesh.bounds;
+                // Match the triangle edge tolerance for coplanar/sliver meshes.
+                let margin = bounds.size().abs() * 4e-9 + DVec3::splat(1e-8);
+                bounds.min -= margin;
+                bounds.max += margin;
+                if bounds.intersects_ray(&local, 0., f64::INFINITY).is_none() {
+                    continue;
+                }
             }
             let Some((distance, point, normal)) = hit_triangles(
                 &submesh.native_positions,

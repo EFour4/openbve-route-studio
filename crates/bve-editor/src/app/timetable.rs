@@ -85,6 +85,19 @@ fn travel(idx: &RouteIndex, a: f64, b: f64) -> f64 {
     total + (b - x) * 3.6 / limit
 }
 impl Table {
+    pub(super) fn pending_service(&self) -> bool {
+        let default = Service::default();
+        let original = self
+            .selected_service
+            .and_then(|i| self.services.get(i))
+            .map_or(&default, |s| &s.2);
+        let d = &self.draft;
+        d.directory != original.directory
+            || d.stops != original.stops
+            || d.start != original.start
+            || d.leave != original.leave
+            || d.reversed != original.reversed
+    }
     pub fn refresh(&mut self, d: &RouteDocument, files: &BTreeMap<String, String>) -> bool {
         self.message.clear();
         self.stop_fields.clear();
@@ -128,7 +141,17 @@ impl Table {
         }
         // Referenced XML versions have immutable names. Placement-only
         // transactions must not re-open trains or resample their full graphs.
-        if self.directives == idx.traffic {
+        // A token edit before a traffic directive may shift its byte range.
+        // Only semantic changes require replacing the active service draft.
+        if self.directives.len() == idx.traffic.len()
+            && self.directives.iter().zip(&idx.traffic).all(|(a, b)| {
+                a.origin.node == b.origin.node
+                    && a.origin.span.file == b.origin.span.file
+                    && a.name == b.name
+                    && a.values == b.values
+                    && a.position == b.position
+            })
+        {
             return false;
         }
         self.graph.selected = None;
@@ -1462,7 +1485,9 @@ fn included_services_select_and_patch_one_sibling() -> Result<()> {
     assert!(tab
         .label(1, Locale::ZhHantHk)
         .contains("#2 [軌道 3 · 逆行]"));
+    assert!(!tab.pending_service());
     tab.draft.directory = "Edited".into();
+    assert!(tab.pending_service());
     assert_eq!(tab.draft.xml(), xml.replace(">B<", ">Edited<"));
     tab.select_graph_line(4);
     d.batch(&[Patch::Set(

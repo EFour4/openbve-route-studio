@@ -1,6 +1,7 @@
 //! Headless GPU context creation, offscreen smoke checks, and frame pixel
 //! analysis shared by the integration test and `--headless-check` CLI.
 
+use crate::logging::{self, Level};
 use std::path::Path;
 use std::time::Instant;
 
@@ -92,6 +93,7 @@ pub fn create_gpu_context() -> Result<GpuContext> {
         info.device_type,
         if is_fallback { ", fallback" } else { "" }
     );
+    logging::record(Level::Info, "gpu", &adapter_summary);
     Ok(GpuContext {
         instance,
         adapter,
@@ -285,6 +287,7 @@ pub fn run_headless_real_route(
     let mut scene = RouteScene::build(&document).context("failed to plan route scene")?;
     let scene_build_ms = scene_start.elapsed().as_secs_f64() * 1000.0;
 
+    logging::loaded(&document, route_load_ms, scene_build_ms);
     let gpu_start = Instant::now();
     let gpu = create_gpu_context().context("failed to create headless GPU context")?;
     let gpu = gpu;
@@ -431,6 +434,7 @@ pub fn run_headless_real_route(
     // --- 5. Pop validation scope and read any captured error.
     let validation_error =
         pollster::block_on(validation_scope.pop()).map(|error| format!("{error:?}"));
+    logging::validation(validation_error.as_deref());
     let pick_bvh = format!(
         "{} items / {} nodes / {} leaves / depth {}",
         pick_index.stats().items,

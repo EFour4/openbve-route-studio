@@ -5,6 +5,7 @@
 //!   bve-editor --route <route.csv> --headless-check [--width N] [--height N]
 //!              [--draw-distance N]
 
+use bve_editor::logging::{self, Level};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -30,6 +31,11 @@ OPTIONS:
   --width <N>             Offscreen width (default 1280).
   --height <N>            Offscreen height (default 720).
   --draw-distance <metres>  Draw distance for the check (500..15000, default 3000).
+  --mcp [--route <path>]  Serve MCP over newline-delimited stdio.
+  --connect-gui           With --mcp, send operations to the enabled GUI bridge.
+  --mcp-port <N>          GUI loopback port (default 19527).
+  --log-file <path>       Custom session log (latest.log alongside).
+  --log-level <level>     trace, debug, info (default), warn or error.
   -h, --help              Show this help.
 
 Viewport controls:
@@ -48,6 +54,7 @@ fn main() -> ExitCode {
     match run() {
         Ok(code) => code,
         Err(error) => {
+            logging::record(Level::Error, "startup", format!("{error:#}"));
             eprintln!("bve-editor: {error:#}");
             ExitCode::from(1)
         }
@@ -57,18 +64,30 @@ fn main() -> ExitCode {
 fn run() -> anyhow::Result<ExitCode> {
     let mut args = std::env::args().skip(1);
     let mut route: Option<PathBuf> = None;
+    let mut logfile = None;
+    let mut level = Level::Info;
+    let (mut mcp, mut connect, mut port) = (false, false, 19527_u16);
     let mut headless = false;
     let mut width = 1280_u32;
     let mut height = 720_u32;
     let mut draw_distance = bve_editor::renderer::DEFAULT_DRAW_DISTANCE_M;
     while let Some(argument) = args.next() {
         match argument.as_str() {
+            "--log-file" => {
+                logfile = Some(PathBuf::from(
+                    args.next().context("--log-file requires path")?,
+                ))
+            }
+            "--log-level" => level = args.next().context("--log-level requires level")?.parse()?,
             "--route" => {
                 let value = args
                     .next()
                     .ok_or_else(|| anyhow!("--route requires a path"))?;
                 route = Some(PathBuf::from(value));
             }
+            "--mcp" => mcp = true,
+            "--connect-gui" => connect = true,
+            "--mcp-port" => port = args.next().context("--mcp-port requires port")?.parse()?,
             "--headless-check" => headless = true,
             "--width" => {
                 let value = args
@@ -102,6 +121,19 @@ fn run() -> anyhow::Result<ExitCode> {
                 return Err(anyhow!("unknown argument '{other}'. Use --help for usage."));
             }
         }
+    }
+    // A proxy shares the desktop session. Keep its latest.log handle current.
+    if !connect || logfile.is_some() {
+        logging::init(logfile, level)?;
+    }
+    anyhow::ensure!(
+        !connect || mcp && route.is_none() && port > 0,
+        "--connect-gui requires --mcp, a nonzero port and no --route"
+    );
+    if mcp {
+        anyhow::ensure!(!headless, "choose either --mcp or --headless-check");
+        bve_editor::app::mcp::serve(route, connect.then_some(port))?;
+        return Ok(ExitCode::SUCCESS);
     }
     if headless {
         let Some(route) = route else {

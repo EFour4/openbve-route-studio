@@ -186,17 +186,30 @@ impl Aabb {
         ]
     }
 
-    /// Transforms all eight corners by `matrix` and returns their bounds.
+    /// Bound an affine transform by summing each input axis's independent
+    /// interval. Negative, mirrored and sheared axes work without enumerating
+    /// eight corners for every placement in every frame.
     #[must_use]
     pub fn transformed(self, matrix: DMat4) -> Self {
         if self.is_empty() {
             return self;
         }
-        Self::from_points(
-            self.corners()
-                .into_iter()
-                .map(|corner| matrix.transform_point3(corner)),
-        )
+        let x = matrix.x_axis.truncate();
+        let y = matrix.y_axis.truncate();
+        let z = matrix.z_axis.truncate();
+        let t = matrix.w_axis.truncate();
+        let (xa, xb) = (x * self.min.x, x * self.max.x);
+        let (ya, yb) = (y * self.min.y, y * self.max.y);
+        let (za, zb) = (z * self.min.z, z * self.max.z);
+        let result = Self {
+            min: xa.min(xb) + ya.min(yb) + za.min(zb) + t,
+            max: xa.max(xb) + ya.max(yb) + za.max(zb) + t,
+        };
+        if result.is_valid() {
+            result
+        } else {
+            Self::empty()
+        }
     }
 
     /// Returns the squared distance from `point` to the closest point on the
@@ -319,6 +332,23 @@ mod tests {
         assert!((moved.min.x - 44999.0).abs() < 1e-9);
         assert!((moved.max.z - 32002.0).abs() < 1e-9);
         assert!(moved.is_valid());
+    }
+
+    #[test]
+    fn affine_intervals_match_corner_extrema() {
+        let b = Aabb::from_corners(DVec3::new(-4., 1., -3.), DVec3::new(2., 8., 24.));
+        for i in -60..=60 {
+            let mut m = DMat4::from_rotation_y(i as f64 / 13.)
+                * DMat4::from_scale(DVec3::new(-1.2, 0.4, 1.05));
+            m.z_axis.x += 0.12;
+            m.w_axis = DVec3::new(41000., -10., 54000.).extend(1.);
+            let corners = Aabb::from_points(b.corners().map(|p| m.transform_point3(p)));
+            let bounds = b.transformed(m);
+            assert!(
+                bounds.min.distance(corners.min) < 1e-10
+                    && bounds.max.distance(corners.max) < 1e-10
+            );
+        }
     }
 
     #[test]

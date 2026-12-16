@@ -18,7 +18,7 @@
 //! and only then casts to `Mat4` for the instance buffer. No global `f32` world
 //! position is ever stored on the GPU.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc;
 use std::time::Instant;
 
@@ -405,7 +405,7 @@ impl DynamicBuffer {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum DrawLayer {
     Ground,
     Filler,
@@ -413,9 +413,129 @@ enum DrawLayer {
     Rail(u32),
     Object,
     Procedural,
+    Alpha,
+    Additive,
 }
 
-type Batches = BTreeMap<(usize, PipelineKey), Vec<InstanceRaw>>;
+impl DrawLayer {
+    fn blended(self, pipeline: PipelineKey) -> Self {
+        match pipeline.class {
+            PipelineClass::Opaque | PipelineClass::Cutout => self,
+            PipelineClass::AlphaBlend => Self::Alpha,
+            PipelineClass::Additive => Self::Additive,
+        }
+    }
+}
+
+// GPU mesh indices are dense, unlike rail IDs. Reuse allocations for visible
+// batches without scanning a whole route's meshes or sorting every instance.
+// One mesh usually needs just one batch. Rail layers, mixed winding and
+// translucent ghost copies can give the same mesh several distinct batches.
+struct Batch {
+    layer: DrawLayer,
+    pipeline: PipelineKey,
+    instances: Vec<InstanceRaw>,
+}
+
+// Keep comparisons in contiguous memory instead of chasing mesh and
+// instance pointers on every comparison in a large route.
+struct ActiveBatch {
+    mesh: usize,
+    index: usize,
+    layer: DrawLayer,
+    pipeline: PipelineKey,
+    farthest: f32,
+}
+
+#[derive(Default)]
+struct Batches {
+    by_mesh: Vec<Vec<Batch>>,
+    active: Vec<ActiveBatch>,
+}
+
+impl Batches {
+    fn begin(&mut self, mesh_count: usize) {
+        for active in self.active.drain(..) {
+            self.by_mesh[active.mesh][active.index].instances.clear();
+        }
+        self.by_mesh.resize_with(mesh_count, Vec::new);
+    }
+    fn push(
+        &mut self,
+        layer: DrawLayer,
+        mesh: usize,
+        pipeline: PipelineKey,
+        instance: InstanceRaw,
+    ) {
+        let slots = &mut self.by_mesh[mesh];
+        let index = slots
+            .iter()
+            .position(|b| b.layer == layer && b.pipeline == pipeline)
+            // A changed sparse rail ID may never return. The instances of
+            // every unclaimed slot were cleared in begin(), so its capacity
+            // can serve a different key without disrupting this frame.
+            .or_else(|| slots.iter().position(|b| b.instances.is_empty()))
+            .unwrap_or_else(|| {
+                slots.push(Batch {
+                    layer,
+                    pipeline,
+                    instances: Vec::new(),
+                });
+                slots.len() - 1
+            });
+        let batch = &mut slots[index];
+        if batch.instances.is_empty() {
+            batch.layer = layer;
+            batch.pipeline = pipeline;
+            self.active.push(ActiveBatch {
+                mesh,
+                index,
+                layer,
+                pipeline,
+                farthest: 0.,
+            });
+        }
+        batch.instances.push(instance);
+    }
+    fn ordered(&mut self) -> impl Iterator<Item = (DrawLayer, usize, PipelineKey, &[InstanceRaw])> {
+        for active in &mut self.active {
+            if active.layer == DrawLayer::Alpha {
+                let batch = &mut self.by_mesh[active.mesh][active.index];
+                batch.instances.sort_by(|left, right| {
+                    right.distance_squared().total_cmp(&left.distance_squared())
+                });
+                active.farthest = batch.instances[0].distance_squared();
+            }
+        }
+        // Preserve the original layer and mesh order for coplanar surfaces.
+        // Only alpha groups have a distance key. Their ties use the same order.
+        self.active.sort_unstable_by(|left, right| {
+            left.layer
+                .cmp(&right.layer)
+                .then_with(|| right.farthest.total_cmp(&left.farthest))
+                .then_with(|| left.mesh.cmp(&right.mesh))
+                .then_with(|| left.pipeline.cmp(&right.pipeline))
+        });
+        let slots = &self.by_mesh;
+        self.active.iter().map(move |b| {
+            (
+                b.layer,
+                b.mesh,
+                b.pipeline,
+                slots[b.mesh][b.index].instances.as_slice(),
+            )
+        })
+    }
+}
+
+#[derive(Default)]
+struct FrameScratch {
+    batches: Batches,
+    flat: Vec<InstanceRaw>,
+    draws: Vec<DrawRecord>,
+    depth: Vec<LineVertex>,
+    always: Vec<LineVertex>,
+}
 
 #[derive(PartialEq)]
 struct DrawRecord {
@@ -476,6 +596,7 @@ pub struct RouteRenderer {
     gpu_meshes: Vec<GpuMesh>,
     paused: Option<PausedView>,
     previous_draws: Vec<DrawRecord>,
+    scratch: FrameScratch,
     bundle: Option<(wgpu::RenderBundle, usize)>,
     shared_parts: HashMap<(std::path::PathBuf, usize), Vec<usize>>,
     gpu_assets: HashMap<AssetKey, GpuAsset>,
@@ -695,6 +816,7 @@ impl RouteRenderer {
             gpu_assets: HashMap::new(),
             paused: None,
             previous_draws: Vec::new(),
+            scratch: FrameScratch::default(),
             bundle: None,
             shared_parts: HashMap::new(),
             original_curves: Default::default(),
@@ -774,6 +896,7 @@ impl RouteRenderer {
         if removed.is_empty() {
             return;
         }
+        self.scratch.batches = Batches::default();
         let mut remap = vec![0; self.gpu_meshes.len()];
         for i in removed {
             remap[i] = usize::MAX;
@@ -822,6 +945,7 @@ impl RouteRenderer {
         self.bundle = None;
         self.shared_parts.clear();
         self.previous_draws.clear();
+        self.scratch = FrameScratch::default();
         self.gpu_assets.clear();
         self.uploaded_assets.clear();
         self.pending_assets.clear();
@@ -1180,12 +1304,11 @@ impl RouteRenderer {
     ) -> usize {
         let mut checker_draws = 0;
         let mut last_pipeline = None;
+        let mut last_mesh = None;
+        let mut last_texture: Option<&wgpu::BindGroup> = None;
         pass.set_bind_group(0, Some(&self.globals_bind_group), &[]);
         pass.set_vertex_buffer(1, self.instance_buffer.slice_all());
         for record in draws {
-            let Some(pipeline) = self.mesh_pipelines.get(&(record.pipeline, record.rail)) else {
-                continue;
-            };
             let Some(mesh) = self.gpu_meshes.get(record.mesh_id) else {
                 continue;
             };
@@ -1197,15 +1320,27 @@ impl RouteRenderer {
                 continue;
             };
             if last_pipeline != Some((record.pipeline, record.rail)) {
+                let Some(pipeline) = self.mesh_pipelines.get(&(record.pipeline, record.rail))
+                else {
+                    continue;
+                };
                 pass.set_pipeline(pipeline);
                 last_pipeline = Some((record.pipeline, record.rail));
             }
-            pass.set_bind_group(1, Some(&mesh.material_bind_group), &[]);
+            // All mesh pipelines share one layout. Adjacent single- and
+            // double-sided ranges share vertex, index and material bindings.
             let texture = self.texture_bind_group(&mesh.texture);
             checker_draws += usize::from(std::ptr::eq(texture, &self.checker_bind_group));
-            pass.set_bind_group(2, Some(texture), &[]);
-            pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
-            pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+            if last_mesh != Some(record.mesh_id) {
+                pass.set_bind_group(1, Some(&mesh.material_bind_group), &[]);
+                pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+                pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                last_mesh = Some(record.mesh_id);
+            }
+            if last_texture.is_none_or(|t| !std::ptr::eq(t, texture)) {
+                pass.set_bind_group(2, Some(texture), &[]);
+                last_texture = Some(texture);
+            }
             pass.draw_indexed(
                 record.index_start..index_end,
                 0,
@@ -1244,9 +1379,18 @@ impl RouteRenderer {
         let cull_started = Instant::now();
         // Preserve layer and rail order even with asynchronous mesh uploads.
         // Within a rail asset, GPU mesh IDs follow builder order.
-        let mut opaque: BTreeMap<DrawLayer, Batches> = BTreeMap::new();
-        let mut alpha = Batches::new();
-        let mut additive = Batches::new();
+        let FrameScratch {
+            mut batches,
+            mut flat,
+            mut draws,
+            mut depth,
+            mut always,
+        } = std::mem::take(&mut self.scratch);
+        batches.begin(self.gpu_meshes.len());
+        flat.clear();
+        draws.clear();
+        always.clear();
+        depth.clear();
 
         // --- Asset placements -------------------------------------------------
         for placement in &input.scene.placements {
@@ -1291,7 +1435,6 @@ impl RouteRenderer {
                 EntityKind::Rail => DrawLayer::Rail(entity.rail),
                 _ => DrawLayer::Object,
             };
-            let layer = opaque.entry(order).or_default();
             for part in &gpu_asset.parts {
                 if part.submeshes.is_empty() {
                     continue;
@@ -1330,28 +1473,18 @@ impl RouteRenderer {
                         continue;
                     };
                     for range in &mesh.ranges {
-                        if gpu_asset.animated {
-                            layer
-                                .entry((mesh_id, range.pipeline))
-                                .or_default()
-                                .push(instance);
-                            continue;
-                        }
-                        push_instance(
-                            layer,
-                            &mut alpha,
-                            &mut additive,
-                            mesh_id,
-                            range.pipeline,
-                            instance,
-                        );
+                        let layer = if gpu_asset.animated {
+                            order
+                        } else {
+                            order.blended(range.pipeline)
+                        };
+                        batches.push(layer, mesh_id, range.pipeline, instance);
                     }
                 }
             }
         }
 
         for extra in &self.extras {
-            let layer = opaque.entry(DrawLayer::Object).or_default();
             if let Some(key) = &extra.key {
                 let Some(gpu) = self.gpu_assets.get(key) else {
                     continue;
@@ -1379,7 +1512,12 @@ impl RouteRenderer {
                             if extra.tint[3] < 1. {
                                 pipeline.class = PipelineClass::AlphaBlend;
                             }
-                            push_instance(layer, &mut alpha, &mut additive, id, pipeline, instance);
+                            batches.push(
+                                DrawLayer::Object.blended(pipeline),
+                                id,
+                                pipeline,
+                                instance,
+                            );
                         }
                     }
                 }
@@ -1393,10 +1531,8 @@ impl RouteRenderer {
                     },
                     FaceMode::Double,
                 );
-                push_instance(
-                    layer,
-                    &mut alpha,
-                    &mut additive,
+                batches.push(
+                    DrawLayer::Object.blended(pipeline),
                     id,
                     pipeline,
                     InstanceRaw::from_world(extra.world, input.pose.position, tint),
@@ -1438,10 +1574,8 @@ impl RouteRenderer {
                 };
                 let raw =
                     InstanceRaw::from_world(instance.world, input.pose.position, instance.tint);
-                push_instance(
-                    opaque.entry(DrawLayer::Procedural).or_default(),
-                    &mut alpha,
-                    &mut additive,
+                batches.push(
+                    DrawLayer::Procedural.blended(instance.pipeline),
                     mesh_id,
                     instance.pipeline,
                     raw,
@@ -1456,32 +1590,7 @@ impl RouteRenderer {
 
         // --- Flatten batches, ordering translucent work ----------------------
         let build_started = Instant::now();
-        let alpha_batches = sort_translucent(alpha);
-        let mut flat_instances: Vec<InstanceRaw> = Vec::new();
-        let mut draws: Vec<DrawRecord> = Vec::new();
-        for (layer, batches) in opaque {
-            append_batch_iter(
-                layer,
-                batches,
-                &self.gpu_meshes,
-                &mut flat_instances,
-                &mut draws,
-            );
-        }
-        append_batch_iter(
-            DrawLayer::Object,
-            alpha_batches,
-            &self.gpu_meshes,
-            &mut flat_instances,
-            &mut draws,
-        );
-        append_batch_iter(
-            DrawLayer::Object,
-            additive,
-            &self.gpu_meshes,
-            &mut flat_instances,
-            &mut draws,
-        );
+        append_batches(&mut batches, &self.gpu_meshes, &mut flat, &mut draws);
 
         let mut triangles_submitted = 0_usize;
         for record in &draws {
@@ -1489,25 +1598,25 @@ impl RouteRenderer {
                 (record.index_count as usize / 3).saturating_mul(record.instance_count as usize),
             );
         }
-        stats.visible_instances = flat_instances.len();
+        stats.visible_instances = flat.len();
         stats.draw_calls = draws.len();
         stats.triangles_submitted = triangles_submitted;
         stats.gpu_meshes = self.gpu_meshes.len();
         stats.gpu_textures = self.textures.len() + 2;
 
         // --- Line overlays: full-route alignment, selection, grid -----------
-        let mut always_lines: Vec<LineVertex> = Vec::new();
+
         let alignment_color = [0.15, 0.86, 1.0, 0.94];
         if input.settings.alignment && input.scene.track_polyline.len() >= 2 {
             let mut last: Option<[f32; 3]> = None;
             for &point in &input.scene.track_polyline {
                 let relative = camera_relative_point(point, input.pose.position);
                 if let Some(previous) = last {
-                    always_lines.push(LineVertex {
+                    always.push(LineVertex {
                         position: previous,
                         color: alignment_color,
                     });
-                    always_lines.push(LineVertex {
+                    always.push(LineVertex {
                         position: relative,
                         color: alignment_color,
                     });
@@ -1519,22 +1628,22 @@ impl RouteRenderer {
             if let Some(entity) = input.scene.entity(selected) {
                 let selection_color = [1.0, 0.90, 0.22, 1.0];
                 for &point in &aabb_wireframe(entity.bounds) {
-                    always_lines.push(LineVertex {
+                    always.push(LineVertex {
                         position: camera_relative_point(point, input.pose.position),
                         color: selection_color,
                     });
                 }
             }
         }
-        let mut depth_lines: Vec<LineVertex> = Vec::with_capacity(input.scene.overlays.len() * 2);
+        depth.reserve(input.scene.overlays.len() * 2);
         for &(points, color) in &input.scene.overlays {
-            depth_lines.extend(points.map(|p| LineVertex {
+            depth.extend(points.map(|p| LineVertex {
                 position: camera_relative_point(p, input.pose.position),
                 color,
             }));
         }
         if input.settings.visibility.show_grid {
-            build_grid_lines(input.pose.position, &mut depth_lines);
+            build_grid_lines(input.pose.position, &mut depth);
         }
         stats.upload_ms = build_started.elapsed().as_secs_f64() * 1000.0;
 
@@ -1598,21 +1707,12 @@ impl RouteRenderer {
         };
         self.queue
             .write_buffer(&self.globals_buffer, 0, bytemuck::bytes_of(&globals));
-        self.instance_buffer.write(
-            &self.device,
-            &self.queue,
-            bytemuck::cast_slice(&flat_instances),
-        );
-        self.line_always_buffer.write(
-            &self.device,
-            &self.queue,
-            bytemuck::cast_slice(&always_lines),
-        );
-        self.line_depth_buffer.write(
-            &self.device,
-            &self.queue,
-            bytemuck::cast_slice(&depth_lines),
-        );
+        self.instance_buffer
+            .write(&self.device, &self.queue, bytemuck::cast_slice(&flat));
+        self.line_always_buffer
+            .write(&self.device, &self.queue, bytemuck::cast_slice(&always));
+        self.line_depth_buffer
+            .write(&self.device, &self.queue, bytemuck::cast_slice(&depth));
         stats.upload_ms += upload_started.elapsed().as_secs_f64() * 1000.0;
 
         // --- Record the render pass ------------------------------------------
@@ -1670,7 +1770,7 @@ impl RouteRenderer {
             // with changing visibility stays on the direct drawing path.
             if draws != self.previous_draws || draws.is_empty() {
                 self.bundle = None;
-                self.previous_draws = draws;
+                std::mem::swap(&mut self.previous_draws, &mut draws);
                 stats.checker_draws = self.record_meshes(&mut pass, &self.previous_draws);
             } else {
                 if self.bundle.is_none() {
@@ -1695,24 +1795,31 @@ impl RouteRenderer {
                     pass.execute_bundles([bundle]);
                 }
             }
-            if !depth_lines.is_empty() {
+            if !depth.is_empty() {
                 pass.set_pipeline(&self.line_depth_pipeline);
                 pass.set_bind_group(0, &self.globals_bind_group, &[]);
                 pass.set_vertex_buffer(0, self.line_depth_buffer.slice_all());
-                pass.draw(0..depth_lines.len() as u32, 0..1);
+                pass.draw(0..depth.len() as u32, 0..1);
                 stats.draw_calls += 1;
             }
-            if !always_lines.is_empty() {
+            if !always.is_empty() {
                 pass.set_pipeline(&self.line_always_pipeline);
                 pass.set_bind_group(0, &self.globals_bind_group, &[]);
                 pass.set_vertex_buffer(0, self.line_always_buffer.slice_all());
-                pass.draw(0..always_lines.len() as u32, 0..1);
+                pass.draw(0..always.len() as u32, 0..1);
                 stats.draw_calls += 1;
             }
         }
         self.queue.submit(Some(encoder.finish()));
         stats.render_ms = render_started.elapsed().as_secs_f64() * 1000.0;
         stats.total_ms = started.elapsed().as_secs_f64() * 1000.0;
+        self.scratch = FrameScratch {
+            batches,
+            flat,
+            draws,
+            depth,
+            always,
+        };
         self.last_stats = stats.clone();
         stats
     }
@@ -2115,6 +2222,7 @@ fn build_checkerboard(width: u32, height: u32, cell: u32) -> Vec<u8> {
 // Math helpers
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
 fn reflection() -> DMat4 {
     DMat4::from_cols(
         DVec4::new(1.0, 0.0, 0.0, 0.0),
@@ -2126,9 +2234,16 @@ fn reflection() -> DMat4 {
 
 /// `M_rh_rel = S * T(-camera_lh) * M_lh * S` cast to `f32` for the GPU.
 pub(crate) fn camera_relative_rh(world: DMat4, camera_lh: DVec3) -> Mat4 {
-    let s = reflection();
-    let relative = DMat4::from_translation(-camera_lh) * world;
-    (s * relative * s).as_mat4()
+    // Fold the two reflections and the eye translation into column
+    // operations. These are affine transforms, so only the origin moves.
+    let mirror = DVec4::new(1., 1., -1., 1.);
+    DMat4::from_cols(
+        world.x_axis * mirror,
+        world.y_axis * mirror,
+        -world.z_axis * mirror,
+        (world.w_axis - camera_lh.extend(0.)) * mirror,
+    )
+    .as_mat4()
 }
 
 /// Camera-relative RH point for a world-space LH line vertex.
@@ -2175,51 +2290,13 @@ fn cull_visible(
     false
 }
 
-fn push_instance(
-    opaque: &mut Batches,
-    alpha: &mut Batches,
-    additive: &mut Batches,
-    mesh_id: usize,
-    pipeline: PipelineKey,
-    instance: InstanceRaw,
-) {
-    let map = match pipeline.class {
-        PipelineClass::Opaque | PipelineClass::Cutout => opaque,
-        PipelineClass::AlphaBlend => alpha,
-        PipelineClass::Additive => additive,
-    };
-    map.entry((mesh_id, pipeline)).or_default().push(instance);
-}
-
-fn sort_translucent(batches: Batches) -> Vec<((usize, PipelineKey), Vec<InstanceRaw>)> {
-    let mut batches: Vec<((usize, PipelineKey), Vec<InstanceRaw>)> = batches.into_iter().collect();
-    for (_, instances) in &mut batches {
-        instances
-            .sort_by(|left, right| right.distance_squared().total_cmp(&left.distance_squared()));
-    }
-    batches.sort_by(|left, right| {
-        let left_d = left.1.first().map_or(0.0, InstanceRaw::distance_squared);
-        let right_d = right.1.first().map_or(0.0, InstanceRaw::distance_squared);
-        right_d
-            .total_cmp(&left_d)
-            .then_with(|| left.0.cmp(&right.0))
-    });
-    batches
-}
-
-fn append_batch_iter<I>(
-    layer: DrawLayer,
-    batches: I,
+fn append_batches(
+    batches: &mut Batches,
     meshes: &[GpuMesh],
     flat_instances: &mut Vec<InstanceRaw>,
     draws: &mut Vec<DrawRecord>,
-) where
-    I: IntoIterator<Item = ((usize, PipelineKey), Vec<InstanceRaw>)>,
-{
-    for ((mesh_id, pipeline), instances) in batches {
-        if instances.is_empty() {
-            continue;
-        }
+) {
+    for (layer, mesh_id, pipeline, instances) in batches.ordered() {
         let Some(mesh) = meshes.get(mesh_id) else {
             continue;
         };
@@ -2247,7 +2324,7 @@ fn append_batch_iter<I>(
             continue;
         };
         let rail = matches!(layer, DrawLayer::Rail(_)) && !pipeline.is_translucent();
-        flat_instances.extend(instances);
+        flat_instances.extend_from_slice(instances);
         draws.push(DrawRecord {
             rail,
             mesh_id,
@@ -2341,6 +2418,98 @@ mod tests {
     };
     use crate::camera::{free_fly_pose, FreeFlyState};
     use glam::{DMat4, DVec3};
+
+    #[test]
+    fn pooled_batches_preserve_draw_and_transparency_order_between_frames() {
+        use super::{Batches, DrawLayer, FaceMode, PipelineClass, PipelineKey};
+        let opaque = PipelineKey::new(PipelineClass::Cutout, FaceMode::Double);
+        let alpha = PipelineKey::new(PipelineClass::AlphaBlend, FaceMode::Single);
+        let add = PipelineKey::new(PipelineClass::Additive, FaceMode::Single);
+        let x = |n: f64| {
+            InstanceRaw::from_world(DMat4::from_translation(DVec3::X * n), DVec3::ZERO, [1.; 4])
+        };
+        let mut b = Batches::default();
+        b.begin(3);
+        let layer = DrawLayer::Object;
+        b.push(layer.blended(add), 1, add, x(2.));
+        b.push(layer.blended(alpha), 2, alpha, x(4.));
+        b.push(layer.blended(alpha), 1, alpha, x(8.));
+        b.push(layer.blended(alpha), 2, alpha, x(10.));
+        b.push(layer.blended(alpha), 2, alpha, x(-4.));
+        b.push(DrawLayer::Rail(u32::MAX), 2, opaque, x(1.));
+        b.push(DrawLayer::Rail(0), 2, opaque, x(2.));
+        b.push(layer, 1, alpha, x(10.)); // animated meshes retain authored layer
+        b.push(DrawLayer::Ground, 2, opaque, x(1.));
+        {
+            let mut order = b.ordered();
+            assert_eq!(order.next().map(|e| e.0), Some(DrawLayer::Ground));
+            assert_eq!(order.next().map(|e| e.0), Some(DrawLayer::Rail(0)));
+            assert_eq!(order.next().map(|e| e.0), Some(DrawLayer::Rail(u32::MAX)));
+            assert_eq!(order.next().map(|e| e.0), Some(layer));
+            let batch = order.next().map(|e| {
+                (
+                    e.0,
+                    e.1,
+                    e.3.iter().map(|r| r.model[3][0]).collect::<Vec<_>>(),
+                )
+            });
+            assert_eq!(batch, Some((DrawLayer::Alpha, 2, vec![10., 4., -4.])));
+            assert_eq!(
+                order.next().map(|e| (e.0, e.1)),
+                Some((DrawLayer::Alpha, 1))
+            );
+            assert_eq!(order.next().map(|e| e.0), Some(DrawLayer::Additive));
+            assert!(order.next().is_none());
+        }
+        b.begin(3);
+        b.push(DrawLayer::Rail(0), 2, opaque, x(7.));
+        assert_eq!(
+            b.ordered()
+                .map(|e| (e.1, e.3.len(), e.3[0].model[3][0]))
+                .collect::<Vec<_>>(),
+            vec![(2, 1, 7.)]
+        );
+        b.begin(1);
+        assert_eq!(b.ordered().count(), 0);
+    }
+
+    #[test]
+    fn recycled_slots_track_peak_concurrency_not_number_of_rail_edits() {
+        use super::{Batches, DrawLayer, FaceMode, PipelineClass, PipelineKey};
+        let pipeline = PipelineKey::new(PipelineClass::Cutout, FaceMode::Double);
+        let mut b = Batches::default();
+        for rail in 1..=1000 {
+            b.begin(1);
+            for id in [u32::MAX - rail, 0, u32::MAX - rail] {
+                b.push(DrawLayer::Rail(id), 0, pipeline, InstanceRaw::default());
+            }
+            let visible = b
+                .ordered()
+                .map(|(layer, _, _, instances)| (layer, instances.len()))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                visible,
+                [
+                    (DrawLayer::Rail(0), 1),
+                    (DrawLayer::Rail(u32::MAX - rail), 2)
+                ]
+            );
+            assert_eq!(b.by_mesh[0].len(), 2);
+        }
+    }
+
+    #[test]
+    fn affine_fast_path_matches_full_matrix_conjugation() {
+        let camera = DVec3::new(41234.999, 12.001, 52345.222);
+        let world = DMat4::from_scale_rotation_translation(
+            DVec3::new(2.5, 0.82, -1.01),
+            glam::DQuat::from_euler(glam::EulerRot::YXZ, -0.97, 0.123, 0.75),
+            camera + DVec3::new(0.0001, -0.3, 0.004),
+        );
+        let s = reflection();
+        let reference = (s * (DMat4::from_translation(-camera) * world) * s).as_mat4();
+        assert_eq!(camera_relative_rh(world, camera), reference);
+    }
 
     #[test]
     fn reflection_conjugation_mirrors_z_and_translation() {

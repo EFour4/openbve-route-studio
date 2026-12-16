@@ -370,15 +370,21 @@ impl AssetRoots {
     pub fn resolve(&self, declared: &str) -> (PathBuf, bool) {
         self.resolve_from(declared, None)
     }
-    fn resolve_from(&self, declared: &str, dir: Option<&Path>) -> (PathBuf, bool) {
+    /// Search order for one asset declaration. Pass the directory of the
+    /// declaring file for include-relative lookups. This performs no file IO,
+    /// so diagnostics can explain fallbacks without re-reading directories.
+    pub fn resolution_candidates(
+        &self,
+        declared: &str,
+        dir: Option<&Path>,
+    ) -> impl Iterator<Item = PathBuf> {
         let raw =
             declared.trim_matches(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ';'));
         let normalized = raw.replace('\\', "/");
         let declared_path = Path::new(&normalized);
-        let absolute_declared = absolute_clean(declared_path);
         let mut candidates = Vec::new();
         if declared_path.is_absolute() {
-            candidates.push(absolute_declared.clone());
+            candidates.push(absolute_clean(declared_path));
         } else {
             for root in &self.object_roots {
                 candidates.push(absolute_clean(&root.join(declared_path)));
@@ -390,26 +396,27 @@ impl AssetRoots {
             candidates.push(absolute_clean(&self.route_dir.join(declared_path)));
         }
 
-        let has_extension = declared_path.extension().is_some();
-        for candidate in &candidates {
-            if let Some(found) = resolve_case_insensitive_path(candidate) {
-                return (found, true);
-            }
-            if !has_extension {
-                for extension in ["b3d", "csv", "animated", "x", "obj"] {
-                    let mut with_extension = candidate.clone();
-                    with_extension.set_extension(extension);
-                    if let Some(found) = resolve_case_insensitive_path(&with_extension) {
-                        return (found, true);
-                    }
-                }
-            }
+        let extensions = if declared_path.extension().is_none() {
+            &["b3d", "csv", "animated", "x", "obj"][..]
+        } else {
+            &[]
+        };
+        candidates.into_iter().flat_map(move |candidate| {
+            std::iter::once(candidate.clone()).chain(
+                extensions
+                    .iter()
+                    .map(move |ext| candidate.with_extension(ext)),
+            )
+        })
+    }
+
+    fn resolve_from(&self, declared: &str, dir: Option<&Path>) -> (PathBuf, bool) {
+        let mut paths = self.resolution_candidates(declared, dir).peekable();
+        let fallback = paths.peek().cloned().unwrap_or_default();
+        match paths.find_map(|path| resolve_case_insensitive_path(&path)) {
+            Some(found) => (found, true),
+            None => (fallback, false),
         }
-        let fallback = candidates
-            .into_iter()
-            .next()
-            .unwrap_or_else(|| absolute_declared.clone());
-        (fallback, false)
     }
 
     /// Resolves a declared asset path and returns only an existing file path.
@@ -1150,6 +1157,24 @@ mod tests {
         assert!(exists);
         assert_eq!(resolved, object_file);
 
+        let attempts = roots
+            .resolution_candidates("TRAIN SET\\RAIL\\track", None)
+            .take(6)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            attempts
+                .iter()
+                .map(|p| p.extension().and_then(|e| e.to_str()))
+                .collect::<Vec<_>>(),
+            [
+                None,
+                Some("b3d"),
+                Some("csv"),
+                Some("animated"),
+                Some("x"),
+                Some("obj")
+            ]
+        );
         let (extensionless, exists) = roots.resolve("TRAIN SET\\RAIL\\track");
         assert!(exists);
         assert_eq!(extensionless, object_file);

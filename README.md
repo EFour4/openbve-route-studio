@@ -68,12 +68,157 @@ CPU picking and a camera-relative wgpu renderer through eframe.
   The [stop and timetable page](docs/m4_2_1-timetable-tfo-stops.png) previews
   day and night images and shows the original CSV command on hover.
 
+### Studio Console and Terminal
+
+Press **F12** or **Ctrl + backtick**, or choose **Window → Terminal** (視窗 → 終端機),
+to open a separate Windows Command Prompt in the editor's working directory.
+The editor starts `cmd.exe /D` with a new console and no command text. Type
+commands in that window. Neither MCP nor Studio commands can launch a shell.
+macOS uses Terminal and Linux uses `x-terminal-emulator`.
+
+**Ctrl+Shift+L** opens **Window → Studio Console** (視窗 → Studio 主控台).
+Drag its upper border to resize it. The [console and full timetable](docs/m4_2_1-terminal-mcp-timetable.png)
+can stay visible together.
+
+- **Live Log** (即時日誌) shows the most recent 4,096 entries. Filter by severity
+  or subsystem, search text, or copy the filtered lines. Clear affects only
+  this view. Click a source link to inspect its line and jump to the mapped
+  mileage when available. Changed source lines are flagged.
+- **Studio REPL** (Studio 指令台) accepts the commands below. Use Tab for
+  completion and ↑/↓ for history. Quote paths containing spaces.
+
+| Task | Command |
+| --- | --- |
+| Help and diagnostics | `help`, `status`, `warnings [limit]`, `inspect-block 27000` |
+| Route | `open "F:\Routes\My Route.csv"`, `reload` |
+| Camera and selection | `tp 27000 [rail]`, `station SHT`, `select FreeObj 123` |
+| Simulation | `set-time 10:54:42`, `play`, `pause` |
+| Viewport and history | `snap "F:\Screenshots\SHT.png"`, `undo`, `redo` |
+
+Positions are in metres. Use the scene entity ID from `inspect-block` for
+selection. Choose a new PNG filename in an existing directory.
+
+### Logs and diagnostics
+
+GUI, headless checks and direct MCP sessions write UTC timestamps to
+`%APPDATA%\openBVE Studio\logs\session-YYYYMMDD-HHMMSS.log` and `latest.log`.
+The ten newest automatic sessions are retained. **Help**, **Preferences →
+System & MCP** and **Studio Console** provide **開啟日誌檔** and **複製診斷報告**.
+Reports include local paths, startup and GPU details, and up to 100 recent entries.
+Review them before sharing.
+
+```powershell
+.\target\release\bve-editor.exe --log-level debug --log-file ".\target\studio.log"
+```
+
+`--log-file` appends to the named session file and creates a fresh sibling
+`latest.log`. Custom filenames are outside automatic rotation. The default
+level is `info`. Other choices are `trace`, `debug`, `warn` and `error`.
+Warnings and errors are flushed immediately. The live proxy uses the GUI log
+unless a proxy log path is supplied.
+
+### Connect an MCP client
+
+Build with `cargo build --release -p bve-editor`. The client starts the
+executable over [MCP stdio](https://modelcontextprotocol.io/specification/2024-11-05/basic/transports).
+Each UTF-8 line on stdout is JSON-RPC. The server negotiates
+[2025-03-26](https://modelcontextprotocol.io/specification/2025-03-26/basic/lifecycle)
+or 2024-11-05. After `initialize`, send `notifications/initialized` before
+listing tools or reading resources.
+
+- **Independent workspace** uses `--mcp`. Add `--route` and an absolute
+  CSV or RW filename to open a route at startup. A wgpu adapter is required.
+  Asset search and capture wait for decoding. Closing stdin ends the session.
+- **Live desktop** uses `--mcp --connect-gui`. In the GUI open **Edit →
+  Preferences → System & MCP** (編輯 → 偏好設定 → 系統與 MCP), then enable
+  **啟用即時 MCP 橋接**. Default address is `127.0.0.1:19527`. For a custom
+  port add `"--mcp-port", "19528"` to the client arguments and set the same
+  port in Preferences. Only the port is saved. The bridge starts disabled.
+  Local processes can issue domain calls while it is enabled, so use it on
+  a trusted computer and turn it off when finished. The loopback port is a
+  private proxy transport. Configure the client to start the executable.
+
+#### [Codex](https://developers.openai.com/codex/mcp/) · `~/.codex/config.toml`
+
+```toml
+[mcp_servers.openbve]
+command = 'F:\openBVE\target\release\bve-editor.exe'
+args = ["--mcp", "--connect-gui"]
+startup_timeout_sec = 60
+tool_timeout_sec = 240
+```
+
+#### [Claude Code](https://code.claude.com/docs/en/mcp) · `.mcp.json` and [Cursor](https://cursor.com/docs/context/mcp) · `.cursor/mcp.json`
+
+```json
+{
+  "mcpServers": {
+    "openbve": {
+      "command": "F:\\openBVE\\target\\release\\bve-editor.exe",
+      "args": ["--mcp", "--connect-gui"]
+    }
+  }
+}
+```
+
+Change the executable path for another checkout. For direct mode use
+`["--mcp"]` or `["--mcp", "--route", "F:/Routes/demo.csv"]` in either client.
+
+#### Inspect, preview and save
+
+The five resources are `bve://logs/latest`, `bve://route/summary`,
+`bve://route/warnings`, `bve://route/stations` and `bve://editor/selection`.
+
+| Tools | Arguments and results |
+| --- | --- |
+| `get_editor_status`, `open_route` | Read selection, native camera, GPU and stream progress. Pass `path` to open. |
+| `get_recent_logs`, `list_route_warnings` | Optional `limit`. Logs also accept `level` and `keyword`. |
+| `query_track_frame`, `teleport_camera` | Pass `track_pos` in metres. Query returns native f64 pose, radius, pitch, cant and active rails. Teleport accepts an optional `rail`. |
+| `inspect_block_entities` | Pass inclusive `start_m` and `end_m` for scene entities and source commands. |
+| `search_assets` | Filter decoded and missing meshes and textures by `keyword`, `missing_only` and `limit`. |
+| `capture_viewport_png` | Current viewport or optional `track_pos` and `rail`. Optional `width`, `height`, new PNG `path` and `thumbnail`. Without a path it returns a base64 PNG image. Wait for `route.streaming` to be false in the GUI. |
+| `decode_or_pack_beacon` | Pass a 32-bit `payload`, optional `schema` array of fields with `name`, `lsb`, `msb`, optional `scale`, `offset`, `labels`, and optional `values` keyed by field name. |
+| `apply_route_cst_edit`, `undo`, `redo` | Preview a numeric Track argument edit or commit to the shared undo stack. |
+| `save_route_copy` | Pass `path` naming a new directory outside protected UserData. Includes and referenced TFO XML must fit inside the route package. |
+
+For example, inspect a small range first. Use the returned **command node ID**
+and a zero-based argument index. For a Curve command the first argument is
+the radius. Replace the example ID with the one from the current document.
+
+```json
+{"name":"apply_route_cst_edit","arguments":{"node_id":17,"argument_index":0,"value":400,"dry_run":true}}
+```
+
+Review the returned diff. Repeat with `dry_run: false` to commit in memory.
+Use **Ctrl+Z** in the GUI or the `undo` tool to reverse it. Only an explicit
+`save_route_copy` writes route files. It leaves the active document and
+original files in place. Finish pending inspector or train service edits first.
+
+### Draw distance and performance
+
+In **Layout → Overlays → Draw distance** (路線佈局 → 疊加層 → 繪製距離)
+use the first slider on the second toolbar. The default is 3,000 m with
+a 500–15,000 m range. The full timetable hides the 3D toolbar.
+The renderer tests 3D bounds against the camera frustum and distance limit,
+and culls back faces of single-sided meshes. Occlusion culling of entire
+objects is not implemented. The draw distance stays unchanged during playback.
+
 ### Verification
+
+Run `cargo test -p bve-editor --test mcp_stdio` for the executable's JSON-RPC
+handshake, resources, route editing, copy, undo and capture. Run
+`cargo test -p bve-editor --lib repl_and_gui_dispatch_share_history` for
+the shared Studio and bridge controls. Automated tests check terminal
+shortcut handling without starting a shell. To check the Windows launch
+manually, press F12 in the editor and confirm a new Command Prompt opens.
 
 On the East Rail fixture, the in-memory turnout test applies the
 22,675–22,750 m swap, rebuilds the scene, checks the FreeObj count and
 undoes the transaction. Set `BVE_EAST_RAIL_ROUTE` to your local copy of the
-southbound 2024 TGMT-EX route to include it in `cargo test --workspace`.
+2024 TGMT-EX **Lo Wu → Admiralty** route (`東鐵線南行 (羅湖→金鐘).csv`)
+to include it in `cargo test --workspace`. The joint checks rely on that
+branch's platform and tunnel placements. For screenshots, `BVE_EAST` uses
+**Lok Ma Chau → Hung Hom** (`東鐵線南行 (落馬洲→紅磡) ver2022 R.csv`).
 The synthetic tests also check 50, 75 and 100 m turnouts with a changing
 offset, grade, curve and rotated FreeObj.
 
@@ -98,7 +243,18 @@ Set `BVE_EAST`, `BVE_TML` and `BVE_KW` to the respective CSV file paths and run
 `cargo test --release -p bve-editor --lib capture_real -- --ignored --nocapture`
 to refresh the screenshots in `docs/`. The test loads the routes read-only.
 It checks the rendered frames for checkerboard draws at Sha Tin and Lok Ma Chau,
-opens the service popup and selects the second train.
+opens the service popup, selects the second train and exercises the live
+bridge while the console and timetable are visible.
+
+The moving test measures the complete offscreen workspace with playback
+active. The camera advances 0.35 m per frame. Each run measures 120 frames
+after 30 warm-up frames. The renderer now reuses instance batches and
+skips redundant animation and picking work.
+
+| Starting point | Before optimization | After optimization |
+| --- | ---: | ---: |
+| Sha Tin 27.047 km | 77.2 FPS | 108.1 FPS |
+| Tai Wai 47.000 km | 64.0 FPS | 83.1 FPS |
 
 The following measurements are from one isolated, uncapped offscreen run.
 Full redraws include culling, per-frame instance uploads and GPU rendering
@@ -110,12 +266,12 @@ Camera movement, playback, streaming and display refresh can change these rates.
 
 | Location | Full redraw FPS | Mean CPU ms | Paused workspace FPS |
 | --- | ---: | ---: | ---: |
-| Tai Wai 46.850 km | 101.2 | 9.58 | 992.1 |
-| Tai Wai 47.000 km | 97.1 | 9.99 | 893.7 |
-| River viaduct 47.250 km | 96.2 | 10.07 | 873.3 |
-| Sha Tin 27.047 km | 144.5 | 6.75 | 1,590.1 |
-| Lok Ma Chau 0.340 km | 1,147.6 | 0.85 | 1,798.8 |
-| Whampoa 0.840 km | 536.8 | 1.79 | 1,153.6 |
+| Tai Wai 46.850 km | 163.0 | 6.01 | 1,453.2 |
+| Tai Wai 47.000 km | 147.7 | 6.63 | 1,165.0 |
+| River viaduct 47.250 km | 189.6 | 5.15 | 1,322.6 |
+| Sha Tin 27.047 km | 272.5 | 3.61 | 2,189.0 |
+| Lok Ma Chau 0.340 km | 1,354.7 | 0.71 | 2,060.2 |
+| Whampoa 0.840 km | 856.4 | 1.14 | 1,734.0 |
 
 ## License
 
@@ -136,7 +292,7 @@ respective owners. See [Contributing](CONTRIBUTING.md) and [CI](.github/workflow
 | M3.2.3 | Legacy CSV defaults, VB6 numbers, recoverable indexing and Inspector diagnostics | Complete |
 | M4 | Track/beacon/signal gizmos, bitfield inspector, section/link visualisation, undo/redo | Ready for review |
 | M4.1 | Authoring workspaces, route protection, playback, alignment, imports, splines and traffic | In review with limitations below |
-| M4.2.1 | Rigid rail instancing, edited-curve preview, turnouts, animation bench, scalable graph and DPI-aware shell | In review |
+| M4.2.1 | Rigid rail instancing, edited-curve preview, turnouts, animation bench, full timetable, DPI scaling, Studio Console, rotating logs, MCP and viewport performance | In review |
 | M5 | `Tab` local asset edit mode, mesh/UV/normal/colour-key tools and animated file editing | Not started |
 
 ## Workspace layout
@@ -641,7 +797,7 @@ offset X follows the horizontal chord side and Y follows world up. The next
 joint uses the next block's heading, including its own pitch and radius.
 
 Run `cargo test -p bve-editor --test block_seams -- --nocapture` with
-`BVE_EAST_RAIL_ROUTE` set to the local East Rail CSV to include the real-route
+`BVE_EAST_RAIL_ROUTE` set to `東鐵線南行 (羅湖→金鐘).csv` to include the real-route
 case. The synthetic cases run without external files. All 94 measured rail joints
 on this route met the 1 µm centreline tolerance. This measures the transformed
 nominal endpoints, not every vertex of adjacent meshes.

@@ -1,5 +1,6 @@
 //! A transaction holds only the old CSTs of affected files. Undo and redo use
 //! the same swap and reindex path. GPU resources never enter history.
+use crate::logging::{self, Level};
 use crate::scene::RouteScene;
 use anyhow::{ensure, Context, Result};
 use bve_core::{CstFile, CstNodeId, FileId, RouteDocument, TrackPos};
@@ -132,6 +133,7 @@ impl History {
         self.redo.clear();
         self.doc = next;
         self.mark();
+        logging::record(Level::Info, "cst", format!("commit {}", self.names()));
         Ok(true)
     }
 
@@ -164,6 +166,11 @@ impl History {
         dst.push(inverse);
         self.doc = next;
         self.mark();
+        logging::record(
+            Level::Info,
+            "cst",
+            format!("{} {}", if redo { "redo" } else { "undo" }, self.names()),
+        );
         Ok(Some((scene, selected)))
     }
 
@@ -244,7 +251,6 @@ impl History {
     /// Copy exports into a new package folder. Original baselines stay dirty.
     /// In-place saves stage all encoded bytes and check for external changes
     /// before replacing anything. Each rename is atomic on the destination FS.
-    #[cfg(test)]
     pub fn save(&mut self, copy: Option<&Path>, backup: bool) -> Result<()> {
         self.save_reviewed(copy, backup, true)
     }
@@ -254,6 +260,22 @@ impl History {
         backup: bool,
         protect: bool,
     ) -> Result<()> {
+        let outcome = self.write_files(copy, backup, protect);
+        let target = copy
+            .or_else(|| self.doc.file(self.doc.root_id()).map(CstFile::path))
+            .unwrap_or_else(|| Path::new("?"));
+        match &outcome {
+            Ok(()) => logging::record(Level::Info, "cst", format!("saved {}", target.display())),
+            Err(e) => logging::record(
+                Level::Error,
+                "cst",
+                format!("save {} failed: {e:#}", target.display()),
+            ),
+        }
+        outcome
+    }
+
+    fn write_files(&mut self, copy: Option<&Path>, backup: bool, protect: bool) -> Result<()> {
         let root = self
             .doc
             .file(self.doc.root_id())
@@ -308,20 +330,36 @@ impl History {
             let Some(name) = d.values.first() else {
                 continue;
             };
-            let relative = PathBuf::from(name.replace('\\', "/"));
-            let body = if let Some(xml) = self.companions.get(name) {
-                xml.as_bytes().to_vec()
-            } else if copy.is_some() {
-                fs::read(base.join(&relative))?
-            } else {
+            let clean = name
+                .trim_matches(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ';'))
+                .replace('\\', "/");
+            let companion = self
+                .companions
+                .get(name)
+                .or_else(|| self.companions.get(&clean));
+            if companion.is_none() && copy.is_none() {
                 continue;
-            };
+            }
+            let reference = Path::new(&clean);
             ensure!(
-                relative
-                    .components()
-                    .all(|c| matches!(c, std::path::Component::Normal(_))),
-                "TFO path outside package / XML 在套件以外"
+                !clean.is_empty() && reference.is_relative() && !reference.has_root(),
+                "Invalid TFO path: {name}"
             );
+            let (relative, body) = if let Some(xml) = companion {
+                // The editor allocates its immutable traffic-N.xml names at
+                // the package root, even when the reference is in an include.
+                (
+                    xml_relative(base, base, reference)?,
+                    xml.as_bytes().to_vec(),
+                )
+            } else {
+                let owner = self
+                    .doc
+                    .file(d.origin.span.file)
+                    .and_then(|f| f.path().parent())
+                    .context("missing TFO source folder")?;
+                copy_xml(base, owner, reference)?
+            };
             let path = copy.unwrap_or(base).join(relative);
             if protect {
                 guard(&path, &self.protected)?;
@@ -372,6 +410,51 @@ impl History {
     }
 }
 
+fn xml_relative(base: &Path, owner: &Path, reference: &Path) -> Result<PathBuf> {
+    let path = bve_core::normalize_asset_path(&owner.join(reference));
+    let relative = path
+        .strip_prefix(base)
+        .context("TFO path outside package / XML 在套件以外")?;
+    ensure!(
+        relative.file_name().is_some()
+            && relative
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_))),
+        "Invalid TFO path: {}",
+        reference.display()
+    );
+    Ok(relative.to_owned())
+}
+
+// Match timetable::Table::refresh: a nested include's sibling takes
+// precedence over a same-named XML in the root. Keep the bytes unchanged.
+fn copy_xml(base: &Path, owner: &Path, reference: &Path) -> Result<(PathBuf, Vec<u8>)> {
+    for dir in [owner, base] {
+        let relative = xml_relative(base, dir, reference)?;
+        let path = base.join(&relative);
+        let found = if path.is_file() {
+            path
+        } else if let Some(found) =
+            bve_core::resolve_case_insensitive_path(&path).filter(|p| p.is_file())
+        {
+            found
+        } else {
+            continue;
+        };
+        ensure!(
+            found.canonicalize()?.starts_with(base.canonicalize()?),
+            "TFO path outside package / XML 在套件以外"
+        );
+        let bytes = fs::read(&found).with_context(|| format!("read TFO {}", found.display()))?;
+        return Ok((relative, bytes));
+    }
+    anyhow::bail!(
+        "Missing TFO XML: {} or {}",
+        owner.join(reference).display(),
+        base.join(reference).display()
+    )
+}
+
 fn stage(dir: &Path, bytes: &[u8]) -> Result<tempfile::NamedTempFile> {
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
     file.write_all(bytes)?;
@@ -386,20 +469,46 @@ pub(crate) fn check_destination(path: &Path) -> Result<()> {
     guard(path, &protected_paths())
 }
 fn guard(path: &Path, roots: &[String]) -> Result<()> {
-    let parent = path
-        .ancestors()
-        .find(|p| p.exists())
-        .context("missing destination")?
-        .canonicalize()?;
-    let s = parent.to_string_lossy().replace('/', "\\").to_lowercase();
-    let s = s.trim_start_matches(r"\\?\");
-    for protected in roots {
-        ensure!(
-            s != protected && !s.starts_with(&format!("{protected}\\")),
-            "UserData protection enabled / 已啟用唯讀保護"
-        );
+    // A copy may include files and directories that do not exist yet.
+    // Check the authored destination as well as its resolved ancestor, so a
+    // junction cannot hide the protected directory (or point out of it).
+    let absolute = std::path::absolute(path)?;
+    let check = |candidate: &Path| -> Result<()> {
+        let name = candidate
+            .to_string_lossy()
+            .replace('/', "\\")
+            .to_lowercase();
+        let name = name.trim_start_matches(r"\\?\");
+        for protected in roots {
+            ensure!(
+                name != protected && !name.starts_with(&format!("{protected}\\")),
+                "UserData protection enabled / 已啟用唯讀保護"
+            );
+        }
+        Ok(())
+    };
+    check(&absolute)?;
+    for ancestor in absolute.ancestors() {
+        match fs::symlink_metadata(ancestor) {
+            Ok(_) => {
+                // Canonicalizing a dangling link must fail closed instead of
+                // silently treating its target as a new file.
+                let resolved = ancestor.canonicalize()?;
+                check(&resolved)?;
+                let suffix = absolute.strip_prefix(ancestor)?;
+                ensure!(
+                    suffix
+                        .components()
+                        .all(|c| matches!(c, std::path::Component::Normal(_))),
+                    "Unresolved parent path"
+                );
+                return check(&resolved.join(suffix));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        }
     }
-    Ok(())
+    anyhow::bail!("missing destination")
 }
 
 pub fn insert(doc: &mut RouteDocument, pos: TrackPos, raw: &str) -> Result<CstNodeId> {
@@ -413,6 +522,58 @@ pub fn insert(doc: &mut RouteDocument, pos: TrackPos, raw: &str) -> Result<CstNo
 mod tests {
     use super::*;
     use bve_core::traffic::Patch;
+    #[test]
+    fn protects_new_paths_before_creating_directories() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("UserData");
+        let normalized = root.to_string_lossy().replace('/', "\\").to_lowercase();
+        let roots = vec![normalized.trim_start_matches(r"\\?\").to_owned()];
+        assert!(guard(&root.join("copy/route.csv"), &roots).is_err());
+        assert!(guard(&temp.path().join("UserData-backup/foo.png"), &roots).is_ok());
+        assert!(!root.exists());
+        Ok(())
+    }
+    #[test]
+    fn copy_preserves_include_relative_and_generated_traffic_xml() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("Route");
+        let sub = root.join("Config");
+        fs::create_dir_all(&sub)?;
+        let source = root.join("main.csv");
+        fs::write(
+            &source,
+            "$Include(Config/list.csv)\nWith Track\n0,.Pitch 0\n100,.Pitch 0\n",
+        )?;
+        let list="Route.TfoXML \"both.xml\"\r\n$Include(../parent.xml)\r\nRoute.TfoXML fallback.xml\r\nRoute.TfoXML traffic-1.xml\r\n";
+        fs::write(sub.join("list.csv"), list)?;
+        let nested = b"\xEF\xBB\xBF<openBVE><!--nested--></openBVE>\r\n";
+        fs::write(sub.join("both.xml"), nested)?;
+        fs::write(root.join("both.xml"), "wrong")?;
+        fs::write(root.join("parent.xml"), "parent")?;
+        fs::write(root.join("fallback.xml"), "fallback")?;
+        let mut h = History::new(RouteDocument::load(&source)?);
+        h.companions
+            .insert("traffic-1.xml".into(), "<openBVE/>".into());
+        let copy = dir.path().join("copy");
+        h.save(Some(&copy), false)?;
+        assert_eq!(fs::read_to_string(copy.join("Config/list.csv"))?, list);
+        assert_eq!(fs::read(copy.join("Config/both.xml"))?, nested);
+        assert!(!copy.join("both.xml").exists());
+        assert_eq!(fs::read_to_string(copy.join("parent.xml"))?, "parent");
+        assert_eq!(fs::read_to_string(copy.join("fallback.xml"))?, "fallback");
+        assert_eq!(
+            fs::read_to_string(copy.join("traffic-1.xml"))?,
+            "<openBVE/>"
+        );
+        assert!(!root.join("traffic-1.xml").exists());
+        fs::write(sub.join("list.csv"), "Route.TfoXML ../../outside.xml")?;
+        fs::write(dir.path().join("outside.xml"), "external")?;
+        let mut h = History::new(RouteDocument::load(&source)?);
+        let rejected = dir.path().join("rejected");
+        assert!(h.save(Some(&rejected), false).is_err());
+        assert!(!rejected.exists());
+        Ok(())
+    }
     #[test]
     fn locked_fixture_and_companion_history() -> Result<()> {
         let temp = tempfile::tempdir()?;

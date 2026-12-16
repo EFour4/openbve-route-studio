@@ -271,13 +271,26 @@ pub fn load_texture(path: &Path) -> Result<TextureImage> {
 /// [`FormatError::Texture`] when the bytes are not a supported or valid image
 /// or decode to a zero-sized image.
 pub fn load_texture_with_key(path: &Path, key: Option<ColorKey>) -> Result<TextureImage> {
+    load_texture_diagnostic(path, key).map(|(img, _)| img)
+}
+
+/// Decodes a disk texture and reports any successful format override or
+/// legacy repair. The same read supplies the decoder and the diagnostic.
+///
+/// # Errors
+///
+/// Returns the same file and image errors as [`load_texture_with_key`].
+pub fn load_texture_diagnostic(
+    path: &Path,
+    key: Option<ColorKey>,
+) -> Result<(TextureImage, Option<String>)> {
     let io_error = |source| FormatError::Io {
         path: path.to_path_buf(),
         source,
     };
     let bytes = std::fs::read(path).map_err(io_error)?;
-    let decoded = decode_image(&bytes, path)?;
-    texture_from_dynamic(decoded, key, path)
+    let (decoded, reason) = decode_image(&bytes, path)?;
+    Ok((texture_from_dynamic(decoded, key, path)?, reason))
 }
 
 /// Loads a texture and applies `(red, green, blue)` as its exact colour key.
@@ -317,7 +330,7 @@ pub fn load_texture_with_transparent(
 /// [`load_texture_with_key`] to obtain path-qualified diagnostics.
 pub fn decode_texture(bytes: &[u8], key: Option<ColorKey>) -> Result<TextureImage> {
     let path = Path::new(IN_MEMORY_PATH);
-    let decoded = decode_image(bytes, path)?;
+    let (decoded, _) = decode_image(bytes, path)?;
     texture_from_dynamic(decoded, key, path)
 }
 
@@ -379,45 +392,55 @@ fn checked_rgba_len(width: u32, height: u32) -> Option<usize> {
     checked_pixel_count(width, height)?.checked_mul(4)
 }
 
-fn decode_image(bytes: &[u8], path: &Path) -> Result<DynamicImage> {
+fn decode_image(bytes: &[u8], path: &Path) -> Result<(DynamicImage, Option<String>)> {
     let guessed = image::guess_format(bytes).ok();
     if guessed == Some(ImageFormat::Dds) {
         if let Some(decoded) = legacy_dds(bytes) {
-            return Ok(decoded);
+            return Ok((decoded, Some("legacy DDS".into())));
         }
     }
-    image::load_from_memory(bytes).or_else(|error| {
-        let recovered = match guessed {
-            Some(ImageFormat::Png) => recover_png(bytes),
-            Some(ImageFormat::Bmp) => recover_bmp(bytes),
-            _ => None,
-        };
-        if let Some(image) = recovered {
-            return Ok(image);
-        }
-        if let Ok(format) = ImageFormat::from_path(path) {
-            if Some(format) != guessed {
-                if let Ok(image) = image::load_from_memory_with_format(bytes, format) {
-                    return Ok(image);
+    image::load_from_memory(bytes)
+        .map(|image| {
+            let reason = guessed
+                .filter(|format| {
+                    path != Path::new(IN_MEMORY_PATH)
+                        && ImageFormat::from_path(path).ok() != Some(*format)
+                })
+                .map(|format| format!("magic bytes identify {format:?}"));
+            (image, reason)
+        })
+        .or_else(|error| {
+            let recovered = match guessed {
+                Some(ImageFormat::Png) => recover_png(bytes),
+                Some(ImageFormat::Bmp) => recover_bmp(bytes),
+                _ => None,
+            };
+            if let Some(image) = recovered {
+                return Ok((image, Some("legacy PNG/BMP repair".into())));
+            }
+            if let Ok(format) = ImageFormat::from_path(path) {
+                if Some(format) != guessed {
+                    if let Ok(image) = image::load_from_memory_with_format(bytes, format) {
+                        return Ok((image, Some(format!("extension selected {format:?}"))));
+                    }
                 }
             }
-        }
-        // TGA lacks a reliable signature. Restrict the last resort to plausible headers.
-        if guessed.is_none()
-            && bytes.len() >= 18
-            && bytes[1] <= 1
-            && matches!(bytes[2],1..=3|9..=11)
-            && matches!(bytes[16], 8 | 15 | 16 | 24 | 32)
-        {
-            if let Ok(image) = image::load_from_memory_with_format(bytes, ImageFormat::Tga) {
-                return Ok(image);
+            // TGA lacks a reliable signature. Restrict the last resort to plausible headers.
+            if guessed.is_none()
+                && bytes.len() >= 18
+                && bytes[1] <= 1
+                && matches!(bytes[2],1..=3|9..=11)
+                && matches!(bytes[16], 8 | 15 | 16 | 24 | 32)
+            {
+                if let Ok(image) = image::load_from_memory_with_format(bytes, ImageFormat::Tga) {
+                    return Ok((image, Some("TGA header".into())));
+                }
             }
-        }
-        Err(FormatError::Texture {
-            path: path.to_owned(),
-            message: format!("failed to decode image: {error}"),
+            Err(FormatError::Texture {
+                path: path.to_owned(),
+                message: format!("failed to decode image: {error}"),
+            })
         })
-    })
 }
 
 fn word(bytes: &[u8], offset: usize) -> Option<u32> {
@@ -620,7 +643,8 @@ fn magic_bmp_and_dds() -> std::result::Result<(), Box<dyn std::error::Error>> {
             bytes[34..38].fill(255);
         }
         std::fs::write(&file, bytes)?;
-        let img = load_texture(&file)?;
+        let (img, reason) = load_texture_diagnostic(&file, None)?;
+        assert!(reason.is_some());
         assert_eq!((img.width, img.height), (4, 2));
         assert!(img.rgba[0] > 245);
     }

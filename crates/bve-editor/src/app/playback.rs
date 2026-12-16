@@ -257,6 +257,7 @@ struct LayerProgram {
     object: Box<ObjectBlock>,
     states: Vec<Option<AssetKey>>,
     previous: Controls,
+    reads_time: bool,
     last: Option<[f64; 5]>,
     active: Option<(AssetKey, DMat4, [f64; 2])>,
 }
@@ -264,10 +265,13 @@ impl LayerProgram {
     fn eval(&mut self, vars: [f64; 5], controls: &Controls) -> Option<(AssetKey, DMat4, [f64; 2])> {
         if *controls == self.previous
             && self.last.is_some_and(|v| {
-                v == vars
-                    || v[1..] == vars[1..]
-                        && vars[0] >= v[0]
-                        && vars[0] - v[0] < self.object.refresh_rate
+                // A clock tick cannot change static geometry, signals or
+                // door-only layers. All other inputs and controls still
+                // invalidate the result immediately.
+                v[1..] == vars[1..]
+                    && (!self.reads_time
+                        || vars[0] == v[0]
+                        || (vars[0] >= v[0] && vars[0] - v[0] < self.object.refresh_rate))
             })
         {
             return self.active.clone();
@@ -350,7 +354,10 @@ fn compile(
                     .iter()
                     .map(|s| resolve(s).map(AssetKey::new))
                     .collect();
+                let reads_time =
+                    formulas(&object).any(|f| f.referenced_variables().contains("time"));
                 out.push(LayerProgram {
+                    reads_time,
                     parent,
                     object,
                     states,
@@ -375,6 +382,7 @@ fn compile(
                                 for b in blocks {
                                     if let AnimatedBlock::Object(object) = b {
                                         out.push(LayerProgram {
+                                            reads_time: false,
                                             parent: m,
                                             object,
                                             states: vec![Some(AssetKey::new(&p))],
@@ -625,6 +633,13 @@ impl EditorApp {
         self.renderer.extras.clear();
         self.renderer.hidden.clear();
         self.ghost(ui, response, rect, pose);
+        if !self.streaming {
+            self.studio.bench.tick(self.last_dt);
+            self.studio.turn.tick(self.last_dt);
+        }
+        self.scene_extras(rect, pose, 3);
+    }
+    pub(super) fn scene_extras(&mut self, rect: egui::Rect, pose: CameraPose, mut budget: usize) {
         let Some(r) = &mut self.route else { return };
         let vars = self.studio.vars();
         // Avoid racing the planned batch for ownership of shared decoded textures.
@@ -632,8 +647,7 @@ impl EditorApp {
         if self.streaming {
             return;
         }
-        self.studio.bench.tick(self.last_dt);
-        self.studio.turn.tick(self.last_dt);
+
         let inputs = Inputs {
             vars,
             manual: self.studio.manual,
@@ -695,7 +709,7 @@ impl EditorApp {
                 })
                 .collect()
         });
-        let mut budget = 3;
+
         for &i in &animated {
             let p = &r.scene.placements[i];
             let e = &r.scene.entities[p.entity];
@@ -900,6 +914,46 @@ mod tests {
         }
         Ok(())
     }
+    #[test]
+    fn clock_only_ticks_skip_non_time_layers_without_staling_controls() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        std::fs::write(dir.path().join("panel.csv"), "CreateMeshBuilder")?;
+        let path = dir.path().join("doors.animated");
+        std::fs::write(
+            &path,
+            concat!(
+                "[Object]\nStates=panel.csv\nTranslateXFunction=doors\n",
+                "[Object]\nStates=panel.csv\nTextureShiftXFunction=mod[Time/10,1]\n",
+            ),
+        )?;
+        let mut layers = vec![];
+        anyhow::ensure!(compile(
+            &path,
+            &LoadContext::default(),
+            DMat4::IDENTITY,
+            &mut layers,
+            0
+        ));
+        let vars = |time, doors| [time, 0., 0., doors, 0.];
+        let mut controls = Controls::new();
+        let door = &mut layers[0];
+        assert!(!door.reads_time);
+        let initial = door.eval(vars(1., 0.), &controls).context("door")?;
+        assert_eq!(door.eval(vars(100., 0.), &controls), Some(initial));
+        assert_eq!(door.last, Some(vars(1., 0.)));
+        let moved = door.eval(vars(100., 1.), &controls).context("moved")?;
+        assert_eq!(moved.1.w_axis.x, 1.);
+        controls.insert("doors".into(), 0.5);
+        let manual = door.eval(vars(100., 1.), &controls).context("manual")?;
+        assert_eq!(manual.1.w_axis.x, 0.5);
+        let clock = &mut layers[1];
+        assert!(clock.reads_time);
+        let first = clock.eval(vars(1., 0.), &controls).context("clock")?;
+        let second = clock.eval(vars(2., 0.), &controls).context("clock tick")?;
+        assert_ne!(first.2, second.2);
+        Ok(())
+    }
+
     #[test]
     fn clock_refresh_and_pages() -> Result<()> {
         let temp = tempfile::tempdir()?;

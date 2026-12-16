@@ -146,6 +146,8 @@ fn timetable(output: &RouteRenderer, app: &mut EditorApp, ctx: &egui::Context) -
 #[test]
 #[ignore = "requires local route packs and a GPU"]
 fn capture_real() -> Result<()> {
+    let logs = tempfile::tempdir()?;
+    logging::init(Some(logs.path().join("capture.log")), Level::Info)?;
     let gpu = headless::create_gpu_context()?;
     println!("{}", gpu.adapter_summary);
     let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -292,10 +294,81 @@ fn capture_real() -> Result<()> {
                 "{name} paused workspace {:.1} FPS",
                 60. / start.elapsed().as_secs_f64()
             );
+            if matches!(name, "tmldn-smooth-viaduct" | "ver2022-sht-textures") {
+                let saved_time = app.studio.time;
+                app.studio.play = true;
+                app.mode = CameraMode::TrackFollow;
+                let mut start = Instant::now();
+                for frame in 0..150 {
+                    if frame == 30 {
+                        gpu.device.poll(wgpu::PollType::wait_indefinitely())?;
+                        start = Instant::now();
+                    }
+                    app.track_pos = at + f64::from(frame) * 0.35;
+                    app.studio.time = saved_time + f64::from(frame) / 60.;
+                    draw_ui(&output, &mut app, &ctx, vec![])?;
+                }
+                gpu.device.poll(wgpu::PollType::wait_indefinitely())?;
+                println!(
+                    "{name} moving workspace with playback {:.1} FPS",
+                    120. / start.elapsed().as_secs_f64()
+                );
+                app.studio.play = false;
+                app.studio.time = saved_time;
+                app.mode = CameraMode::FreeFly;
+            }
         }
         if var == "BVE_EAST" {
             ensure!(app.studio.table.services.len() == 19);
-            timetable(&output, &mut app, &ctx)?
+            timetable(&output, &mut app, &ctx)?;
+            // Verify the studio console through its public shortcut.
+            let modifiers = egui::Modifiers {
+                ctrl: true,
+                shift: true,
+                ..Default::default()
+            };
+            let keys = [true, false].map(|pressed| egui::Event::Key {
+                key: egui::Key::L,
+                physical_key: Some(egui::Key::L),
+                modifiers,
+                pressed,
+                repeat: false,
+            });
+            let labels = draw_ui(&output, &mut app, &ctx, keys.to_vec())?;
+            ensure!(app.console.open);
+            ensure!(!labels.iter().any(|(s, _)| s.contains("4.2.1")));
+            let bridge = mcp::Bridge::start(19527).or_else(|_| mcp::Bridge::start(0))?;
+            let port = bridge.port;
+            app.bridge = Some(bridge);
+            let client = std::thread::spawn(move || -> Result<()> {
+                use serde_json::json;
+                for (tool, args) in [
+                    ("get_editor_status", json!({})),
+                    ("stations", json!({})),
+                    ("query_track_frame", json!({"track_pos":27000})),
+                    ("teleport_camera", json!({"track_pos":27000})),
+                    (
+                        "inspect_block_entities",
+                        json!({"start_m":27000,"end_m":27025}),
+                    ),
+                ] {
+                    mcp::forward(port, tool, &args)?;
+                }
+                Ok(())
+            });
+            let start = Instant::now();
+            while !client.is_finished() {
+                draw_ui(&output, &mut app, &ctx, vec![])?;
+                ensure!(start.elapsed().as_secs() < 20, "GUI timeout");
+            }
+            client.join().map_err(|_| anyhow!("bridge client"))??;
+            ensure!(app.track_pos == 27000.);
+            for _ in 0..6 {
+                draw_ui(&output, &mut app, &ctx, vec![])?;
+            }
+            capture(&output, "terminal-mcp-timetable")?;
+            app.console.open = false;
+            app.bridge = None;
         }
     }
     ensure!(pollster::block_on(scope.pop()).is_none());

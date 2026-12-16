@@ -63,6 +63,71 @@ fn fields(json: &str) -> Result<Vec<Field>> {
     Ok(list)
 }
 
+pub(crate) fn transform(input: &serde_json::Value) -> Result<serde_json::Value> {
+    use serde_json::json;
+    let value = input
+        .get("payload")
+        .map(|v| {
+            v.as_i64()
+                .ok_or_else(|| anyhow::anyhow!("integer payload required"))
+        })
+        .transpose()?
+        .unwrap_or_default();
+    ensure!(
+        (i64::from(i32::MIN)..=i64::from(u32::MAX)).contains(&value),
+        "32-bit payload required"
+    );
+    let mut payload = BeaconPayload(value as i32);
+    let schema = fields(
+        &input
+            .get("schema")
+            .cloned()
+            .unwrap_or(json!([]))
+            .to_string(),
+    )?;
+    let mut values = input
+        .get("values")
+        .map(|v| {
+            v.as_object()
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("values must be an object"))
+        })
+        .transpose()?
+        .unwrap_or_default();
+    let mut decoded = serde_json::Map::new();
+    for field in schema {
+        ensure!(!field.name.trim().is_empty(), "field name required");
+        if let Some(new) = values.remove(&field.name) {
+            let number = new
+                .as_f64()
+                .ok_or_else(|| anyhow::anyhow!("expected numeric field"))?;
+            let raw = (number - field.offset) / field.scale;
+            // Refuse a request that would silently round to a different setting.
+            let tolerance = 8. * f64::EPSILON * raw.abs().max(1.);
+            ensure!(
+                (0.0..=f64::from(field.max())).contains(&raw.round())
+                    && (raw.round() - raw).abs() <= tolerance,
+                "field out of range or off step"
+            );
+            field.pack(&mut payload, number);
+        }
+        let raw = field.raw(payload);
+        ensure!(
+            decoded
+                .insert(
+                    field.name.clone(),
+                    json!({"raw":raw,"value":field.value(payload),"label":field.labels.get(&raw)})
+                )
+                .is_none(),
+            "duplicate field name"
+        );
+    }
+    ensure!(values.is_empty(), "unknown field");
+    Ok(
+        json!({"payload":payload.0,"unsigned":payload.0 as u32,"hex":format!("0x{:08X}",payload.0),"fields":decoded}),
+    )
+}
+
 pub struct Decoder {
     pub json: String,
     hex: String,
@@ -209,5 +274,29 @@ fn signed_bits_round_trip() -> Result<()> {
     list[2].pack(&mut p, 0.);
     assert_eq!(p.0, 1500 * 256 + 85);
     assert!(fields(r#"[{"name":"bad","lsb":0,"msb":32}]"#).is_err());
+    Ok(())
+}
+
+#[test]
+fn mcp_beacon_pack_preserves_other_bits_and_rejects_invalid_values() -> Result<()> {
+    use serde_json::json;
+    let schema = json!([
+    {"name":"speed","lsb":0,"msb":7,"scale":0.1},
+    {"name":"flag","lsb":31,"msb":31,"labels":{"1":"set"}}
+    ]);
+    let result =
+        transform(&json!({"payload":0x80001000_u32,"schema":schema,"values":{"speed":0.3}}))?;
+    assert_eq!(result["hex"], "0x80001003");
+    assert_eq!(result["fields"]["flag"]["label"], "set");
+    assert_eq!(transform(&json!({"payload":-1}))?["unsigned"], u32::MAX);
+    for values in [
+        json!({"speed":0.15}),
+        json!({"speed":25.6}),
+        json!({"unknown":2}),
+        json!([]),
+    ] {
+        assert!(transform(&json!({"schema":schema,"values":values})).is_err());
+    }
+    assert!(transform(&json!({"payload":4294967296_u64})).is_err());
     Ok(())
 }
