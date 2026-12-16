@@ -1,0 +1,23 @@
+[package]
+name = "bve-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Lossless openBVE route CST, signalling/beacon domain models, asset dictionaries, and f64 track spline integration"
+
+[dependencies]
+glam.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+encoding_rs.workspace = true
+chardetng.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+# Read-only real-route diagnostic example only; bve-formats depends on
+# bve-core, so this edge is dev-only and never part of the library build.
+bve-formats = { path = "../bve-formats" }
+
+[lints]
+workspace = true
