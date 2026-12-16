@@ -1046,9 +1046,16 @@ impl RouteDocument {
             .map(|(pos, s)| (pos.and_then(|p| next.first_root_line_after(p)), pos, s))
             .collect::<Vec<_>>();
         ordered.sort_by(|a, b| {
-            a.1.map(|v| v.0)
-                .partial_cmp(&b.1.map(|v| v.0))
-                .unwrap_or(std::cmp::Ordering::Equal)
+            // Legacy routes may rewind mileage after an include or
+            // author a separate PreTrain pass. Edit bottom-up in physical
+            // line order so earlier inserts cannot invalidate later anchors.
+            a.0.unwrap_or(usize::MAX)
+                .cmp(&b.0.unwrap_or(usize::MAX))
+                .then_with(|| {
+                    a.1.map(|v| v.0)
+                        .partial_cmp(&b.1.map(|v| v.0))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
         });
         let tail = next
             .files

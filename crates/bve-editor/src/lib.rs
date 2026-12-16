@@ -18,6 +18,7 @@ pub mod scene;
 
 #[cfg(test)]
 mod authoring_tests;
+mod bend;
 mod browser;
 mod edits;
 mod gizmo;

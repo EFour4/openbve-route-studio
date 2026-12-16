@@ -7,8 +7,232 @@ use bve_core::{
 };
 use bve_formats::{AnimatedBlock, FunctionContext, ObjectBlock};
 use std::collections::HashMap;
+fn formulas(object: &ObjectBlock) -> impl Iterator<Item = &bve_formats::FunctionExpr> {
+    [
+        &object.state_function,
+        &object.rotate_x_function,
+        &object.rotate_y_function,
+        &object.rotate_z_function,
+        &object.translate_x_function,
+        &object.translate_y_function,
+        &object.translate_z_function,
+        &object.texture_shift_x_function,
+        &object.texture_shift_y_function,
+    ]
+    .into_iter()
+    .filter_map(Option::as_ref)
+}
+type Controls = std::collections::BTreeMap<String, f64>;
+#[derive(Default)]
+pub(super) struct Bench {
+    key: Option<AssetKey>,
+    names: std::collections::BTreeSet<String>,
+    cycle: bool,
+    elapsed: f64,
+    manual: Controls,
+}
+fn phase(t: f64) -> f64 {
+    let t = t.rem_euclid(9.);
+    let k = ((t - 1.).min(8. - t) / 2.).clamp(0., 1.);
+    k * k * (3. - 2. * k)
+}
+impl Bench {
+    pub fn ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        l: Locale,
+        key: &AssetKey,
+        live: &Playback,
+        vars: [f64; 5],
+    ) {
+        let Some(layers) = live.programs.get(key) else {
+            return;
+        };
+        if self.key.as_ref() != Some(key) {
+            *self = Self {
+                key: Some(key.clone()),
+                names: layers
+                    .iter()
+                    .flat_map(|v| formulas(&v.object))
+                    .flat_map(|f| f.referenced_variables())
+                    .collect(),
+                ..Default::default()
+            };
+        }
+        let t = |a, b| tr(l, a, b);
+        ui.group(|ui| {
+            ui.strong(t("Object animation bench", "物件動畫測試台"));
+            if self.names.is_empty() {
+                ui.label(t("No variable inputs", "沒有動態變數"));
+                return;
+            }
+            if ui
+                .toggle_value(
+                    &mut self.cycle,
+                    t(
+                        "▶ Cycle doors / pages",
+                        "▶ 自動循環測試物件動畫（開門／翻頁預覽）",
+                    ),
+                )
+                .clicked()
+            {
+                self.elapsed = 0.;
+            }
+            let values = self.values(key, vars[0]);
+            egui::ScrollArea::vertical()
+                .id_salt("bench")
+                .max_height((self.names.len() as f32 * 49.).min(174.))
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    for name in &self.names {
+                        let (label, end, unit, initial) = match name.as_str() {
+                            "leftdoors" => (t("Left PSD", "左車門／幕門"), 1., "", vars[3]),
+                            "rightdoors" => (t("Right PSD", "右車門／幕門"), 1., "", vars[3]),
+                            "doors" => (t("Doors", "車門"), 1., "", vars[3]),
+                            "distance" | "trackdistance" => {
+                                (t("Train distance", "列車距離"), 500., " m", vars[1])
+                            }
+                            "section" => (t("Section aspect", "信號區間燈號"), 8., "", vars[4]),
+                            "time" => (t("Time", "時間"), 86400., " s", vars[0]),
+                            "speed" | "speedometer" => {
+                                (t("Speed", "車速"), 60., " m/s", vars[2] / 3.6)
+                            }
+                            _ if name.starts_with("pluginstate") => {
+                                (t("Plugin state", "插件狀態"), 255., "", 0.)
+                            }
+                            _ => ("", 100., "", 0.),
+                        };
+                        let mut v = values.get(name).copied().unwrap_or(initial);
+                        ui.label(format!("{label}  {name}"));
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add(egui::Slider::new(&mut v, 0.0..=end).suffix(unit))
+                                .changed()
+                            {
+                                self.cycle = false;
+                                self.manual.insert(name.clone(), v);
+                            }
+                            if ui.small_button(t("Reset", "重設")).clicked() {
+                                self.cycle = false;
+                                self.manual.remove(name);
+                            }
+                        });
+                    }
+                });
+        });
+    }
+    pub fn tick(&mut self, dt: f32) {
+        if self.cycle {
+            self.elapsed += dt as f64
+        }
+    }
+    pub fn values(&self, key: &AssetKey, time: f64) -> Controls {
+        if self.key.as_ref() != Some(key) {
+            return Controls::new();
+        }
+        if !self.cycle {
+            return self.manual.clone();
+        }
+        let k = phase(self.elapsed);
+        self.names
+            .iter()
+            .map(|n| {
+                (
+                    n.clone(),
+                    match n.as_str() {
+                        "time" => time + self.elapsed,
+                        "distance" | "trackdistance" => 25. * (1. - k),
+                        "section" => (k * 3.).round(),
+                        _ => k,
+                    },
+                )
+            })
+            .collect()
+    }
+}
+fn sides(d: &str) -> [f64; 2] {
+    match d.trim().to_ascii_uppercase().as_str() {
+        "-1" | "L" => [1., 0.],
+        "R" | "1" => [0., 1.],
+        "B" | "2" => [1., 1.],
+        _ => [0., 0.],
+    }
+}
+#[derive(Debug, PartialEq)]
+struct Dwell {
+    at: f64,
+    rail: RailIndex,
+    doors: [f64; 2],
+}
+impl Dwell {
+    fn player(at: f64, doors: &str) -> Self {
+        Self {
+            at,
+            rail: RailIndex(0),
+            doors: sides(doors),
+        }
+    }
+}
+fn dwells(studio: &Studio, idx: &bve_core::RouteIndex) -> Vec<Dwell> {
+    let mut out = vec![];
+    if studio.manual {
+        return out;
+    }
+    for station in &idx.stations {
+        let dwell = station.stop_duration.map_or(15., |v| v.0);
+        let dep = timetable::token(&station.departure_time).map(|v| v.0 as f64);
+        let Some(a) = timetable::token(&station.arrival_time)
+            .map(|v| v.0 as f64)
+            .or_else(|| dep.map(|t| t - dwell))
+        else {
+            continue;
+        };
+        let end = dep.unwrap_or(a + dwell);
+        for dt in std::iter::once(&0).chain(&studio.table.interval) {
+            let t = studio.time + *dt as f64;
+            if t >= a && t < end {
+                out.push(Dwell::player(station.track_pos.0, &station.doors))
+            }
+        }
+    }
+    // Repeated waypoints at one mileage delimit a PreTrain stop.
+    for pair in studio.table.pre.windows(2) {
+        let [(a, start), (b, end)] = [pair[0], pair[1]];
+        if start == end && studio.time >= a.0 as f64 && studio.time < (b.0 as f64) {
+            if let Some(station) = idx
+                .stations
+                .iter()
+                .rev()
+                .find(|s| s.track_pos <= start && start.0 - s.track_pos.0 <= 325.)
+            {
+                out.push(Dwell::player(station.track_pos.0, &station.doors))
+            }
+        }
+    }
+    for (_, _, service) in &studio.table.services {
+        if let Some((pos, rail, back)) = service.sample(Seconds(studio.time)) {
+            if let Some(stop) = service
+                .stops
+                .iter()
+                .find(|w| w.pos == pos && w.rail == rail && w.dwell.0 > 0)
+            {
+                let mut d = sides(&stop.doors);
+                if back {
+                    d.reverse()
+                }
+                out.push(Dwell {
+                    at: pos.0,
+                    rail,
+                    doors: d,
+                });
+            }
+        }
+    }
+    out
+}
 #[derive(Default)]
 pub(super) struct Playback {
+    pub controls: Controls,
     programs: HashMap<AssetKey, Vec<LayerProgram>>,
     cars: HashMap<String, Vec<(Car, Option<AssetKey>)>>,
 }
@@ -16,24 +240,29 @@ struct LayerProgram {
     parent: DMat4,
     object: Box<ObjectBlock>,
     states: Vec<Option<AssetKey>>,
+    previous: Controls,
     last: Option<[f64; 5]>,
     active: Option<(AssetKey, DMat4, [f64; 2])>,
 }
 impl LayerProgram {
-    fn eval(&mut self, vars: [f64; 5]) -> Option<(AssetKey, DMat4, [f64; 2])> {
-        if self.last.is_some_and(|v| {
-            v == vars
-                || v[1..] == vars[1..]
-                    && vars[0] >= v[0]
-                    && vars[0] - v[0] < self.object.refresh_rate
-        }) {
+    fn eval(&mut self, vars: [f64; 5], controls: &Controls) -> Option<(AssetKey, DMat4, [f64; 2])> {
+        if *controls == self.previous
+            && self.last.is_some_and(|v| {
+                v == vars
+                    || v[1..] == vars[1..]
+                        && vars[0] >= v[0]
+                        && vars[0] - v[0] < self.object.refresh_rate
+            })
+        {
             return self.active.clone();
         }
+        self.previous.clone_from(controls);
         self.last = Some(vars);
         self.active = None;
         let o = &self.object;
         let [time, distance, speed, doors, aspect] = vars;
-        let ctx = FunctionContext::new()
+        let mut ctx = FunctionContext::new()
+            .with_variable("distance", distance)
             .with_variable("time", time)
             .with_variable("trackdistance", distance)
             .with_variable("speed", speed / 3.6)
@@ -43,6 +272,9 @@ impl LayerProgram {
             .with_variable("rightdoors", doors)
             .with_variable("section", aspect)
             .with_variable("distancenextstation", 100.);
+        for (k, v) in controls {
+            ctx.set_variable(k, *v)
+        }
         let value = |e: &Option<bve_formats::FunctionExpr>| {
             e.as_ref()
                 .map(|f| f.evaluate(&ctx))
@@ -96,22 +328,7 @@ fn compile(
     for b in blocks {
         match b {
             AnimatedBlock::Object(object) => {
-                dynamic |= [
-                    &object.state_function,
-                    &object.rotate_x_function,
-                    &object.rotate_y_function,
-                    &object.rotate_z_function,
-                    &object.translate_x_function,
-                    &object.translate_y_function,
-                    &object.translate_z_function,
-                    &object.texture_shift_x_function,
-                    &object.texture_shift_y_function,
-                ]
-                .iter()
-                .any(|f| {
-                    f.as_ref()
-                        .is_some_and(bve_formats::FunctionExpr::is_dynamic)
-                });
+                dynamic |= formulas(&object).any(bve_formats::FunctionExpr::is_dynamic);
                 let states = object
                     .states
                     .iter()
@@ -122,6 +339,7 @@ fn compile(
                     object,
                     states,
                     last: None,
+                    previous: Default::default(),
                     active: None,
                 })
             }
@@ -145,6 +363,7 @@ fn compile(
                                             object,
                                             states: vec![Some(AssetKey::new(&p))],
                                             last: None,
+                                            previous: Default::default(),
                                             active: None,
                                         })
                                     }
@@ -196,7 +415,7 @@ impl Playback {
         let tint = [1., 1., 1., alpha];
         if let Some(program) = self.programs.get_mut(key).filter(|v| !v.is_empty()) {
             for layer in program {
-                if let Some((k, m, uv)) = layer.eval(vars) {
+                if let Some((k, m, uv)) = layer.eval(vars, &self.controls) {
                     renderer.extras.push(Extra {
                         key: Some(k),
                         world: world * m,
@@ -383,6 +602,9 @@ impl EditorApp {
         let Some(r) = &mut self.route else { return };
         let vars = self.studio.vars();
         let trains = self.studio.table.trains(Seconds(vars[0]));
+        let dwell = dwells(&self.studio, r.history.doc.index());
+        self.studio.bench.tick(self.last_dt);
+        self.studio.turn.tick(self.last_dt);
         let live = &mut self.studio.live;
         for train in &trains {
             live.train(r, &mut self.renderer, train, vars)
@@ -432,7 +654,28 @@ impl EditorApp {
                     v[4] = aspect as f64
                 }
             }
+            if let Some(stop) = dwell
+                .iter()
+                .filter(|d| d.rail.0 == e.rail && (d.at - e.track_pos).abs() <= 325.)
+                .min_by(|a, b| {
+                    (a.at - e.track_pos)
+                        .abs()
+                        .total_cmp(&(b.at - e.track_pos).abs())
+                })
+            {
+                let [left, right] = stop.doors;
+                v[1] = 0.;
+                v[2] = 0.;
+                v[3] = left.max(right);
+                live.controls.insert("leftdoors".into(), left);
+                live.controls.insert("rightdoors".into(), right);
+            }
+            if self.selected == Some(p.entity) {
+                live.controls
+                    .extend(self.studio.bench.values(&p.asset, v[0]));
+            }
             live.emit(&mut self.renderer, &p.asset, p.world, v, 1.);
+            live.controls.clear();
         }
         for (k, m) in &self.studio.objects.array {
             live.emit(&mut self.renderer, k, *m, vars, 0.55)
@@ -524,6 +767,40 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn door_bench_and_timetable() -> Result<()> {
+        let d = RouteDocument::from_text(
+            "route.csv",
+            "With Track\n0,.Sta NHUH;10.3000;10.3030;0;R\n500,.Pitch 0",
+        )?;
+        let mut studio = Studio::default();
+        studio.time = 37805.;
+        assert_eq!(dwells(&studio, d.index()), vec![Dwell::player(0., "R")]);
+        studio.time += 30.;
+        assert!(dwells(&studio, d.index()).is_empty());
+        studio.table.pre = vec![(Clock(37830), TrackPos(20.)), (Clock(37845), TrackPos(20.))];
+        assert_eq!(dwells(&studio, d.index()), vec![Dwell::player(0., "R")]);
+        studio.manual = true;
+        assert!(dwells(&studio, d.index()).is_empty());
+        let f=bve_formats::parse_function("If[distance < 40, (0.5 - 0.5 * Cos[Min[Max[(rightdoors - 0.12) / 0.68, 0], 1] * 3.14159265]) * 1.1, pluginstate[7]]")?;
+        let key = AssetKey::new("door.animated");
+        let mut b = Bench {
+            cycle: true,
+            key: Some(key.clone()),
+            names: f.referenced_variables(),
+            ..Default::default()
+        };
+        assert!(b.names.contains("pluginstate[7]"));
+        for (t, want) in [(0., 0.), (4., 1.1), (9., 0.)] {
+            b.elapsed = t;
+            let mut ctx = FunctionContext::new();
+            for (k, v) in b.values(&key, 0.) {
+                ctx.set_variable(k, v)
+            }
+            assert!((f.evaluate(&ctx) - want).abs() < 1e-5)
+        }
+        Ok(())
+    }
+    #[test]
     fn clock_refresh_and_pages() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let dir = temp.path();
@@ -539,14 +816,18 @@ mod tests {
         };
         assert!(compile(&path, &ctx, DMat4::IDENTITY, &mut layers, 0));
         let p = &mut layers[0];
-        let a = p.eval([0.; 5]).context("first")?;
-        let same = p.eval([0.2, 0., 0., 0., 0.]).context("cache")?;
+        let a = p.eval([0.; 5], &Controls::new()).context("first")?;
+        let same = p
+            .eval([0.2, 0., 0., 0., 0.], &Controls::new())
+            .context("cache")?;
         assert_eq!(a, same);
-        let b = p.eval([5., 0., 0., 1., 0.]).context("second")?;
+        let b = p
+            .eval([5., 0., 0., 1., 0.], &Controls::new())
+            .context("second")?;
         assert_ne!(a.0, b.0);
         assert_eq!(b.2, [0.5, 0.]);
         assert_eq!(b.1.w_axis.y, 1.);
-        assert_eq!(p.eval([0.; 5]), Some(a));
+        assert_eq!(p.eval([0.; 5], &Controls::new()), Some(a));
         Ok(())
     }
 }

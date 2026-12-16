@@ -13,6 +13,7 @@ pub(super) fn tr<'a>(l: Locale, en: &'a str, zh: &'a str) -> &'a str {
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(default)]
 pub(super) struct Prefs {
+    pub ui_scale: f32,
     pub protect: bool,
     switch_copy: bool,
     pub blender: String,
@@ -30,6 +31,7 @@ pub(super) struct Prefs {
 impl Default for Prefs {
     fn default() -> Self {
         Self {
+            ui_scale: 1.,
             protect: true,
             switch_copy: true,
             blender: String::new(),
@@ -58,6 +60,8 @@ fn config() -> PathBuf {
 pub(super) struct Studio {
     pub prefs: Prefs,
     pub settings: bool,
+    pub select: bool,
+    pub cursor: Option<(f64, u32)>,
     pub page: usize,
     filter: String,
     category: usize,
@@ -70,6 +74,9 @@ pub(super) struct Studio {
     pub speed: f64,
     pub distance: f64,
     pub doors: f64,
+    pub manual: bool,
+    pub bench: playback::Bench,
+    pub turn: playback::Bench,
     pub section: u32,
     pub cruise: f64,
     pub align: alignment::Panel,
@@ -97,8 +104,13 @@ impl Studio {
         self.preview = None;
         self.pick_stop = false;
         self.live = Default::default();
+        self.bench = Default::default();
+        self.turn = Default::default();
         self.table = Default::default();
         self.align = Default::default();
+        self.select = true;
+        self.manual = false;
+        self.doors = 0.;
         self.objects.reset(scene);
         self.table.refresh(d, &Default::default());
     }
@@ -134,8 +146,10 @@ impl EditorApp {
         self.fly_speed = p.fly;
         self.studio.rate = p.speed;
         self.studio.switch_copy = p.switch_copy;
+        typography(ctx, p.ui_scale);
         self.studio.prefs = p;
         self.studio.shelf = true;
+        self.studio.select = true;
         self.studio.distance = 5.;
         self.studio.time = 66428.;
     }
@@ -186,28 +200,97 @@ impl EditorApp {
                         ui.separator();
                         match st.category {
                             0 => {
-                                ui.checkbox(&mut p.english, "English / 繁體中文");
+                                ui.horizontal(|ui| {
+                                    ui.label(t("Language", "介面語言"));
+                                    egui::ComboBox::from_id_salt("locale")
+                                        .selected_text(if p.english {
+                                            "English"
+                                        } else {
+                                            "繁體中文"
+                                        })
+                                        .show_ui(ui, |ui| {
+                                            ui.selectable_value(&mut p.english, false, "繁體中文");
+                                            ui.selectable_value(&mut p.english, true, "English");
+                                        });
+                                });
+                                ui.group(|ui| {
+                                    ui.label(t(
+                                        "Interface scale · relative to system DPI",
+                                        "介面比例 · 以系統 DPI 為基準",
+                                    ));
+                                    let mut percent = p.ui_scale * 100.;
+                                    ui.horizontal(|ui| {
+                                        ui.add(
+                                            egui::Slider::new(&mut percent, 75.0..=200.)
+                                                .suffix("%")
+                                                .integer(),
+                                        );
+                                        if ui.button(t("Reset", "重設")).clicked() {
+                                            percent = 100.
+                                        }
+                                    });
+                                    ui.horizontal(|ui| {
+                                        for n in [100, 125, 150] {
+                                            if ui
+                                                .selectable_label(
+                                                    percent == n as f32,
+                                                    format!("{n}%"),
+                                                )
+                                                .clicked()
+                                            {
+                                                percent = n as f32;
+                                            }
+                                        }
+                                    });
+                                    if percent != p.ui_scale * 100. {
+                                        p.ui_scale = percent / 100.;
+                                        typography(ctx, p.ui_scale);
+                                    }
+                                });
                                 ui.checkbox(&mut p.compass, t("Navigation compass", "視角指南針"));
                             }
                             1 => {
-                                ui.add(
-                                    egui::Slider::new(&mut p.exposure, 0.5..=2.5)
-                                        .text(t("Exposure", "曝光")),
-                                );
+                                ui.group(|ui| {
+                                    ui.label(t("Exposure", "曝光"));
+                                    ui.horizontal(|ui| {
+                                        ui.add(
+                                            egui::Slider::new(&mut p.exposure, 0.5..=2.5)
+                                                .suffix("×"),
+                                        );
+                                        if ui.small_button(t("Reset", "重設")).clicked() {
+                                            p.exposure = 1.
+                                        }
+                                    });
+                                });
                                 ui.checkbox(&mut p.sky, t("Sky background", "天空背景"));
                             }
                             2 => {
-                                ui.add(
-                                    egui::Slider::new(&mut p.fly, 1.0..=160.)
-                                        .text(t("Fly speed (m/s)", "飛行速度（米／秒）")),
-                                );
+                                ui.group(|ui| {
+                                    ui.label(t("Fly speed", "飛行速度"));
+                                    ui.horizontal(|ui| {
+                                        ui.add(
+                                            egui::Slider::new(&mut p.fly, 1.0..=160.)
+                                                .suffix(" m/s"),
+                                        );
+                                        if ui.small_button(t("Reset", "重設")).clicked() {
+                                            p.fly = 30.
+                                        }
+                                    });
+                                });
                                 ui.checkbox(&mut p.snap, t("Snap on load", "載入時啟用吸附"));
                             }
                             3 => {
-                                ui.add(
-                                    egui::Slider::new(&mut p.speed, 0.25..=30.)
-                                        .text(t("Clock rate", "播放倍速")),
-                                );
+                                ui.group(|ui| {
+                                    ui.label(t("Clock rate", "播放倍速"));
+                                    ui.horizontal(|ui| {
+                                        ui.add(
+                                            egui::Slider::new(&mut p.speed, 0.25..=30.).suffix("×"),
+                                        );
+                                        if ui.small_button(t("Reset", "重設")).clicked() {
+                                            p.speed = 1.
+                                        }
+                                    });
+                                });
                             }
                             4 => {
                                 ui.checkbox(
@@ -302,13 +385,33 @@ impl EditorApp {
                 });
             });
     }
-    fn workspace(&mut self, i: usize) {
+    pub(super) fn start_crossover(&mut self) {
+        self.workspace(1);
+        let p = &mut self.studio.align;
+        let step = self.route.as_ref().map_or(25., |r| r.scene.block_length);
+        p.phase = alignment::Step::Start;
+        p.at = (self.track_pos / step).floor() * step;
+        p.end = p.at + 4. * step;
+        p.target = self
+            .route
+            .as_ref()
+            .and_then(|r| r.scene.rail_ids().into_iter().find(|i| *i != 0))
+            .unwrap_or(0);
+    }
+    pub(super) fn workspace(&mut self, i: usize) {
+        self.studio.align.phase = alignment::Step::Off;
+        self.studio.select = i == 0;
         self.studio.page = i;
         self.work.gizmo.handles = i == 1;
         self.work.colors = i == 2;
         self.work.palette = i == 5;
         self.studio.table.open = i == 3;
         self.studio.objects.spline = i == 4;
+        self.studio.objects.pick_end = false;
+        self.studio.objects.ready = false;
+        self.studio.objects.commit = false;
+        self.work.placing = None;
+        self.studio.pick_stop = false;
         if i == 2 {
             self.outliner_tab = OutlinerTab::Signals
         }
@@ -328,108 +431,133 @@ impl EditorApp {
             }
         }
         egui::Panel::top("shell").show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.colored_label(egui::Color32::from_rgb(105, 198, 246), "openBVE   4.1");
-                for (menu, items) in [
-                    (
-                        t("File", "檔案"),
-                        vec![
-                            (0, t("Open route…", "開啟路線…")),
-                            (1, t("Review and save…", "檢視變更並儲存…")),
-                            (2, t("Import / Convert 3D Object…", "匯入／轉換 3D 物件…")),
-                        ],
-                    ),
-                    (
-                        t("Edit", "編輯"),
-                        vec![
-                            (3, t("Undo", "復原")),
-                            (4, t("Redo", "重做")),
-                            (5, t("Preferences…", "偏好設定…")),
-                        ],
-                    ),
-                    (
-                        t("View", "檢視"),
-                        vec![(6, t("Tool shelf", "工具列")), (7, t("Grid", "格線"))],
-                    ),
-                    (
-                        t("Add", "新增"),
-                        vec![
-                            (8, t("Free object", "自由物件")),
-                            (9, t("Beacon", "應答器")),
-                        ],
-                    ),
-                    (
-                        t("Track & Traffic", "軌道與行車"),
-                        vec![
-                            (10, t("Alignment", "線形與換軌")),
-                            (11, t("Timetable", "時間表與列車運行圖")),
-                        ],
-                    ),
-                    (
-                        t("Window", "視窗"),
-                        vec![
-                            (12, t("Asset palette", "物件庫面板")),
-                            (5, t("Preferences", "偏好設定")),
-                        ],
-                    ),
-                    (t("Help", "說明"), vec![(13, t("Shortcuts", "快捷鍵"))]),
-                ] {
-                    ui.menu_button(menu, |ui| {
-                        for (id, label) in items {
-                            if ui.button(label).clicked() {
-                                ui.close();
-                                match id {
-                                    0 => self.browser.show(),
-                                    1 => {
-                                        self.work.diff =
-                                            self.route.as_ref().map(|r| r.history.diff())
-                                    }
-                                    2 => self.studio.objects.import = true,
-                                    3 | 4 => {
-                                        if let Err(e) = self.history_step(id == 4) {
-                                            self.last_error = Some(e.to_string())
+            egui::ScrollArea::horizontal()
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.colored_label(egui::Color32::from_rgb(105, 198, 246), "openBVE   4.2");
+                        for (menu, items) in [
+                            (
+                                t("File", "檔案"),
+                                vec![
+                                    (0, t("Open route…", "開啟路線…")),
+                                    (14, l.tr("Reload")),
+                                    (1, t("Review and save…", "檢視變更並儲存…")),
+                                    (2, t("Import / Convert 3D Object…", "匯入／轉換 3D 物件…")),
+                                ],
+                            ),
+                            (
+                                t("Edit", "編輯"),
+                                vec![
+                                    (3, t("Undo", "復原")),
+                                    (4, t("Redo", "重做")),
+                                    (16, t("Duplicate object    Ctrl+D", "複製物件    Ctrl+D")),
+                                    (17, t("Delete selection    Del", "刪除所選項目    Del")),
+                                    (5, t("Preferences…    Ctrl+,", "偏好設定…    Ctrl+,")),
+                                ],
+                            ),
+                            (
+                                t("View", "檢視"),
+                                vec![(6, t("Tool shelf", "工具列")), (7, t("Grid", "格線"))],
+                            ),
+                            (
+                                t("Add", "新增"),
+                                vec![
+                                    (8, t("Free object", "自由物件")),
+                                    (9, t("Beacon", "應答器")),
+                                ],
+                            ),
+                            (
+                                t("Track & Traffic", "軌道與行車"),
+                                vec![
+                                    (15, t("Track crossover", "道岔換軌")),
+                                    (10, t("Alignment", "線形與換軌")),
+                                    (11, t("Timetable", "時間表與列車運行圖")),
+                                ],
+                            ),
+                            (
+                                t("Window", "視窗"),
+                                vec![(12, t("Asset palette", "物件庫面板"))],
+                            ),
+                            (t("Help", "說明"), vec![(13, t("Shortcuts", "快捷鍵"))]),
+                        ] {
+                            ui.menu_button(menu, |ui| {
+                                for (id, label) in items {
+                                    if ui.button(label).clicked() {
+                                        ui.close();
+                                        match id {
+                                            0 => self.browser.show(),
+                                            14 => {
+                                                if let Some(path) = self.route_path.clone() {
+                                                    if let Err(e) = self.load_route(&path, true) {
+                                                        self.last_error = Some(e.to_string());
+                                                    }
+                                                }
+                                            }
+                                            15 => self.start_crossover(),
+                                            16 | 17 => {
+                                                if let Err(e) = if id == 16 {
+                                                    self.duplicate()
+                                                } else {
+                                                    self.remove_selection()
+                                                } {
+                                                    self.last_error = Some(e.to_string());
+                                                }
+                                            }
+                                            1 => {
+                                                self.work.diff =
+                                                    self.route.as_ref().map(|r| r.history.diff())
+                                            }
+                                            2 => self.studio.objects.import = true,
+                                            3 | 4 => {
+                                                if let Err(e) = self.history_step(id == 4) {
+                                                    self.last_error = Some(e.to_string())
+                                                }
+                                            }
+                                            5 | 13 => {
+                                                self.studio.settings = true;
+                                                if id == 13 {
+                                                    self.studio.category = 4
+                                                }
+                                            }
+                                            6 => self.studio.shelf ^= true,
+                                            7 => self.settings.visibility.show_grid ^= true,
+                                            8 | 12 => self.work.palette = true,
+                                            9 => {
+                                                self.workspace(2);
+                                                self.work.placing = Some(-1)
+                                            }
+                                            10 => self.workspace(1),
+                                            _ => self.workspace(3),
                                         }
                                     }
-                                    5 | 13 => {
-                                        self.studio.settings = true;
-                                        if id == 13 {
-                                            self.studio.category = 4
-                                        }
-                                    }
-                                    6 => self.studio.shelf ^= true,
-                                    7 => self.settings.visibility.show_grid ^= true,
-                                    8 | 12 => self.work.palette = true,
-                                    9 => self.work.placing = Some(-1),
-                                    10 => self.workspace(1),
-                                    _ => self.workspace(3),
                                 }
+                            });
+                        }
+                        ui.separator();
+                        for (i, label) in [
+                            t("Layout", "路線佈局"),
+                            t("Alignment", "線形與換軌"),
+                            t("Signalling", "信號與應答器"),
+                            t("Timetable & Traffic", "時間表與 AI 列車"),
+                            t("Spline", "連續樣條"),
+                            t("Assets", "物件與轉檔"),
+                        ]
+                        .iter()
+                        .enumerate()
+                        {
+                            if ui
+                                .add_sized(
+                                    [64., 26.],
+                                    egui::Button::selectable(self.studio.page == i, *label),
+                                )
+                                .clicked()
+                            {
+                                self.workspace(i)
                             }
                         }
-                    });
-                }
-                ui.separator();
-                for (i, label) in [
-                    t("Layout", "路線佈局"),
-                    t("Alignment", "線形與換軌"),
-                    t("Signalling", "信號與應答器"),
-                    t("Timetable & Traffic", "時間表與 AI 列車"),
-                    t("Spline", "連續樣條"),
-                    t("Assets", "物件與轉檔"),
-                ]
-                .iter()
-                .enumerate()
-                {
-                    if ui
-                        .add_sized(
-                            [64., 26.],
-                            egui::Button::selectable(self.studio.page == i, *label),
-                        )
-                        .clicked()
-                    {
-                        self.workspace(i)
-                    }
-                }
-            });
+                    })
+                });
         });
         let s = &mut self.studio;
         if s.play {
@@ -440,41 +568,117 @@ impl EditorApp {
                     .min(self.route.as_ref().map_or(0., |r| r.scene.extent))
             }
         }
-        egui::Panel::bottom("animation").show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .button(if s.play {
-                        t("⏸ Pause", "⏸ 暫停")
-                    } else {
-                        t("▶ Play", "▶ 播放")
-                    })
-                    .clicked()
-                {
-                    s.play ^= true
-                }
-                clock_ui(ui, &mut s.time);
-                egui::ComboBox::from_id_salt("rate")
-                    .width(55.)
-                    .selected_text(format!("{}×", s.rate))
-                    .show_ui(ui, |ui| {
-                        for n in [0.25, 1., 2., 5., 10., 30.] {
-                            ui.selectable_value(&mut s.rate, n, format!("{n}×"));
+        egui::Panel::bottom("status").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.set_min_height(24.);
+                let hint = if s.align.crossing() || s.objects.spline {
+                    t("Click rail · Esc cancel", "左鍵點選軌道 · Esc 取消")
+                } else if self.work.placing.is_some() {
+                    t(
+                        "Click to stamp · Wheel rotates · Esc cancel",
+                        "左鍵放置 · 滾輪旋轉 · Esc 取消",
+                    )
+                } else if self.mode == CameraMode::FreeFly {
+                    t(
+                        "Right drag + WASD fly · F focus",
+                        "按住右鍵 + WASD 飛行 · F 聚焦",
+                    )
+                } else {
+                    t(
+                        "Click select · Drag handles · F focus · T tools",
+                        "左鍵選取 · 拖曳控制柄 · F 聚焦 · T 工具列",
+                    )
+                };
+                ui.label(hint);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let (x, id) = s.cursor.unwrap_or((self.track_pos, self.track_rail));
+                    ui.monospace(format!(
+                        "{}  {:.3} km    {}  {}     {:.0} FPS",
+                        t("Mileage", "里程"),
+                        x / 1000.,
+                        t("Rail", "軌道"),
+                        id,
+                        self.fps
+                    ));
+                });
+            });
+        });
+        egui::Panel::bottom("simulation").show(ui, |ui| {
+            egui::CollapsingHeader::new(t(
+                "▶  Animation & traffic simulation",
+                "▶  動畫與行車模擬台",
+            ))
+            .default_open(true)
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(t("Time", "時間"));
+                    clock_ui(ui, &mut s.time);
+                    if ui
+                        .button(if s.play {
+                            t("Ⅱ Pause", "Ⅱ 暫停")
+                        } else {
+                            t("▶ Play", "▶ 播放")
+                        })
+                        .clicked()
+                    {
+                        s.play ^= true
+                    }
+                    egui::ComboBox::from_id_salt("rate")
+                        .width(62.)
+                        .selected_text(format!("{}×", s.rate))
+                        .show_ui(ui, |ui| {
+                            for n in [0.25, 1., 2., 5., 10., 30.] {
+                                ui.selectable_value(&mut s.rate, n, format!("{n}×"));
+                            }
+                        });
+                    ui.separator();
+                    ui.label(t("Doors / PSD", "車門／幕門"));
+                    for (i, label) in [t("Auto", "自動"), t("Closed", "關閉"), t("Open", "開啟")]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        if ui
+                            .selectable_label(
+                                if !s.manual {
+                                    i == 0
+                                } else {
+                                    i == 1 + s.doors as usize
+                                },
+                                label,
+                            )
+                            .clicked()
+                        {
+                            s.manual = i != 0;
+                            s.doors = f64::from(i == 2)
                         }
-                    });
-                let day = (s.time / 86400.).floor() * 86400.;
-                ui.spacing_mut().slider_width = 214.;
-                ui.add(egui::Slider::new(&mut s.time, day..=day + 86399.).show_value(false));
-                ui.spacing_mut().slider_width = 74.;
-                ui.add(
-                    egui::Slider::new(&mut s.distance, -500.0..=500.).text(t("Distance", "距離")),
-                );
-                ui.add(egui::Slider::new(&mut s.speed, 0.0..=160.).text(t("Speed", "車速")));
-                ui.add(egui::Slider::new(&mut s.doors, 0.0..=1.).text(t("Doors", "車門")));
-                ui.add(egui::Slider::new(&mut s.section, 0..=10).text(t("Section", "閉塞燈號")));
-                ui.add(
-                    egui::Slider::new(&mut s.cruise, 0.0..=140.)
-                        .text(t("Cruise km/h", "巡航 km/h")),
-                );
+                    }
+                    for (label, x, unit, range) in [
+                        (
+                            t("Train distance", "模擬列車距離"),
+                            &mut s.distance,
+                            " m",
+                            -500.0..=500.,
+                        ),
+                        (t("Speed", "車速"), &mut s.speed, " km/h", 0.0..=160.),
+                        (t("Cruise", "巡航"), &mut s.cruise, " km/h", 0.0..=140.),
+                    ] {
+                        ui.separator();
+                        ui.label(label);
+                        ui.add(egui::DragValue::new(x).suffix(unit).range(range));
+                    }
+                    ui.separator();
+                    ui.label(t("Section aspect", "區間燈號"));
+                    ui.add(egui::DragValue::new(&mut s.section).range(0..=10));
+                    if ui.small_button(t("Reset", "重設")).clicked() {
+                        s.manual = false;
+                        s.doors = 0.;
+                        s.distance = 5.;
+                        s.speed = 0.;
+                        s.cruise = 0.;
+                        s.section = 0;
+                        s.rate = 1.;
+                    }
+                });
             });
         });
     }
@@ -482,48 +686,165 @@ impl EditorApp {
         if !self.studio.shelf {
             return;
         }
-        let l = self.locale;
+        let t = |a, b| tr(self.locale, a, b);
+        let tools = [
+            (
+                t("Select (Q)", "選取 (Q)"),
+                t(
+                    "Q · Click a scene object to inspect",
+                    "Q · 點選場景物件以檢視屬性",
+                ),
+            ),
+            (
+                t("Move (W)", "平移 (W)"),
+                t(
+                    "W · Drag a coloured axis to move",
+                    "W · 拖曳彩色座標軸以平移",
+                ),
+            ),
+            (
+                t("Rotate (E)", "旋轉 (E)"),
+                t("E · Drag a ring to rotate", "E · 拖曳圓環旋轉物件"),
+            ),
+            (
+                t("Slide (G)", "沿軌滑動 (G)"),
+                t("G · Drag along the running rail", "G · 拖曳物件以改變里程"),
+            ),
+            (
+                t("Place asset", "擺放物件"),
+                t(
+                    "Choose an asset then click to stamp",
+                    "選取物件後點按軌道放置",
+                ),
+            ),
+            (
+                t("Spline", "連續樣條"),
+                t(
+                    "Pick two blocks for arrays or lofts",
+                    "選擇起訖區塊以排列物件或放樣",
+                ),
+            ),
+            (
+                t("Alignment", "線形坡彎"),
+                t(
+                    "Select a block to set curve, cant and grade",
+                    "點選區塊以設定彎道、超高及坡度",
+                ),
+            ),
+            (
+                t("Crossover", "道岔換軌"),
+                t(
+                    "Pick start and target rail to create a turnout",
+                    "點選起點及目標副軌以建立道岔",
+                ),
+            ),
+        ];
         egui::Panel::left("tool-shelf")
-            .exact_size(44.)
+            .exact_size(142.)
             .show(ui, |ui| {
-                for (mode, icon, name) in [
-                    (Mode::Translate, "W", "W Move"),
-                    (Mode::Rotate, "E", "E Rotate"),
-                    (Mode::Slide, "G", "G Slide"),
-                ] {
-                    if ui
-                        .add_sized(
-                            [32., 32.],
-                            egui::Button::selectable(
-                                self.work.gizmo.mode == mode,
-                                egui::RichText::new(icon).size(21.),
-                            ),
-                        )
-                        .on_hover_text(l.tr(name))
-                        .clicked()
-                    {
-                        self.work.gizmo.mode = mode
+                ui.add_space(6.);
+                let active = if self.studio.align.crossing() {
+                    7
+                } else if self.studio.objects.spline {
+                    5
+                } else if self.work.palette || self.work.placing.is_some() {
+                    4
+                } else if self.studio.select {
+                    0
+                } else if self.studio.page == 1 {
+                    6
+                } else {
+                    match self.work.gizmo.mode {
+                        Mode::Translate => 1,
+                        Mode::Rotate => 2,
+                        Mode::Slide => 3,
                     }
-                }
-                ui.separator();
-                for (i, icon, name) in [
-                    (1, "R", tr(l, "Track", "軌道")),
-                    (2, "S", tr(l, "Signals", "信號機")),
-                    (3, "AI", tr(l, "Timetable", "時間表")),
-                    (4, "L", tr(l, "Spline", "樣條")),
-                    (5, "A", tr(l, "Objects", "物件庫")),
-                ] {
-                    if ui
-                        .add_sized(
-                            [32., 32.],
-                            egui::Button::new(egui::RichText::new(icon).size(19.)),
-                        )
-                        .on_hover_text(name)
-                        .clicked()
-                    {
-                        self.workspace(i)
-                    }
-                }
+                };
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for (i, (name, hint)) in tools.into_iter().enumerate() {
+                            if i == 4 {
+                                ui.separator();
+                            }
+                            let (rect, res) = ui.allocate_exact_size(
+                                egui::vec2(ui.available_width(), 36.),
+                                egui::Sense::click(),
+                            );
+                            let fg = egui::Color32::from_rgb(140, 218, 247);
+                            let painter = ui.painter();
+                            if i == active || res.hovered() {
+                                painter.rect_filled(
+                                    rect,
+                                    4.,
+                                    if i == active {
+                                        egui::Color32::from_rgb(24, 92, 127)
+                                    } else {
+                                        egui::Color32::from_gray(63)
+                                    },
+                                );
+                            }
+                            let center = rect.left_center() + egui::vec2(16., 0.);
+                            let paths: &[&[(i8, i8)]] = match i {
+                                0 => &[&[(-6, -8), (8, 1), (2, 2), (-1, 8), (-6, -8)]],
+                                1 => &[&[(-8, 0), (8, 0), (5, -3)], &[(0, 8), (0, -8), (-3, -5)]],
+                                2 => &[&[(5, -5), (5, 0), (9, -3)]],
+                                3 => &[
+                                    &[(-8, -4), (8, -4)],
+                                    &[(-8, 4), (8, 4)],
+                                    &[(2, -8), (8, -4), (2, 0)],
+                                ],
+                                4 => &[
+                                    &[(0, -8), (8, -4), (8, 4), (0, 8), (-8, 4), (-8, -4), (0, -8)],
+                                    &[(-8, -4), (0, 0), (8, -4)],
+                                    &[(0, 0), (0, 8)],
+                                ],
+                                5 => &[&[(-8, 7), (-4, -4), (4, 4), (8, -7)]],
+                                6 => &[&[(-8, 6), (8, -6), (8, 6), (-8, 6)]],
+                                _ => &[
+                                    &[(-6, 8), (-6, -8)],
+                                    &[(6, 8), (6, -8)],
+                                    &[(-6, 6), (6, -6)],
+                                ],
+                            };
+                            if i == 2 {
+                                painter.circle_stroke(center, 7., (1.6, fg));
+                            }
+                            for line in paths {
+                                for w in line.windows(2) {
+                                    let pt =
+                                        |(x, y): (i8, i8)| center + egui::vec2(x.into(), y.into());
+                                    painter.line_segment([pt(w[0]), pt(w[1])], (1.6, fg));
+                                }
+                            }
+                            painter.text(
+                                center + egui::vec2(17., 0.),
+                                egui::Align2::LEFT_CENTER,
+                                name,
+                                egui::FontId::proportional(14.),
+                                egui::Color32::WHITE,
+                            );
+                            if res.on_hover_text(hint).clicked() {
+                                self.work.placing = None;
+                                self.studio.pick_stop = false;
+                                match i {
+                                    0..=3 => {
+                                        self.workspace(0);
+                                        self.studio.select = i == 0;
+                                        self.work.gizmo.mode = match i {
+                                            2 => Mode::Rotate,
+                                            3 => Mode::Slide,
+                                            _ => Mode::Translate,
+                                        };
+                                    }
+                                    4 => self.workspace(5),
+                                    5 => self.workspace(4),
+                                    6 => self.workspace(1),
+                                    _ => self.start_crossover(),
+                                }
+                            }
+                        }
+                    });
             });
     }
     pub(super) fn studio_windows(&mut self, ctx: &egui::Context) {
@@ -588,4 +909,33 @@ pub(super) fn compass(p: &egui::Painter, r: egui::Rect, camera: CameraPose) {
             egui::Color32::BLACK,
         );
     }
+}
+
+fn effective_ppp(native: f32, scale: f32) -> f32 {
+    native * scale.clamp(0.75, 2.)
+}
+fn typography(ctx: &egui::Context, scale: f32) {
+    let native = ctx.native_pixels_per_point().unwrap_or(1.);
+    ctx.set_zoom_factor(effective_ppp(native, scale) / native);
+    ctx.all_styles_mut(|s| {
+        use egui::TextStyle::*;
+        for (style, min) in [
+            (Body, 14.5),
+            (Button, 14.),
+            (Heading, 17.5),
+            (Small, 12.),
+            (Monospace, 13.),
+        ] {
+            if let Some(font) = s.text_styles.get_mut(&style) {
+                font.size = font.size.max(min)
+            }
+        }
+        s.visuals.weak_text_color = Some(egui::Color32::from_gray(166));
+        s.spacing.interact_size.y = 24.;
+    });
+}
+#[test]
+fn scale_native_dpi() {
+    assert_eq!(effective_ppp(1.5, 1.25), 1.875);
+    assert_eq!(effective_ppp(2., 3.), 4.);
 }

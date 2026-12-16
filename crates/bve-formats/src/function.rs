@@ -1011,6 +1011,33 @@ fn guard(value: f64) -> f64 {
 }
 
 impl FunctionExpr {
+    /// Context keys consumed by this expression, including literal subscripts.
+    pub fn referenced_variables(&self) -> std::collections::BTreeSet<String> {
+        fn walk(n: &Expr, out: &mut std::collections::BTreeSet<String>) {
+            match n {
+                Expr::Number(_) => (),
+                Expr::Variable { name, index } => {
+                    let mut key = name.clone();
+                    if let Some(e) = index {
+                        walk(e, out);
+                        if let Expr::Number(i) = **e {
+                            key = format!("{name}[{}]", i as i64)
+                        }
+                    }
+                    out.insert(key);
+                }
+                Expr::Call { args, .. } => {
+                    for a in args {
+                        walk(a, out)
+                    }
+                }
+            }
+        }
+        let mut out = Default::default();
+        walk(&self.root, &mut out);
+        out
+    }
+
     /// Whether evaluating this syntax tree may read the simulation context.
     pub fn is_dynamic(&self) -> bool {
         fn dynamic(node: &Expr) -> bool {

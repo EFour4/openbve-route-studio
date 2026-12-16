@@ -1,7 +1,84 @@
 # openBVE 3D Route & Asset Studio
 
-Native Rust workspace for a WYSIWYG openBVE route, signalling, beacon, and 3D asset editor.
-Milestones 1–4 cover lossless parsing, assets, 3D inspection and [interactive route editing](#milestone-4--interactive-route-editing). The local mesh editor remains scheduled for Milestone 5.
+![Rust](https://img.shields.io/badge/Rust-1.96%2B-934b25)
+![Platform](https://img.shields.io/badge/Windows-wgpu-126687)
+[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-34794b)](#license)
+
+Explore, edit and preview openBVE routes in a native bilingual 3D editor.
+Inspect assets, lay out track, test platform doors and compare services on a
+time–distance diagram. Review the changed source lines before saving.
+
+## Build and run
+
+On Windows install stable Rust 1.96+ with the MSVC target, Visual Studio
+Build Tools with Desktop development with C++, and a current graphics driver.
+The editor and GPU tests need a wgpu adapter. Install Traditional Chinese
+supplemental fonts if the system lacks Microsoft JhengHei.
+
+```powershell
+cargo build --release --locked
+cargo run --release -p bve-editor
+cargo run --release -p bve-editor -- --route "path/to/route.csv" --headless-check
+```
+
+Open your own CSV or RW file from **File → Open route**. Use a copy for
+experiments. The route and train libraries are separate from the application.
+
+**Architecture** — `bve-core` maintains the lossless route syntax tree and
+track geometry. `bve-formats` reads meshes, materials and animation formulas.
+`bve-mesh-ops` builds profiles and lofts. `bve-editor` connects editing tools,
+CPU picking and a camera-relative wgpu renderer through eframe.
+
+## Milestone 4.2
+
+[Viewport](docs/m4_2-clean-ui-dpi.png) · [Crossover](docs/m4_2-smooth-curve-crossover.png) ·
+[Platform doors](docs/m4_2-psd-open-preview.png) · [Train graph](docs/m4_2-scalable-diagram.png)
+
+- **Edit → Preferences → Interface** changes language and scales the OS DPI
+  by 75–200%. **Q** selects, **W/E/G** move, rotate or slide along a rail.
+  **T** toggles the labelled tool shelf. Open the simulation drawer above
+  the status strip for time, doors, distance, speed and signal controls.
+- Rail, wall and dike meshes use subdivided arc sections with smooth vertical
+  interpolation. Range edits of at least 75 m ease curvature and grade by
+  default. Turn easing off for an immediate change.
+- **Crossover** starts on the main line. Click a start block, then a secondary
+  rail at least 50 m ahead. Adjust the block mileages and target in the guide.
+  The green ribbon shows the design path. Apply once and undo with **Ctrl+Z**.
+  The solver fits native constant-radius blocks to a smooth offset, adjusts
+  secondary rail offsets and projects FreeObj poses back into their local frames.
+  Native blocks have fixed arc length. Exact longitudinal coincidence of every
+  point on different radii is not generally possible. Inspect joints, especially
+  where rail IDs end or change, and review the diff before saving.
+- Select an animated placement or open its turntable to inspect formula inputs.
+  Cycle doors and pages independently of the main clock. Reset individual inputs
+  to return to simulation values. Automatic doors use nearby scheduled station
+  stops and AI dwell periods within 325 m on the matching rail. Explicit test
+  inputs take precedence.
+- **Timetable & Traffic** supports Ctrl+wheel zoom, independent axis drags,
+  middle/right pan and a draggable splitter. Click a service or choose it from
+  the list, then use Solo. Opposing traffic is initially hidden.
+
+### Verification
+
+On the East Rail fixture, the in-memory turnout test applies the
+22,675–22,750 m swap, rebuilds the scene, checks the FreeObj count and
+undoes the transaction. Set `BVE_EAST_RAIL_ROUTE` to your local copy of the
+southbound 2024 TGMT-EX route to include it in `cargo test --workspace`.
+The synthetic tests also check 50, 75 and 100 m turnouts with a changing
+offset, grade, curve and rotated FreeObj.
+
+The RTX 5070 Ti Vulkan check loaded 3,745 asset variants and 3,835 textures
+with zero failures and zero wgpu validation errors. The route index reported
+257 non-fatal diagnostics. The four 1600×900 window captures show the
+Traditional Chinese interface, the proposed route through UNI, open NHUH
+doors at 37,175 m and the train graph. Station labels are spaced to avoid
+overlap. Zoom the mileage axis to reveal closely spaced stops.
+
+## License
+
+The code is available under [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE)
+at your option. Third-party routes, trains and artwork remain with their
+respective owners. See [Contributing](CONTRIBUTING.md) and [CI](.github/workflows/ci.yml).
 
 ## Milestone status
 
@@ -16,6 +93,7 @@ Milestones 1–4 cover lossless parsing, assets, 3D inspection and [interactive 
 | M3.2.3 | Legacy CSV defaults, VB6 numbers, recoverable indexing and Inspector diagnostics | Complete |
 | M4 | Track/beacon/signal gizmos, bitfield inspector, section/link visualisation, undo/redo | Ready for review |
 | M4.1 | Authoring workspaces, route protection, playback, alignment, imports, splines and traffic | In review with limitations below |
+| M4.2 | Track deformation, turnouts, animation bench, scalable graph and DPI-aware shell | In review |
 | M5 | `Tab` local asset edit mode, mesh/UV/normal/colour-key tools and animated file editing | Not started |
 
 ## Workspace layout
@@ -311,7 +389,7 @@ picking, and the original read-only inspection tools. Milestone 4 adds editing t
 ### Launch
 
 ```powershell
-cargo run --release -p bve-editor -- --route "F:\openBVE\UserData\LegacyContent\Railway\Route\港鐵東鐵線 MTR East Rail Line ver2024 - TGMT-EX\東鐵線南行 (羅湖→金鐘) [CBTC移動閉塞前車跟馳].csv"
+cargo run --release -p bve-editor -- --route "path/to/route.csv"
 ```
 
 Without `--route` the window opens the in-app **Open Route…** dialog; a route can also
@@ -401,10 +479,10 @@ cargo run --release -p bve-editor -- --route "<same route.csv>" --headless-check
 
 ### Cameras, picking and UI
 
-- **Track-Follow:** `TrackPos` slider, `RailIndex` selector, Cab / Chase toggle, and a
+- **Track-Follow:** mileage field, `RailIndex` selector, Cab / Chase toggle, and a
   Station Jump dropdown (teleports to the station's edited start and selects its
   marker; current Cab/Chase mode is preserved).
-- **Free-Fly:** `W/A/S/D` move, `Q/E` down/up, right-mouse drag look (left-drag also
+- **Free-Fly:** hold the right mouse button and use `W/A/S/D` to move or `Q/E` to descend/ascend. Drag to look (left-drag also
   accepted as a trackpad-friendly alternative; a click still picks), wheel adjusts
   fly speed from 5 m/s fine detail to 500 m/s, hold `Shift` for a 4× boost.
 - **Orbit:** `F` frames the selected entity/marker and switches to Orbit; Alt+left drag
@@ -532,7 +610,7 @@ to reveal the tunnel surfaces. This CSV includes `NSL2023.csv` at +3,900 m.
 
 ## Milestone 3.2 — Visual checks and route browser
 
-The editor starts in 繁體中文. Use the globe on the toolbar to switch to English.
+The editor starts in 繁體中文. Use Edit → Preferences → Interface to switch to English.
 **開啟路線… / Open Route…** offers the system picker, a folder browser, known
 `Railway/Route` folders and ten recent routes. Paste a quoted or unquoted path
 and press Enter to load it. Recent paths are stored in the user's local state
@@ -664,7 +742,7 @@ errors remain fatal in both modes.
 Run the read-only library check against a specific route directory in PowerShell.
 
 ```powershell
-$env:BVE_ROUTE_LIBRARY = 'F:\openBVE UserData\LegacyContent\Railway\Route'
+$env:BVE_ROUTE_LIBRARY = 'path/to/Railway/Route'
 cargo test --release -p bve-core --test legacy_routes read_only_route_library -- --nocapture
 ```
 
@@ -672,7 +750,7 @@ The local sweep covered **562/562 CSV files**, including hidden files and
 standalone configuration fragments. Every file loaded, integrated and found
 the sibling `Railway\Object`. All **1,341** root and include comparisons
 were byte-exact, counting repeat loads. The old checkout-local
-`F:\openBVE\UserData` directory was absent.
+`UserData/` directory was absent.
 
 Two TMLDN 20481 Evening variants reference missing `60C.csv` and `60S.csv`
 in `TMLTFO2025\20481`. The loader skips missing alternatives and reports them.
@@ -707,11 +785,11 @@ toolbar and Outliner show `*`, file ID and filename for each modified CST.
 
 | Action | Control |
 | --- | --- |
-| Move, rotate, slide along the rail | **W**, **E**, **G** with a selection. Drag a coloured axis or ring. Hold the right mouse button to use Free-Fly movement keys while selected. |
+| Move, rotate, slide along the rail | **W**, **E**, **G** with a selection. Drag a coloured axis or ring. Hold the right mouse button to use Free-Fly movement keys. |
 | Orientation and snapping | **Track chord / 軌道弦線** or **Local / 物件本地**. **Snap** offers 0.01, 0.1, 0.5 or 1 m and 1°, 5° or 15°. Slide follows the selected rail. |
 | Alignment | Enable **Track handles / 線形控制點**. Select a red radius, green grade, blue ground height or gold secondary rail diamond. Use the Inspector for cant, exact numbers and rail offsets. |
 | Place an object | Open **Asset palette / 物件庫面板**, search by ID or path, choose a declaration and click a rail. Selecting a declaration opens its turntable preview. |
-| Place a beacon | Choose **+ Beacon / ＋應答器** and click a rail for its mileage. Native beacons are relative to rail 0. |
+| Place a beacon | Choose **Add → Beacon / 新增 → 應答器** and click a rail for its mileage. Native beacons are relative to rail 0. |
 | Duplicate and remove | **Ctrl+D** duplicates a FreeObj at the same position. Move the selected copy. **Delete** removes a FreeObj or beacon. **Esc** cancels placement or a drag. |
 | Inspect signalling | **Section colors / 閉塞區間分色** highlights blocks. The signals layer shows links to gates. Select a beacon for its target. Edit a section's semicolon-separated aspects or use **Live signal aspect / 信號燈號即時預覽** on a section or SigF. |
 | History | **Ctrl+Z** undoes. **Ctrl+Y** or **Ctrl+Shift+Z** redoes. A finished drag or scrub is one step. History retains up to 64 transactions in memory. |
@@ -813,14 +891,7 @@ glam (0.34.3). The UI opens in 繁體中文 unless the saved language is English
   ground height affect the common alignment. Drag the red or green handle for
   curve or grade. **在此軌道試乘** selects the rail for Track-Follow. Play with
   a nonzero cruise speed to advance the cab.
-- **Player path crossover** uses two opposite circular arcs over an even
-  number of blocks. It requires a straight, level alignment and a parallel target
-  that remains active with constant offsets to the end. The wizard resamples
-  other rails at the joints, swaps the target and player paths, and compensates
-  downstream FreeObj mileage for the shorter longitudinal projection. The
-  transition consumes arc length. Exact fixed-mileage preservation of every
-  scenery type, nonparallel turnouts and curved approaches remain unsupported.
-  Review the result before saving. **Ctrl+Z** reverses the route changes together.
+- See [Milestone 4.2](#milestone-42) for the two-click crossover workflow.
 - **物件庫面板** groups declarations by path and allows registration from the
   Object library. Drag the preview to orbit and scroll to zoom. In the viewport,
   rotate the ghost by wheel or **[ / ]**, offset it with **Shift+drag**, then

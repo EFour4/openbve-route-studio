@@ -591,7 +591,11 @@ impl EditorApp {
                 return;
             };
             let mut visible = self.settings.visibility;
-            if self.work.placing == Some(-1) || self.studio.pick_stop {
+            if self.studio.align.crossing()
+                || self.studio.objects.spline
+                || self.work.placing == Some(-1)
+                || self.studio.pick_stop
+            {
                 for layer in Layer::ALL {
                     if layer != Layer::Rails {
                         *visible.layers.toggle_mut(layer) = false;
@@ -725,7 +729,7 @@ impl EditorApp {
         if self.mode == CameraMode::FreeFly
             && !wants_keyboard
             && !ui.input(|i| i.modifiers.command)
-            && (self.work.current.is_none() || ui.input(|i| i.pointer.secondary_down()))
+            && ui.input(|i| i.pointer.secondary_down())
         {
             let (forward, right, up) = ui.input(|input| {
                 let forward = axis(input.key_down(egui::Key::W), input.key_down(egui::Key::S));
@@ -776,250 +780,237 @@ impl EditorApp {
         egui::Panel::top("bve-top-toolbar")
             .resizable(false)
             .show(ui, |ui| {
-                ui.add_space(3.0);
-                ui.horizontal_wrapped(|ui| {
-                    egui::ComboBox::from_id_salt("language")
-                        .selected_text(match lang {
-                            Locale::En => "🌐 English",
-                            Locale::ZhHantHk => "🌐 繁體中文",
-                        })
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut self.locale, Locale::ZhHantHk, "繁體中文");
-                            ui.selectable_value(&mut self.locale, Locale::En, "English");
-                        });
-                    if self.locale != lang {
-                        self.locale.select(ui.ctx());
-                    }
-                    let can_reload = self.route_path.is_some();
-                    if ui
-                        .add_enabled(can_reload, egui::Button::new(lang.tr("Reload")))
-                        .clicked()
-                    {
-                        if let Some(path) = self.route_path.clone() {
-                            if let Err(error) = self.load_route(&path, true) {
-                                self.last_error = Some(format!("{error:#}"));
-                            }
-                        }
-                    }
-                    ui.separator();
-                    ui.label(lang.tr("Camera:"));
-                    ui.selectable_value(&mut self.mode, CameraMode::TrackFollow, lang.tr("Track-Follow"));
-                    ui.selectable_value(&mut self.mode, CameraMode::FreeFly, lang.tr("Free-Fly"));
-                    ui.selectable_value(&mut self.mode, CameraMode::Orbit, lang.tr("Orbit"));
-                    ui.separator();
-                    if let Some((extent, stations, rail_ids, queued, loaded, failed, _)) = &route_info
-                    {
-                        let selected_text = self
-                            .selected_jump
-                            .and_then(|index| stations.get(index))
-                            .map(|station| format!("{} @ {:.2} km", station.name, station.track_pos / 1000.0))
-                            .unwrap_or_else(|| lang.tr("Jump to station…").to_owned());
-                        let mut chosen: Option<usize> = None;
-                        egui::ComboBox::from_id_salt("station-jump")
-                            .selected_text(selected_text)
-                            .width(190.0)
-                            .show_ui(ui, |ui| {
-                                for (index, station) in stations.iter().enumerate() {
-                                    let label = format!(
-                                        "{}  ·  {:.3} km",
-                                        station.name,
-                                        station.track_pos / 1000.0
-                                    );
-                                    if ui
-                                        .selectable_label(self.selected_jump == Some(index), label)
-                                        .clicked()
-                                    {
-                                        chosen = Some(index);
-                                    }
-                                }
-                            });
-                        if let Some(index) = chosen {
-                            self.jump_to_station(index);
-                        }
-                        ui.separator();
-                        ui.label(local!(
-                            lang,
-                            "TrackPos {:.3} km",
-                            "里程 {:.3} km",
-                            self.track_pos / 1000.0));
-                        ui.separator();
-                        let (loaded_total, failed_total) = (*loaded, *failed);
-                        let progress = if *queued == 0 {
-                            1.0
-                        } else {
-                            (uploaded as f32 / *queued as f32).clamp(0.0, 1.0)
-                        };
-                        let text = if self.streaming {
-                            local!(
-                                lang,
-                                "decoded {}/{} · uploaded {}/{}",
-                                "已解碼 {}/{} · 已上傳 {}/{}",
-                                loaded_total + failed_total, queued, uploaded, queued)
-                        } else if uploaded < *queued {
-                            local!(
-                                lang,
-                                "uploading GPU {}/{}",
-                                "上傳至 GPU {}/{}",
-                                uploaded, queued)
-                        } else {
-                            local!(
-                                lang,
-                                "{} assets ready",
-                                "{} 項資產已就緒",
-                                queued)
-                        };
-                        ui.add(
-                            egui::ProgressBar::new(progress)
-                                .desired_width(190.0)
-                                .text(text),
-                        );
-                        if failed_total > 0 {
-                            ui.colored_label(
-                                egui::Color32::from_rgb(255, 160, 90),
-                                local!(lang, "{failed_total} failed", "{failed_total} 項失敗"),
+                egui::ScrollArea::horizontal()
+                    .id_salt("context-header")
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.set_min_height(30.);
+                            ui.spacing_mut().item_spacing.x = 6.;
+                            ui.label(lang.tr("Camera:"));
+                            ui.selectable_value(
+                                &mut self.mode,
+                                CameraMode::TrackFollow,
+                                lang.tr("Track-Follow"),
                             );
-                        }
-                        let _ = (extent, rail_ids);
-                    } else {
-                        ui.weak(lang.tr("No route loaded"));
-                    }
-                });
-                ui.horizontal_wrapped(|ui| {
-                    if let Some((extent, _stations, rail_ids, _queued, _loaded, _failed, _)) =
-                        route_info.as_ref()
-                    {
-                        let mode = self.mode;
-                        if mode == CameraMode::TrackFollow {
-                            let mut km = self.track_pos / 1000.0;
-                            let response = ui.add(
-                                egui::Slider::new(&mut km, 0.0..=(*extent / 1000.0).max(0.001))
-                                    .text(lang.tr("TrackPos (km)"))
-                                    .fixed_decimals(3),
+                            ui.selectable_value(
+                                &mut self.mode,
+                                CameraMode::FreeFly,
+                                lang.tr("Free-Fly"),
                             );
-                            if response.changed() {
-                                self.track_pos = (km * 1000.0).clamp(0.0, *extent);
-                                self.reference_track_pos = self.track_pos;
-                            }
+                            ui.selectable_value(
+                                &mut self.mode,
+                                CameraMode::Orbit,
+                                lang.tr("Orbit"),
+                            );
                             ui.separator();
-                            ui.label(lang.tr("Rail"));
-                            egui::ComboBox::from_id_salt("track-rail")
-                                .selected_text(format!("{}", self.track_rail))
-                                .width(52.0)
-                                .show_ui(ui, |ui| {
-                                    for &rail in rail_ids {
-                                        if ui
-                                            .selectable_value(
-                                                &mut self.track_rail,
-                                                rail,
-                                                format!("{rail}"),
-                                            )
-                                            .changed()
-                                        {
-                                            self.reference_track_pos = self.track_pos;
+                            if let Some((extent, stations, rail_ids, queued, loaded, failed, _)) =
+                                &route_info
+                            {
+                                let selected_text = self
+                                    .selected_jump
+                                    .and_then(|index| stations.get(index))
+                                    .map(|station| {
+                                        format!(
+                                            "{} @ {:.2} km",
+                                            station.name,
+                                            station.track_pos / 1000.0
+                                        )
+                                    })
+                                    .unwrap_or_else(|| lang.tr("Jump to station…").to_owned());
+                                let mut chosen: Option<usize> = None;
+                                egui::ComboBox::from_id_salt("station-jump")
+                                    .selected_text(selected_text)
+                                    .width(190.0)
+                                    .show_ui(ui, |ui| {
+                                        for (index, station) in stations.iter().enumerate() {
+                                            let label = format!(
+                                                "{}  ·  {:.3} km",
+                                                station.name,
+                                                station.track_pos / 1000.0
+                                            );
+                                            if ui
+                                                .selectable_label(
+                                                    self.selected_jump == Some(index),
+                                                    label,
+                                                )
+                                                .clicked()
+                                            {
+                                                chosen = Some(index);
+                                            }
                                         }
-                                    }
+                                    });
+                                if let Some(index) = chosen {
+                                    self.jump_to_station(index);
+                                }
+                                ui.label(tr(lang, "Mileage", "里程"));
+                                if ui
+                                    .add(
+                                        egui::DragValue::new(&mut self.track_pos)
+                                            .speed(1.)
+                                            .suffix(" m")
+                                            .range(0.0..=*extent),
+                                    )
+                                    .changed()
+                                {
+                                    self.reference_track_pos = self.track_pos
+                                }
+                                if self.mode == CameraMode::TrackFollow {
+                                    ui.label(lang.tr("Rail"));
+                                    egui::ComboBox::from_id_salt("track-rail")
+                                        .selected_text(format!("{}", self.track_rail))
+                                        .width(52.0)
+                                        .show_ui(ui, |ui| {
+                                            for &rail in rail_ids {
+                                                if ui
+                                                    .selectable_value(
+                                                        &mut self.track_rail,
+                                                        rail,
+                                                        format!("{rail}"),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    self.reference_track_pos = self.track_pos;
+                                                }
+                                            }
+                                        });
+                                    ui.separator();
+                                    ui.selectable_value(
+                                        &mut self.track_view,
+                                        TrackView::Cab,
+                                        lang.tr("Cab"),
+                                    );
+                                    ui.selectable_value(
+                                        &mut self.track_view,
+                                        TrackView::Chase,
+                                        lang.tr("Chase"),
+                                    );
+                                    ui.separator();
+                                } else if self.mode == CameraMode::FreeFly {
+                                    ui.label(format!("{} m/s", self.fly_speed));
+                                }
+                                if self.streaming || uploaded < *queued {
+                                    ui.spinner();
+                                    ui.label(format!("{loaded} / {queued}"));
+                                }
+                                if *failed > 0 {
+                                    ui.colored_label(
+                                        egui::Color32::GOLD,
+                                        local!(lang, "{failed} failed", "{failed} 項失敗"),
+                                    );
+                                }
+                            }
+                            ui.separator();
+                            ui.menu_button(
+                                tr(lang, "Transform & snap ▼", "變換與吸附 ▼"),
+                                |ui| {
+                                    let g = &mut self.work.gizmo;
+
+                                    ui.selectable_value(
+                                        &mut g.local,
+                                        false,
+                                        lang.tr("Track chord"),
+                                    );
+                                    ui.selectable_value(&mut g.local, true, lang.tr("Local"));
+                                    ui.checkbox(&mut g.snap, lang.tr("Snap"));
+                                    egui::ComboBox::from_id_salt("metres")
+                                        .width(60.)
+                                        .selected_text(format!("{} m", g.step))
+                                        .show_ui(ui, |ui| {
+                                            for step in [0.01, 0.1, 0.5, 1.] {
+                                                ui.selectable_value(
+                                                    &mut g.step,
+                                                    step,
+                                                    format!("{step} m"),
+                                                );
+                                            }
+                                        });
+                                    egui::ComboBox::from_id_salt("degrees")
+                                        .width(48.)
+                                        .selected_text(format!("{}°", g.angle))
+                                        .show_ui(ui, |ui| {
+                                            for angle in [1., 5., 15.] {
+                                                ui.selectable_value(
+                                                    &mut g.angle,
+                                                    angle,
+                                                    format!("{angle}°"),
+                                                );
+                                            }
+                                        });
+                                    ui.separator();
+                                    ui.checkbox(&mut g.handles, lang.tr("Track handles"));
+                                    ui.checkbox(&mut self.work.colors, lang.tr("Section colors"));
+                                },
+                            );
+                            ui.menu_button(tr(lang, "Overlays ▼", "疊加層 ▼"), |ui| {
+                                ui.set_min_width(238.);
+                                ui.label(lang.tr("Draw distance"));
+                                if ui.small_button(lang.tr("Reset")).clicked() {
+                                    self.settings.draw_distance_m = 3000.;
+                                }
+                                ui.add(
+                                    egui::Slider::new(
+                                        &mut self.settings.draw_distance_m,
+                                        MIN_DRAW_DISTANCE_M..=MAX_DRAW_DISTANCE_M,
+                                    )
+                                    .logarithmic(true)
+                                    .suffix(" m")
+                                    .fixed_decimals(0),
+                                );
+                                ui.separator();
+                                for layer in Layer::ALL {
+                                    let mut visible =
+                                        self.settings.visibility.layers.is_visible(layer);
+                                    ui.checkbox(&mut visible, lang.tr(layer.label()));
+                                    self.set_layer_visible(layer, visible);
+                                }
+                                ui.separator();
+                                ui.checkbox(
+                                    &mut self.settings.visibility.show_grid,
+                                    lang.tr("Grid"),
+                                );
+                                ui.checkbox(
+                                    &mut self.settings.visibility.procedural_rails_overlay,
+                                    lang.tr("Procedural rails overlay"),
+                                );
+                                ui.label(lang.tr("Brightness"));
+                                ui.add(
+                                    egui::Slider::new(&mut self.settings.exposure, 0.5..=2.5)
+                                        .fixed_decimals(2)
+                                        .suffix("×"),
+                                );
+                                if ui.small_button(lang.tr("Reset")).clicked() {
+                                    self.settings.exposure = 1.0;
+                                }
+                                ui.toggle_value(
+                                    &mut self.settings.fullbright,
+                                    lang.tr("Fullbright"),
+                                );
+                                ui.separator();
+                                ui.checkbox(&mut self.settings.sky, lang.tr("Sky"));
+                                ui.add_enabled_ui(self.settings.sky, |ui| {
+                                    ui.checkbox(
+                                        &mut self.settings.gradient_only,
+                                        lang.tr("Gradient"),
+                                    );
                                 });
-                            ui.separator();
-                            ui.selectable_value(&mut self.track_view, TrackView::Cab, lang.tr("Cab"));
-                            ui.selectable_value(&mut self.track_view, TrackView::Chase, lang.tr("Chase"));
-                            ui.separator();
-                        } else if mode == CameraMode::FreeFly {
-                            ui.label(local!(
-                                lang,
-                                "Fly speed {:.0} m/s (wheel, Shift ×4)",
-                                "飛行速度 {:.0} m/s（滾輪，Shift ×4）",
-                                self.fly_speed
-                            ));
-                            ui.separator();
-                            ui.small(lang.tr("WASD move · Q/E down/up · right-drag look"));
-                            ui.separator();
-                        } else {
-                            ui.label(local!(
-                                lang,
-                                "Orbit target ({:.1}, {:.1}, {:.1}) · {:.1} m",
-                                "環繞目標 ({:.1}, {:.1}, {:.1}) · {:.1} m",
-                                self.orbit.target.x,
-                                self.orbit.target.y,
-                                self.orbit.target.z,
-                                self.orbit.distance
-                            ));
-                            ui.separator();
-                            ui.small(lang.tr("Alt+left drag orbit · wheel zoom · F frame selected"));
-                            ui.separator();
-                        }
-                    }
-                    ui.menu_button(tr(lang,"Overlays ▼","疊加層 ▼"),|ui|{ui.set_min_width(238.);ui.label(lang.tr("Draw distance"));
-                    ui.add(
-                        egui::Slider::new(
-                            &mut self.settings.draw_distance_m,
-                            MIN_DRAW_DISTANCE_M..=MAX_DRAW_DISTANCE_M,
-                        )
-                        .logarithmic(true)
-                        .suffix(" m")
-                        .fixed_decimals(0),
-                    );
-                    ui.separator();
-                    for layer in Layer::ALL {
-                        let mut visible = self.settings.visibility.layers.is_visible(layer);
-                        ui.checkbox(&mut visible, lang.tr(layer.label()));
-                        self.set_layer_visible(layer, visible);
-                    }
-                    ui.separator();
-                    ui.checkbox(&mut self.settings.visibility.show_grid, lang.tr("Grid"));
-                    ui.checkbox(
-                        &mut self.settings.visibility.procedural_rails_overlay,
-                        lang.tr("Procedural rails overlay"),
-                    );
-                    ui.add(
-                        egui::Slider::new(&mut self.settings.exposure, 0.5..=2.5)
-                            .fixed_decimals(2)
-                            .suffix("×")
-                            .text(lang.tr("Brightness")),
-                    );
-                    if ui.small_button(lang.tr("Reset")).clicked() {
-                        self.settings.exposure = 1.0;
-                    }
-                    ui.toggle_value(&mut self.settings.fullbright, lang.tr("Fullbright"));
-                    ui.separator();
-                    ui.checkbox(&mut self.settings.sky, lang.tr("Sky"));
-                    ui.add_enabled_ui(self.settings.sky, |ui| {
-                        ui.checkbox(&mut self.settings.gradient_only, lang.tr("Gradient"));
+                                ui.checkbox(&mut self.settings.alignment, lang.tr("Alignment"));
+                            });
+
+                            self.dirty_label(ui);
+                        })
                     });
-                    ui.checkbox(&mut self.settings.alignment, lang.tr("Alignment"));});
-                    if route_info.is_some() {
-                        ui.separator();
-                        ui.label(local!(
-                            lang,
-                            "FPS {:.0} · vis {} · draws {}",
-                            "FPS {:.0} · 可見 {} · 繪製 {} 次",
-                            self.fps, self.last_stats.visible_instances, self.last_stats.draw_calls
-                        ))
-                        .on_hover_text(local!(
-                            lang,
-                            "Last frame CPU {:.2} ms\nVisible placements {} + markers {}\nFrustum culled {}, distance culled {}, hidden layer {}, empty {}\nTriangles submitted {}",
-                            "上一幀 CPU {:.2} ms\n可見物件 {}、標記 {}\n視錐外 {}、超出距離 {}、隱藏圖層 {}、空白 {}\n已提交三角形 {}",
-                            self.last_stats.total_ms,
-                            self.last_stats.visible_placements,
-                            self.last_stats.visible_procedural,
-                            self.last_stats.frustum_culled,
-                            self.last_stats.distance_culled,
-                            self.last_stats.layer_hidden,
-                            self.last_stats.empty_culled,
-                            self.last_stats.triangles_submitted,
-                        ));
+            });
+        if let Some(error) = self.last_error.clone() {
+            egui::Window::new(lang.tr("Notice:"))
+                .collapsible(false)
+                .show(ui.ctx(), |ui| {
+                    ui.label(error);
+                    if ui.button(lang.tr("Dismiss")).clicked() {
+                        self.last_error = None;
                     }
                 });
-                if let Some(error) = self.last_error.clone() {
-                    ui.horizontal(|ui| {
-                        ui.colored_label(egui::Color32::from_rgb(255, 150, 100), lang.tr("Notice:"));
-                        ui.label(&error);
-                        if ui.small_button(lang.tr("Dismiss")).clicked() {
-                            self.last_error = None;
-                        }
-                    });
-                }
-                ui.add_space(3.0);
-            });
+        }
         if self.mode != mode_before {
             self.sync_mode(mode_before);
         }
@@ -1183,6 +1174,9 @@ impl EditorApp {
                 if self.outliner_tab == OutlinerTab::Nearby {
                     ui.horizontal(|ui| {
                         ui.label(lang.tr("Radius"));
+                        if ui.small_button(lang.tr("Reset")).clicked() {
+                            self.nearby_radius = NEARBY_DEFAULT_M;
+                        }
                         ui.add(
                             egui::Slider::new(&mut self.nearby_radius, 25.0..=2000.0)
                                 .suffix(" m")
@@ -1245,7 +1239,14 @@ impl EditorApp {
                 ui.add_space(4.0);
                 ui.heading(lang.tr("Inspector"));
                 self.block_inspector(ui);
-            self.edit_inspector(ui);
+                let key=self.route.as_ref().and_then(|r| {
+                    r.scene.entity(self.selected?)?.asset.as_ref()?.key.as_ref()
+                });
+                if let Some(key)=key{
+                    let vars=self.studio.vars();
+                    self.studio.bench.ui(ui,lang,key,&self.studio.live,vars);
+                }
+                self.edit_inspector(ui);
                 let Some(route) = self.route.as_ref() else {
                     ui.label(lang.tr("Open a route to inspect its stations, sections, signals, beacons and placed objects."));
                     return;
@@ -1294,6 +1295,7 @@ impl EditorApp {
         let lang = Locale::current(ui);
         let _ = frame;
         let ppp = ui.ctx().pixels_per_point();
+        self.guide(ui);
         let viewport_rect = ui.available_rect_before_wrap();
         let response = ui.allocate_rect(viewport_rect, egui::Sense::click_and_drag());
         let rect = response.rect;
@@ -1357,6 +1359,29 @@ impl EditorApp {
             return;
         };
         self.cached_pose = Some(pose_before);
+        self.studio.cursor = response.hover_pos().and_then(|pt| {
+            let r = self.route.as_ref()?;
+            let ray = pose_before.pixel_ray(
+                DVec2::new((pt.x - rect.left()).into(), (pt.y - rect.top()).into()),
+                DVec2::new(rect.width().into(), rect.height().into()),
+            )?;
+            let hit = self.pick_index.as_ref()?.pick(
+                &ray,
+                &r.scene,
+                &r.library,
+                &self.settings.visibility,
+                PICK_MAX_DISTANCE_M,
+            )?;
+            let e = r.scene.entity(hit.entity)?;
+            let frame = r
+                .scene
+                .spline
+                .attachment_frame(RailIndex(e.rail), TrackPos(e.track_pos))?;
+            Some((
+                e.track_pos + frame.inverse().transform_point3(hit.point).z,
+                e.rail,
+            ))
+        });
 
         let alt = ui.input(|input| input.modifiers.alt);
         let captured = self.edit_viewport(ui, &response, rect, pose_before);
@@ -1399,24 +1424,6 @@ impl EditorApp {
             if self.studio.prefs.compass {
                 studio::compass(&painter, rect, pose)
             }
-            let hud = match self.mode {
-                CameraMode::TrackFollow => {
-                    lang.tr("Track-Follow · drag slider / Station Jump · click 3D objects to inspect · F frame selection")
-                }
-                CameraMode::FreeFly => {
-                    lang.tr("Free-Fly · WASD move · Q/E down/up · right-drag look · wheel / Shift speed (5–500 m/s)")
-                }
-                CameraMode::Orbit => {
-                    lang.tr("Orbit · Alt+left drag rotate · wheel zoom · click object to re-target · F frame selection")
-                }
-            };
-            painter.text(
-                egui::pos2(rect.left() + 10.0, rect.top() + 8.0),
-                egui::Align2::LEFT_TOP,
-                hud,
-                egui::FontId::monospace(11.0),
-                egui::Color32::from_white_alpha(210),
-            );
             if let Some(selected) = self.selected {
                 let label = self
                     .route
@@ -1433,7 +1440,7 @@ impl EditorApp {
                             "Selected: {label}  (yellow wireframe AABB)",
                             "已選取 {label}（黃色包圍盒）"
                         ),
-                        egui::FontId::monospace(11.0),
+                        egui::FontId::monospace(13.0),
                         egui::Color32::from_rgb(255, 230, 120),
                     );
                 }
@@ -1525,11 +1532,21 @@ fn free_from_pose(pose: &CameraPose) -> FreeFlyState {
 
 fn kv(ui: &mut egui::Ui, key: &str, value: impl Into<String>) {
     ui.label(egui::RichText::new(Locale::current(ui).tr(key)).weak());
-    ui.add(
-        egui::Label::new(egui::RichText::new(value.into()).monospace())
+    let raw = value.into();
+    let display = if matches!(key, "Asset.Resolved" | "File" | "Route") {
+        raw.split_once("Railway")
+            .map_or(raw.as_str(), |(_, v)| v.trim_start_matches(['/', '\\']))
+    } else {
+        &raw
+    };
+    let response = ui.add(
+        egui::Label::new(egui::RichText::new(display).monospace())
             .wrap()
             .selectable(true),
     );
+    if display != raw {
+        response.on_hover_text(raw);
+    }
     ui.end_row();
 }
 
@@ -1997,7 +2014,7 @@ fn route_summary(ui: &mut egui::Ui, route: &LoadedRoute, app: &EditorApp) {
             ui.separator();
             ui.strong(lang.tr("Controls"));
             ui.label(if lang == Locale::En {
-                "Track-Follow uses the distance slider and station list.\nFree-Fly uses WASD, Q/E and right-drag. Scroll to adjust speed.\nOrbit with Alt and left-drag. Scroll to zoom.\nClick to inspect. Press F to frame the selection."
+                "Track-Follow uses the mileage control and station list.\nFree-Fly uses WASD, Q/E and right-drag. Scroll to adjust speed.\nOrbit with Alt and left-drag. Scroll to zoom.\nClick to inspect. Press F to frame the selection."
             } else {
                 "軌道跟隨可用里程滑桿及車站清單定位。\n自由飛行使用 WASD 和 Q/E 移動，按住右鍵環視，滾輪調速。\n環繞時按住 Alt 及左鍵拖曳，滾輪縮放。\n點選物件檢視屬性，按 F 聚焦。"
             });
@@ -2008,7 +2025,7 @@ fn route_summary(ui: &mut egui::Ui, route: &LoadedRoute, app: &EditorApp) {
 pub fn run_gui(route: Option<PathBuf>) -> Result<()> {
     let mut native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1480.0, 920.0])
+            .with_inner_size([1600.0, 900.0])
             .with_min_inner_size([1080.0, 680.0])
             .with_title("openBVE 3D 路線及資產工作室"),
         ..eframe::NativeOptions::default()

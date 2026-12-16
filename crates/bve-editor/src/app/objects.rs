@@ -28,12 +28,14 @@ pub(super) struct BrowserState {
     turntable: Option<Preview>,
     rotation: bool,
     preview_key: Option<AssetKey>,
-    pick_end: bool,
+    pub pick_end: bool,
+    pub ready: bool,
+    pub commit: bool,
     live_preview: bool,
     previous: Option<RunSettings>,
-    a: f64,
-    b: f64,
-    rail: u32,
+    pub a: f64,
+    pub b: f64,
+    pub rail: u32,
     step: f64,
     offsets: [f64; 4],
     id: i32,
@@ -140,8 +142,10 @@ impl BrowserState {
             self.b = self.a.max(p);
             self.a = self.a.min(p);
             self.pick_end = false;
+            self.ready = true;
         } else {
             self.pick_end = true;
+            self.ready = false;
             self.a = p;
             self.b = p + 100.;
             self.rail = rail
@@ -718,7 +722,9 @@ impl EditorApp {
                         } else if !b.live_preview && b.previous.is_some() {
                             b.clear_preview(r, &mut self.renderer);
                         }
-                        if ui.button(t("Commit run", "套用整段")).clicked() {
+                        if std::mem::take(&mut b.commit)
+                            || ui.button(t("Commit run", "套用整段")).clicked()
+                        {
                             let result = (|| -> Result<()> {
                                 if !b.live_preview || !b.error.is_empty() {
                                     b.clear_preview(r, &mut self.renderer);
@@ -743,6 +749,7 @@ impl EditorApp {
                                 }
                                 b.clear_preview(r, &mut self.renderer);
                                 b.live_preview = false;
+                                b.ready = false;
                                 Ok(())
                             })();
                             if let Err(e) = result {
@@ -777,6 +784,8 @@ impl EditorApp {
                         }
                         let v = b.turntable.as_mut().context("GPU")?;
                         v.live.prepare(&mut v.route, &key);
+                        self.studio.turn.ui(ui, l, &key, &v.live, vars);
+                        v.live.controls = self.studio.turn.values(&key, vars[0]);
                         v.renderer.upload_all(&v.route.library);
                         let asset = v.route.library.get(&key).context("Mesh / 模型")?;
                         let bounds = asset.local_bounds();

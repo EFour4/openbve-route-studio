@@ -81,6 +81,7 @@ enum Variant {
     Original,
     Aspect(u32),
     Rail,
+    Bend(Arc<crate::bend::Bend>, bool),
     Mirror,
     Span([u64; 2]),
     Background,
@@ -101,6 +102,22 @@ impl AssetKey {
     }
     pub(crate) fn rail(mut self) -> Self {
         self.1 = Variant::Rail;
+        self
+    }
+    pub(crate) fn deformed(&self) -> bool {
+        matches!(self.1, Variant::Bend(..) | Variant::Span(_))
+    }
+    pub(crate) fn curved(mut self, bend: Option<crate::bend::Bend>) -> Self {
+        if let Variant::Bend(_, rail) = self.1 {
+            self.1 = if rail {
+                Variant::Rail
+            } else {
+                Variant::Original
+            }
+        }
+        if let Some(shape) = bend {
+            self.1 = Variant::Bend(Arc::new(shape), self.1 == Variant::Rail)
+        }
         self
     }
     pub(crate) fn mirrored(mut self) -> Self {
@@ -726,6 +743,7 @@ fn prepare_variant(mesh: &mut Mesh, variant: &Variant) {
                 }
             }
         }
+        Variant::Bend(shape, _) => shape.apply(mesh),
         Variant::Span(bits) => fit_span(mesh, bits.map(f64::from_bits)),
         _ => {}
     }
@@ -736,7 +754,7 @@ fn prepare_variant(mesh: &mut Mesh, variant: &Variant) {
         let opaque = part.material.color[3] == 255 && part.material.blend_mode == BlendMode::Normal;
         // Overlapping rail builders may alternate sleepers, aprons and
         // steel. Only combine adjacent batches to preserve their draw order.
-        let first = if matches!(variant, Variant::Rail) {
+        let first = if matches!(variant, Variant::Rail | Variant::Bend(_, true)) {
             batches.len().saturating_sub(1)
         } else {
             0

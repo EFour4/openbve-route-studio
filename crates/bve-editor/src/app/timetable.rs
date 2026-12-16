@@ -18,14 +18,15 @@ pub(super) struct Train {
 pub(super) struct Table {
     pub open: bool,
     pub draft: Service,
-    services: Vec<(Option<CstNodeId>, String, Service)>,
+    pub services: Vec<(Option<CstNodeId>, String, Service)>,
     editing: Option<CstNodeId>,
     page: usize,
     directives: Vec<bve_core::traffic::Directive>,
+    graph: Diagram,
     graph_cache: Vec<Vec<(Clock, TrackPos)>>,
     player: Vec<(Clock, TrackPos)>,
-    pre: Vec<(Clock, TrackPos)>,
-    interval: Vec<i64>,
+    pub pre: Vec<(Clock, TrackPos)>,
+    pub interval: Vec<i64>,
     folder: String,
     dirs: Vec<String>,
     headway: i64,
@@ -123,6 +124,7 @@ impl Table {
         if self.directives == idx.traffic {
             return false;
         }
+        self.graph.selected = None;
         self.directives.clone_from(&idx.traffic);
         self.services.clear();
         self.pre.clear();
@@ -211,105 +213,305 @@ impl Table {
         }
         result
     }
-    fn graph(&self, ui: &mut egui::Ui, time: &mut f64, l: Locale) {
-        let (rect, response) = ui.allocate_exact_size(
-            egui::vec2(ui.available_width().max(480.), 178.),
-            egui::Sense::click_and_drag(),
-        );
-        let p = ui.painter_at(rect);
-        p.rect_filled(rect, 3., Color32::from_rgb(22, 28, 36));
-        use std::borrow::Cow;
-        let mut series = vec![
-            (Cow::Borrowed(self.player.as_slice()), Color32::LIGHT_BLUE),
-            (Cow::Borrowed(self.pre.as_slice()), Color32::GOLD),
+    fn graph(&mut self, ui: &mut egui::Ui, time: &mut f64, l: Locale, idx: &RouteIndex) {
+        let t = |a, b| tr(l, a, b);
+        let cats = [
+            t("Player", "本車"),
+            t("Preceding", "前車跟馳"),
+            t("Following", "順行鄰線"),
+            t("Opposing", "逆行交會"),
+        ];
+        let colors = [
+            Color32::from_rgb(76, 220, 255),
+            Color32::from_rgb(255, 189, 73),
+            Color32::from_rgb(63, 219, 161),
+            Color32::from_rgb(192, 138, 255),
+        ];
+        let d = &mut self.graph;
+        let extent = idx.extent().0.max(2000.);
+        let mut lines = vec![
+            (0, cats[0].to_owned(), &self.player, 0),
+            (1, cats[1].to_owned(), &self.pre, 0),
         ];
         for dt in &self.interval {
-            series.push((
-                self.player
-                    .iter()
-                    .map(|(t, x)| (t.shift(-dt), *x))
-                    .collect(),
-                Color32::LIGHT_GREEN,
-            ))
+            lines.push((1, format!("{} −{dt} s", cats[1]), &self.player, *dt))
         }
-        for points in &self.graph_cache {
-            series.push((Cow::Borrowed(points.as_slice()), Color32::LIGHT_RED))
+        for ((_, name, s), points) in self.services.iter().zip(&self.graph_cache) {
+            let dir = usize::from(s.stops.first().is_some_and(|w| w.direction < 0));
+            lines.push((2 + dir, name.clone(), points, 0));
         }
-        let mut min = f64::MAX;
-        let mut max = 0_f64;
-        let mut end = 1_f64;
-        for (c, x) in series.iter().flat_map(|v| v.0.iter()) {
-            min = min.min(c.0 as f64);
-            max = max.max(c.0 as f64);
-            end = end.max(x.0)
+        if d.span[0] == 0. {
+            let first = self.player.first().map_or(*time, |v| v.0 .0 as f64);
+            let last = self.player.last().map_or(first + 3600., |v| v.0 .0 as f64);
+            d.span = [(last - first + 480.).clamp(300., 14400.), extent];
+            d.start = [first - 240., 0.];
         }
-        if min > max {
+        ui.horizontal_wrapped(|ui| {
+            for i in 0..4 {
+                ui.checkbox(
+                    &mut d.visible[i],
+                    egui::RichText::new(cats[i]).color(colors[i]),
+                );
+            }
+            ui.separator();
+            let all = t("All services", "全部班次");
+            egui::ComboBox::from_id_salt("service")
+                .width(170.)
+                .selected_text(
+                    d.selected
+                        .and_then(|id| lines.get(id))
+                        .map_or(all, |v| &v.1),
+                )
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut d.selected, None, all);
+                    for (i, (cat, name, _, _)) in lines.iter().enumerate() {
+                        if ui
+                            .selectable_value(
+                                &mut d.selected,
+                                Some(i),
+                                format!("{} · {}", i + 1, name),
+                            )
+                            .clicked()
+                        {
+                            d.visible[*cat] = true;
+                        }
+                    }
+                });
+            ui.checkbox(&mut d.solo, t("Solo", "僅顯示選中班次"));
+            if ui.button(t("Reset view", "重設視圖")).clicked() {
+                *d = Diagram::default();
+            }
+        });
+        if d.span[0] == 0. {
             return;
         }
-        let r = rect.shrink2(egui::vec2(43., 19.));
-        let map = |a: f64, b: f64| {
-            egui::pos2(
-                r.left() + r.width() * ((a - min) / (max - min).max(1.)) as f32,
-                r.bottom() - r.height() * (b / end) as f32,
-            )
-        };
-        let mut conflict = false;
-        for i in 0..=4 {
-            let u = i as f64 / 4.;
-            let x = min + (max - min) * u;
-            p.line_segment([map(x, 0.), map(x, end)], (1., Color32::DARK_GRAY));
-            p.text(
-                map(x, 0.),
-                egui::Align2::CENTER_TOP,
-                Clock(x as u32).display(),
-                egui::FontId::monospace(11.),
-                Color32::LIGHT_GRAY,
-            );
-            p.text(
-                map(min, u * end),
-                egui::Align2::RIGHT_CENTER,
-                format!("{:.1} ", u * end / 1000.),
-                egui::FontId::monospace(11.),
-                Color32::GRAY,
-            );
+        let (rect, res) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width().max(420.), d.height),
+            egui::Sense::click_and_drag(),
+        );
+        let r = egui::Rect::from_min_max(
+            rect.min + egui::vec2(108., 13.),
+            rect.max - egui::vec2(12., 29.),
+        );
+        let pointer = res
+            .interact_pointer_pos()
+            .or_else(|| res.hover_pos())
+            .unwrap_or(r.center());
+        let anchor = [
+            ((pointer.x - r.left()) / r.width()).clamp(0., 1.) as f64,
+            ((r.bottom() - pointer.y) / r.height()).clamp(0., 1.) as f64,
+        ];
+        let delta = res.drag_delta();
+        if res.dragged_by(egui::PointerButton::Middle)
+            || res.dragged_by(egui::PointerButton::Secondary)
+        {
+            d.start[0] -= d.span[0] * (delta.x / r.width()) as f64;
+            d.start[1] += d.span[1] * (delta.y / r.height()) as f64;
+        } else if res.dragged() {
+            let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(pointer);
+            if origin.x < r.left() {
+                d.zoom(1, (delta.y as f64 * 0.01).exp(), anchor[1], extent)
+            } else if origin.y > r.bottom() {
+                d.zoom(0, (-delta.x as f64 * 0.01).exp(), anchor[0], extent)
+            } else {
+                *time = (d.start[0] + d.span[0] * anchor[0]).max(0.)
+            }
         }
-        for (i, (line, c)) in series.iter().enumerate() {
-            for pair in line.windows(2) {
-                let [(a, x), (b, y)] = [pair[0], pair[1]];
-                p.line_segment([map(a.0 as f64, x.0), map(b.0 as f64, y.0)], (2., *c));
-                if i > 0
-                    && i <= self.interval.len() + 1
-                    && self
-                        .player
-                        .iter()
-                        .any(|(t, s)| (s.0 - x.0).abs() < 25. && t.0.abs_diff(a.0) < 60)
-                {
-                    conflict = true
+        if res.hovered() {
+            let factor = ui.input(|i| i.zoom_delta()) as f64;
+            if factor != 1. {
+                if pointer.x >= r.left() {
+                    d.zoom(0, 1. / factor, anchor[0], extent)
+                }
+                if pointer.y <= r.bottom() {
+                    d.zoom(1, 1. / factor, anchor[1], extent)
                 }
             }
         }
-        if let Some(pos) = response.interact_pointer_pos() {
-            *time = min + (max - min) * ((pos.x - r.left()) / r.width()).clamp(0., 1.) as f64
-        }
-        p.line_segment([map(*time, 0.), map(*time, end)], (1., Color32::WHITE));
-        p.text(
-            rect.left_top() + egui::vec2(6., 2.),
-            egui::Align2::LEFT_TOP,
-            tr(
-                l,
-                "km   • Player / PreTrain / Interval / TFO",
-                "公里   • 玩家列車／前車／班距／鄰線列車",
-            ),
-            egui::FontId::proportional(12.),
-            Color32::LIGHT_BLUE,
-        );
-        if conflict {
-            ui.colored_label(
-                Color32::GOLD,
-                tr(l, "Headway under 60 seconds", "列車間距少於 60 秒"),
+        d.start[1] = d.start[1].clamp(0., (extent - d.span[1]).max(0.));
+        let map = |a: f64, x: f64| {
+            egui::pos2(
+                r.left() + r.width() * ((a - d.start[0]) / d.span[0]) as f32,
+                r.bottom() - r.height() * ((x - d.start[1]) / d.span[1]) as f32,
+            )
+        };
+        let p = ui.painter_at(rect);
+        p.rect_filled(rect, 4., Color32::from_rgb(19, 27, 37));
+        let grid = Color32::from_rgb(49, 64, 80);
+        let text = Color32::from_rgb(183, 203, 225);
+        let step = [30., 60., 120., 300., 600., 1200., 1800., 3600.]
+            .into_iter()
+            .find(|n| *n / d.span[0] * r.width() as f64 >= 74.)
+            .unwrap_or(3600.);
+        for i in 0..=(d.span[0] / step).ceil() as usize {
+            let a = (d.start[0] / step).ceil() * step + i as f64 * step;
+            let x = map(a, 0.).x;
+            if x > r.right() {
+                continue;
+            }
+            p.vline(x, r.y_range(), (1., grid));
+            let m = (a / 60.).floor() as i64;
+            let stamp = if step < 60. {
+                Clock(a.max(0.) as u32).display()
+            } else {
+                format!("{:02}:{:02}", m.div_euclid(60), m.rem_euclid(60))
+            };
+            p.text(
+                egui::pos2(x.min(rect.right() - 33.), r.bottom() + 5.),
+                egui::Align2::CENTER_TOP,
+                stamp,
+                egui::FontId::monospace(13.),
+                text,
             );
         }
+        let mut last = f32::INFINITY;
+        for station in &idx.stations {
+            let y = map(0., station.track_pos.0).y;
+            if !r.y_range().contains(y) {
+                continue;
+            }
+            p.hline(r.x_range(), y, (1., grid));
+            if last - y >= 17. {
+                let label = format!(
+                    "{}  {:.1}",
+                    station.name.chars().take(6).collect::<String>(),
+                    station.track_pos.0 / 1000.
+                );
+                p.text(
+                    egui::pos2(r.left() - 8., y),
+                    egui::Align2::RIGHT_CENTER,
+                    label,
+                    egui::FontId::monospace(13.),
+                    text,
+                );
+                last = y;
+            }
+        }
+        p.text(
+            egui::pos2(rect.left() + 12., r.bottom() + 5.),
+            egui::Align2::LEFT_TOP,
+            "km   /   h:m",
+            egui::FontId::monospace(13.),
+            text,
+        );
+        let clipped = ui.painter_at(r);
+        let mut best = (49., None);
+        let mut conflict = false;
+        for (id, (cat, _, points, offset)) in lines.iter().enumerate() {
+            let Some(alpha) = d.alpha(*cat, id) else {
+                continue;
+            };
+            let color = colors[*cat].gamma_multiply(alpha);
+            let mut path = Vec::<egui::Pos2>::new();
+            for &(a, x) in *points {
+                let clock = a.0 as i64 - offset;
+                let pt = map(clock as f64, x.0);
+                if *cat == 1
+                    && self
+                        .player
+                        .iter()
+                        .any(|(b, y)| (x.0 - y.0).abs() < 25. && (clock - b.0 as i64).abs() < 60)
+                {
+                    conflict = true;
+                }
+                if let Some(&prev) = path.last() {
+                    let v: egui::Vec2 = pt - prev;
+                    let k = ((pointer - prev).dot(v) / v.length_sq().max(1e-8)).clamp(0., 1.);
+                    let dist = pointer.distance_sq(prev + v * k);
+                    if dist < best.0 {
+                        best = (dist, Some(id))
+                    }
+                }
+                path.push(pt);
+            }
+            if path.len() > 1 {
+                clipped.add(egui::Shape::line(
+                    path,
+                    (if d.selected == Some(id) { 3. } else { 1.7 }, color),
+                ));
+            }
+        }
+        if res.clicked() && r.contains(pointer) {
+            d.selected = best.1;
+            if best.1.is_none() {
+                *time = (d.start[0] + anchor[0] * d.span[0]).max(0.)
+            }
+        }
+        clipped.vline(map(*time, 0.).x, r.y_range(), (1., Color32::WHITE));
+        let (bar, split) =
+            ui.allocate_exact_size(egui::vec2(rect.width(), 10.), egui::Sense::drag());
+        ui.painter().hline(
+            bar.center().x - 40.0..=bar.center().x + 40.,
+            bar.center().y,
+            (3., text),
+        );
+        d.height = (d.height + split.drag_delta().y).clamp(165., 455.);
+        split.on_hover_cursor(egui::CursorIcon::ResizeVertical);
+        ui.horizontal_wrapped(|ui|{
+ ui.label(t("Ctrl + wheel zoom · Drag axes to scale · Middle / right drag pan · Click service to isolate","Ctrl + 滾輪縮放 · 拖曳座標軸調整比例 · 中鍵／右鍵拖移 · 點選班次聚焦"));
+ if conflict{ui.colored_label(Color32::GOLD,t("Headway < 60 s","列車間距少於 60 秒"));}
+ });
     }
+}
+struct Diagram {
+    span: [f64; 2],
+    start: [f64; 2],
+    visible: [bool; 4],
+    selected: Option<usize>,
+    solo: bool,
+    height: f32,
+}
+impl Default for Diagram {
+    fn default() -> Self {
+        Self {
+            span: [0.; 2],
+            start: [0.; 2],
+            visible: [true, true, true, false],
+            selected: None,
+            solo: false,
+            height: 280.,
+        }
+    }
+}
+impl Diagram {
+    fn zoom(&mut self, i: usize, factor: f64, anchor: f64, extent: f64) {
+        let old = self.span[i];
+        self.span[i] = if i == 0 {
+            (old * factor).clamp(300., 14400.)
+        } else {
+            (old * factor).clamp(2000., extent)
+        };
+        self.start[i] += anchor * (old - self.span[i]);
+    }
+    fn alpha(&self, cat: usize, id: usize) -> Option<f32> {
+        if !self.visible[cat] {
+            return None;
+        }
+        if self.selected.is_none_or(|s| s == id) {
+            Some(1.)
+        } else if self.solo {
+            None
+        } else {
+            Some(0.15)
+        }
+    }
+}
+#[test]
+fn diagram_limits_and_solo() {
+    let mut d = Diagram {
+        span: [3600., 42000.],
+        ..Default::default()
+    };
+    d.zoom(0, 0.01, 0.5, 42000.);
+    d.zoom(1, 0.01, 0., 42000.);
+    assert_eq!(d.span, [300., 2000.]);
+    assert_eq!(d.start[0], 1650.);
+    assert_eq!(d.alpha(3, 3), None);
+    d.selected = Some(2);
+    assert_eq!(d.alpha(1, 1), Some(0.15));
+    d.solo = true;
+    assert_eq!(d.alpha(1, 1), None);
+    assert_eq!(d.alpha(2, 2), Some(1.));
 }
 fn num(ui: &mut egui::Ui, n: &mut f64) {
     ui.add(egui::DragValue::new(n).speed(0.1));
@@ -341,7 +543,7 @@ impl EditorApp {
         egui::Window::new(t("Timetable & Traffic", "時間表與 AI 列車"))
             .open(&mut open)
             .default_size([1060., 610.])
-            .default_pos([220., 175.])
+            .default_pos([200., 88.])
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     for (i, name) in [
@@ -356,7 +558,7 @@ impl EditorApp {
                         ui.selectable_value(&mut tab.page, i, name);
                     }
                 });
-                tab.graph(ui, &mut self.studio.time, l);
+                tab.graph(ui, &mut self.studio.time, l, idx);
                 ui.separator();
                 if tab.page == 0 {
                     ui.horizontal_wrapped(|ui| {
@@ -418,7 +620,7 @@ impl EditorApp {
                         }
                     });
                     egui::ScrollArea::both()
-                        .max_height(335.)
+                        .max_height((575. - tab.graph.height).max(120.))
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             ui.set_min_width(1470.);
@@ -700,7 +902,7 @@ impl EditorApp {
                         });
                     }
                     egui::ScrollArea::vertical()
-                        .max_height(320.)
+                        .max_height((535. - tab.graph.height).max(120.))
                         .show(ui, |ui| {
                             for d in &idx.traffic {
                                 if d.name.ends_with("tfoxml")
@@ -826,8 +1028,13 @@ impl EditorApp {
                             .selected_text(selected)
                             .width(340.)
                             .show_ui(ui, |ui| {
-                                for (id, name, s) in &tab.services {
+                                for (i, (id, name, s)) in tab.services.iter().enumerate() {
+                                    let service_id = 2 + tab.interval.len() + i;
                                     if ui.selectable_label(tab.editing == *id, name).clicked() {
+                                        tab.graph.selected = Some(service_id);
+                                        tab.graph.visible[2 + usize::from(
+                                            s.stops.first().is_some_and(|v| v.direction < 0),
+                                        )] = true;
                                         tab.editing = *id;
                                         tab.draft = s.clone();
                                     }

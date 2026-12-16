@@ -100,7 +100,8 @@ impl EditorApp {
             .work
             .transient
             .drain(..)
-            .filter(|k| !scene.asset_keys.contains(k))
+            .chain(r.scene.asset_keys.iter().filter(|k| k.deformed()).cloned())
+            .filter(|k| scene.asset_keys.binary_search(k).is_err())
             .collect::<Vec<_>>();
         self.renderer.retire(&expired);
         for k in expired {
@@ -180,35 +181,9 @@ impl EditorApp {
                 .work
                 .current
                 .as_ref()
-                .is_some_and(|v| matches!(v.kind, K::Rail(_)))
+                .is_some_and(|v| matches!(v.kind, K::Rail(_) | K::Curve(_) | K::Pitch(_)))
             {
-                let mut transient = r
-                    .scene
-                    .placements
-                    .iter()
-                    .filter(|p| {
-                        p.asset.is_span() && r.scene.asset_keys.binary_search(&p.asset).is_err()
-                    })
-                    .map(|p| p.asset.clone())
-                    .collect::<Vec<_>>();
-                transient.sort();
-                transient.dedup();
-                let expired = self
-                    .work
-                    .transient
-                    .drain(..)
-                    .filter(|k| transient.binary_search(k).is_err())
-                    .collect::<Vec<_>>();
-                self.renderer.retire(&expired);
-                for k in expired {
-                    r.library.assets.remove(&k);
-                    r.library.failed.remove(&k);
-                }
-                r.load_missing(transient.clone());
-                if !transient.is_empty() {
-                    r.scene.refresh_bounds(&r.library);
-                }
-                self.work.transient = transient;
+                self.work.refresh_variants(r, &mut self.renderer);
             }
             if let Some(index) = &mut self.pick_index {
                 index.refit(&r.scene, &r.library);
@@ -325,6 +300,9 @@ impl EditorApp {
                                     .filter(|(i, _)| *i == target)
                                     .map_or(0, |(_, v)| v);
                                 ui.strong(lang.tr("Live signal aspect"));
+                                if ui.small_button(lang.tr("Reset")).clicked() {
+                                    aspect = Some((target, 0));
+                                }
                                 if ui
                                     .add(
                                         egui::Slider::new(&mut value, 0..=max)
@@ -379,6 +357,10 @@ impl EditorApp {
             self.work.colors,
             self.settings.visibility.layers.signals_sections,
         );
+        super::alignment::preview(scene, &self.studio.align);
+        if self.studio.align.crossing() || self.studio.select || self.studio.objects.spline {
+            return disabled;
+        }
         if disabled {
             return true;
         }
@@ -440,15 +422,14 @@ impl EditorApp {
         if self.route.is_none() {
             return;
         }
-        let lang = self.locale;
         let keys = !self.modal() && !ui.ctx().egui_wants_keyboard_input();
         let shortcut = |k| keys && ui.input(|i| i.modifiers.command && i.key_pressed(k));
         use egui::Key;
-        let mut undo = shortcut(Key::Z) && !ui.input(|i| i.modifiers.shift);
-        let mut redo = shortcut(Key::Y) || (shortcut(Key::Z) && !undo);
-        let mut duplicate = shortcut(Key::D);
-        let mut delete = keys && ui.input(|i| i.key_pressed(Key::Delete));
-        let mut save = shortcut(Key::S);
+        let undo = shortcut(Key::Z) && !ui.input(|i| i.modifiers.shift);
+        let redo = shortcut(Key::Y) || (shortcut(Key::Z) && !undo);
+        let duplicate = shortcut(Key::D);
+        let delete = keys && ui.input(|i| i.key_pressed(Key::Delete));
+        let save = shortcut(Key::S);
         if keys && ui.input(|i| i.key_pressed(Key::Escape)) {
             if self.work.gizmo.active() {
                 self.reset_draft();
@@ -458,74 +439,27 @@ impl EditorApp {
             }
         }
         let enabled = !self.modal() && !self.work.gizmo.active();
-        let hot = keys
-            && self.work.current.is_some()
-            && ui.input(|i| !i.modifiers.command && !i.pointer.secondary_down());
-        egui::Panel::top("authoring").show(ui, |ui| {
-            ui.add_enabled_ui(enabled, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    undo |= ui.button(lang.tr("Undo")).on_hover_text("Ctrl+Z").clicked();
-                    redo |= ui.button(lang.tr("Redo")).on_hover_text("Ctrl+Y").clicked();
-                    save |= ui
-                        .button(lang.tr("Save…"))
-                        .on_hover_text("Ctrl+S")
-                        .clicked();
-                    self.dirty_label(ui);
-                    ui.separator();
-                    let g = &mut self.work.gizmo;
-                    for (key, mode, name) in [
-                        (Key::W, Mode::Translate, "W Move"),
-                        (Key::E, Mode::Rotate, "E Rotate"),
-                        (Key::G, Mode::Slide, "G Slide"),
-                    ] {
-                        if hot && ui.input(|i| i.key_pressed(key)) {
-                            g.mode = mode;
-                        }
-                        ui.selectable_value(&mut g.mode, mode, lang.tr(name));
-                    }
-                    ui.selectable_value(&mut g.local, false, lang.tr("Track chord"));
-                    ui.selectable_value(&mut g.local, true, lang.tr("Local"));
-                    ui.checkbox(&mut g.snap, lang.tr("Snap"));
-                    egui::ComboBox::from_id_salt("metres")
-                        .width(60.)
-                        .selected_text(format!("{} m", g.step))
-                        .show_ui(ui, |ui| {
-                            for step in [0.01, 0.1, 0.5, 1.] {
-                                ui.selectable_value(&mut g.step, step, format!("{step} m"));
-                            }
-                        });
-                    egui::ComboBox::from_id_salt("degrees")
-                        .width(48.)
-                        .selected_text(format!("{}°", g.angle))
-                        .show_ui(ui, |ui| {
-                            for angle in [1., 5., 15.] {
-                                ui.selectable_value(&mut g.angle, angle, format!("{angle}°"));
-                            }
-                        });
-                    ui.separator();
-                    ui.checkbox(&mut g.handles, lang.tr("Track handles"));
-                    ui.checkbox(&mut self.work.colors, lang.tr("Section colors"));
-                    ui.toggle_value(&mut self.work.palette, lang.tr("Asset palette"));
-                    if ui.button(lang.tr("+ Beacon")).clicked() {
-                        self.work.placing = Some(-1);
-                    }
-                    if self.work.placing.is_some() {
-                        ui.colored_label(egui::Color32::GOLD, lang.tr("Pick rail · Esc cancel"));
-                    }
-                    if let Some(v) = &self.work.current {
-                        if matches!(v.kind, K::FreeObj(_)) {
-                            duplicate |= ui
-                                .button(lang.tr("Duplicate"))
-                                .on_hover_text("Ctrl+D")
-                                .clicked();
-                        }
-                        if matches!(v.kind, K::Beacon(_) | K::FreeObj(_)) {
-                            delete |= ui.button(lang.tr("Delete")).clicked();
-                        }
-                    }
-                })
-            });
-        });
+        let hot = keys && ui.input(|i| !i.modifiers.command && !i.pointer.secondary_down());
+        if keys && ui.input(|i| !i.pointer.secondary_down() && i.key_pressed(Key::Q)) {
+            self.workspace(0);
+        }
+        for (key, mode) in [
+            (Key::W, Mode::Translate),
+            (Key::E, Mode::Rotate),
+            (Key::G, Mode::Slide),
+        ] {
+            if hot && ui.input(|i| i.key_pressed(key)) {
+                if self.studio.align.crossing()
+                    || self.studio.page == 1
+                    || self.studio.objects.spline
+                    || self.work.placing.is_some()
+                {
+                    self.workspace(0)
+                }
+                self.studio.select = false;
+                self.work.gizmo.mode = mode
+            }
+        }
         if !enabled {
             return;
         }
@@ -740,6 +674,8 @@ impl EditorApp {
                 r.load_missing(vec![key]);
             }
             if let Some(id) = choice {
+                self.studio.align.phase = alignment::Step::Off;
+                self.studio.objects.spline = false;
                 self.work.placing = Some(id);
                 self.studio.preview = r
                     .history
@@ -895,5 +831,34 @@ impl EditorApp {
                 }
             }
         }
+    }
+}
+
+impl Workspace {
+    pub(super) fn refresh_variants(&mut self, r: &mut LoadedRoute, renderer: &mut RouteRenderer) {
+        let mut transient = r
+            .scene
+            .placements
+            .iter()
+            .filter(|p| r.scene.asset_keys.binary_search(&p.asset).is_err())
+            .map(|p| p.asset.clone())
+            .collect::<Vec<_>>();
+        transient.sort();
+        transient.dedup();
+        let expired = self
+            .transient
+            .drain(..)
+            .filter(|k| transient.binary_search(k).is_err())
+            .collect::<Vec<_>>();
+        renderer.retire(&expired);
+        for k in expired {
+            r.library.assets.remove(&k);
+            r.library.failed.remove(&k);
+        }
+        r.load_missing(transient.clone());
+        if !transient.is_empty() {
+            r.scene.refresh_bounds(&r.library);
+        }
+        self.transient = transient;
     }
 }

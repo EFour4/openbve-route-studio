@@ -266,8 +266,6 @@ impl CameraPose {
     /// constructors.
     #[must_use]
     pub fn projection_matrix_rh(&self, aspect: f64) -> Mat4 {
-        // `unwrap_or` is the safe fallback here; only `.unwrap()`/`.expect()`
-        // are denied by the workspace lints.
         let aspect = valid_aspect(aspect).unwrap_or(1.0);
         let fov_y = sanitize_fov_y(self.fov_y);
         let (near, far) = sanitize_depth_range(self.near, self.far);
