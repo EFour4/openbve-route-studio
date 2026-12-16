@@ -1140,18 +1140,7 @@ impl<'a> SceneBuilder<'a> {
                     state.rail_type,
                     block - state.cycle_start,
                 );
-                let resolved = self
-                    .structure_asset(StructureKind::Rail, rail_type)
-                    .variant(AssetKey::rail)
-                    .variant(|k| {
-                        k.curved(crate::bend::Bend::new(
-                            self.spline,
-                            RailIndex(rail),
-                            block_start,
-                            self.block_length,
-                            world,
-                        ))
-                    });
+                let resolved = self.structure_asset(StructureKind::Rail, rail_type);
                 let provenance = state
                     .provenance
                     .clone()
@@ -1310,15 +1299,7 @@ impl<'a> SceneBuilder<'a> {
         block_start: f64,
         world: DMat4,
     ) {
-        let resolved = self.structure_asset(table, state.structure).variant(|k| {
-            k.curved(crate::bend::Bend::new(
-                self.spline,
-                RailIndex(rail),
-                block_start,
-                self.block_length,
-                world,
-            ))
-        });
+        let resolved = self.structure_asset(table, state.structure);
         if resolved.key.is_none() {
             self.missing_assets += 1;
         }

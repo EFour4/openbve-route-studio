@@ -216,6 +216,7 @@ dependencies = [
  "crossbeam-channel",
  "eframe",
  "glam",
+ "image",
  "pollster",
  "rayon",
  "rfd",

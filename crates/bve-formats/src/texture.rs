@@ -47,7 +47,7 @@
 
 use std::path::Path;
 
-use image::{DynamicImage, ImageReader};
+use image::{DynamicImage, ImageFormat};
 
 use crate::error::{FormatError, Result};
 
@@ -240,8 +240,9 @@ pub fn apply_color_key_rgba(rgba: &mut [u8], key: ColorKey) -> Result<usize> {
 
 /// Loads a texture from disk without applying a colour key.
 ///
-/// The container format is detected from the file content first, falling back
-/// to the path extension through `image`'s [`ImageReader`]. The image is
+/// The decoder checks the file signature before trying the path extension.
+/// It also recognizes legacy BMP and DDS headers and checks for TGA data
+/// when no signature matches. The image is
 /// converted to RGBA8 and keeps its original dimensions in top-left-origin,
 /// row-major order. GIF files contribute their first frame only. The returned
 /// image has `cutout_mask` filled with `255`, `uses_cutout == false` and
@@ -379,19 +380,36 @@ fn checked_rgba_len(width: u32, height: u32) -> Option<usize> {
 }
 
 fn decode_image(bytes: &[u8], path: &Path) -> Result<DynamicImage> {
-    let mut reader = ImageReader::new(std::io::Cursor::new(bytes));
-    if let Ok(format) = image::ImageFormat::from_path(path) {
-        reader.set_format(format);
+    let guessed = image::guess_format(bytes).ok();
+    if guessed == Some(ImageFormat::Dds) {
+        if let Some(decoded) = legacy_dds(bytes) {
+            return Ok(decoded);
+        }
     }
-    let reader = reader
-        .with_guessed_format()
-        .map_err(|source| FormatError::Io {
-            path: path.to_owned(),
-            source,
-        })?;
-    reader.decode().or_else(|error| {
-        if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-            if let Some(image) = recover_png(bytes) {
+    image::load_from_memory(bytes).or_else(|error| {
+        let recovered = match guessed {
+            Some(ImageFormat::Png) => recover_png(bytes),
+            Some(ImageFormat::Bmp) => recover_bmp(bytes),
+            _ => None,
+        };
+        if let Some(image) = recovered {
+            return Ok(image);
+        }
+        if let Ok(format) = ImageFormat::from_path(path) {
+            if Some(format) != guessed {
+                if let Ok(image) = image::load_from_memory_with_format(bytes, format) {
+                    return Ok(image);
+                }
+            }
+        }
+        // TGA lacks a reliable signature. Restrict the last resort to plausible headers.
+        if guessed.is_none()
+            && bytes.len() >= 18
+            && bytes[1] <= 1
+            && matches!(bytes[2],1..=3|9..=11)
+            && matches!(bytes[16], 8 | 15 | 16 | 24 | 32)
+        {
+            if let Ok(image) = image::load_from_memory_with_format(bytes, ImageFormat::Tga) {
                 return Ok(image);
             }
         }
@@ -400,6 +418,141 @@ fn decode_image(bytes: &[u8], path: &Path) -> Result<DynamicImage> {
             message: format!("failed to decode image: {error}"),
         })
     })
+}
+
+fn word(bytes: &[u8], offset: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(
+        bytes.get(offset..offset + 4)?.try_into().ok()?,
+    ))
+}
+
+// Keep image's paletted, bitfields, RLE and top-down decoders. Repair only
+// inconsistent Windows DIB metadata, never rewrite the author's file.
+fn recover_bmp(bytes: &[u8]) -> Option<DynamicImage> {
+    let dib = word(bytes, 14)?;
+    if !matches!(dib, 40 | 52 | 56 | 108 | 124) || bytes.len() < 54 {
+        return None;
+    }
+    let bits = u16::from_le_bytes([bytes[28], bytes[29]]) as u32;
+    let compression = word(bytes, 30)?;
+    let mut fixed = bytes.to_vec();
+    let mut first = 14 + dib;
+    if matches!(bits, 1 | 4 | 8) {
+        let count = word(bytes, 46)?;
+        let limit = 1 << bits;
+        let colors = if count == 0 { limit } else { count.min(limit) };
+        fixed[46..50].copy_from_slice(&colors.to_le_bytes());
+        first += 4 * colors;
+    } else if compression == 3 && dib == 40 {
+        first += 12
+    }
+    let mut offset = word(bytes, 10)?;
+    if offset < first || offset as usize >= bytes.len() {
+        offset = first
+    }
+    if matches!(compression, 0 | 3) {
+        let row = word(bytes, 18)?
+            .checked_mul(bits)?
+            .div_ceil(32)
+            .checked_mul(4)?;
+        let size = row.checked_mul((word(bytes, 22)? as i32).unsigned_abs())?;
+        let last = u32::try_from(bytes.len()).ok()?.checked_sub(size)?;
+        if last < first {
+            return None;
+        }
+        if offset > last || word(bytes, 10)? < first {
+            offset = last
+        }
+        fixed[34..38].copy_from_slice(&size.to_le_bytes());
+    }
+    fixed[10..14].copy_from_slice(&offset.to_le_bytes());
+    image::load_from_memory_with_format(&fixed, ImageFormat::Bmp).ok()
+}
+
+// Decode the top mip. The standard DXT decoder expects whole 4x4 blocks
+// and emits RGB for BC1, so crop padding and restore transparent selectors.
+fn legacy_dds(bytes: &[u8]) -> Option<DynamicImage> {
+    if word(bytes, 4)? != 124 || word(bytes, 76)? != 32 {
+        return None;
+    }
+    let (w, h) = (word(bytes, 16)?, word(bytes, 12)?);
+    if w == 0 || h == 0 || checked_rgba_len(w, h)? > 256 * 1024 * 1024 {
+        return None;
+    }
+    let flags = word(bytes, 80)?;
+    if flags & 4 != 0 {
+        let (start, bc1) = match bytes.get(84..88)? {
+            b"DXT1" => (128, true),
+            b"DXT3" | b"DXT5" => (128, false),
+            b"DX10" => match word(bytes, 128)? {
+                70..=72 => (148, true),
+                73..=78 => (148, false),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let (cols, rows) = (w.div_ceil(4), h.div_ceil(4));
+        let len = (cols * rows) as usize * if bc1 { 8 } else { 16 };
+        let mut padded = bytes.get(..start + len)?.to_vec();
+        padded[12..16].copy_from_slice(&(rows * 4).to_le_bytes());
+        padded[16..20].copy_from_slice(&(cols * 4).to_le_bytes());
+        let mut img = image::load_from_memory_with_format(&padded, ImageFormat::Dds)
+            .ok()?
+            .into_rgba8();
+        if bc1 {
+            for (i, b) in padded[start..].chunks_exact(8).enumerate() {
+                if u16::from_le_bytes([b[0], b[1]]) <= u16::from_le_bytes([b[2], b[3]]) {
+                    let selectors = word(b, 4)?;
+                    for j in 0..16 {
+                        if (selectors >> (2 * j)) & 3 == 3 {
+                            img.get_pixel_mut(
+                                i as u32 % cols * 4 + j % 4,
+                                i as u32 / cols * 4 + j / 4,
+                            )[3] = 0;
+                        }
+                    }
+                }
+            }
+        }
+        return Some(DynamicImage::ImageRgba8(img).crop_imm(0, 0, w, h));
+    }
+    if flags & 0x40 == 0 {
+        return None;
+    }
+    let size = match word(bytes, 88)? {
+        16 => 2,
+        24 => 3,
+        32 => 4,
+        _ => return None,
+    };
+    let masks = [
+        word(bytes, 92)?,
+        word(bytes, 96)?,
+        word(bytes, 100)?,
+        word(bytes, 104)?,
+    ];
+    let row = w as usize * size;
+    let pitch = if word(bytes, 8)? & 8 != 0 {
+        row.max(word(bytes, 20)? as usize)
+    } else {
+        row
+    };
+    let data = bytes.get(128..)?.get(..pitch.checked_mul(h as usize)?)?;
+    let img = image::RgbaImage::from_fn(w, h, |x, y| {
+        let i = y as usize * pitch + x as usize * size;
+        let mut pixel = [0; 4];
+        pixel[..size].copy_from_slice(&data[i..i + size]);
+        let raw = u32::from_le_bytes(pixel);
+        image::Rgba(masks.map(|mask| {
+            if mask == 0 {
+                return 255;
+            }
+            let shift = mask.trailing_zeros();
+            let max = (mask >> shift) as u64;
+            ((((raw & mask) >> shift) as u64 * 255 + max / 2) / max) as u8
+        }))
+    });
+    Some(DynamicImage::ImageRgba8(img))
 }
 
 // Legacy authoring tools sometimes emitted invalid IDAT checksums. Retain
@@ -445,5 +598,59 @@ fn recovers_idat_crc_before_exact_keying() -> std::result::Result<(), Box<dyn st
     assert!(image::load_from_memory(&data).is_err());
     let image = decode_texture(&data, Some(ColorKey::new(0, 2, 3)))?;
     assert_eq!(image.rgba, [0, 2, 3, 0, 1, 2, 3, 255]);
+    Ok(())
+}
+
+#[test]
+fn magic_bmp_and_dds() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("legacy.png");
+    for format in [
+        ImageFormat::Jpeg,
+        ImageFormat::Tiff,
+        ImageFormat::Tga,
+        ImageFormat::Bmp,
+    ] {
+        let mut data = std::io::Cursor::new(Vec::new());
+        image::RgbImage::from_pixel(4, 2, image::Rgb([255, 0, 0])).write_to(&mut data, format)?;
+        let mut bytes = data.into_inner();
+        if format == ImageFormat::Bmp {
+            bytes[10..14].copy_from_slice(&999u32.to_le_bytes());
+            bytes[22..26].copy_from_slice(&(-2i32).to_le_bytes());
+            bytes[34..38].fill(255);
+        }
+        std::fs::write(&file, bytes)?;
+        let img = load_texture(&file)?;
+        assert_eq!((img.width, img.height), (4, 2));
+        assert!(img.rgba[0] > 245);
+    }
+    let mut dds = vec![0; 144];
+    dds[..4].copy_from_slice(b"DDS ");
+    for (i, v) in [
+        (4, 124u32),
+        (8, 0x1007),
+        (12, 1),
+        (16, 1),
+        (76, 32),
+        (80, 0x41),
+        (88, 32),
+        (92, 0xff0000),
+        (96, 0xff00),
+        (100, 255),
+        (104, 0xff000000),
+        (108, 0x1000),
+        (128, 0x80010203),
+    ] {
+        dds[i..i + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    assert_eq!(decode_texture(&dds, None)?.rgba, [1, 2, 3, 128]);
+    dds[80] = 4;
+    for code in [b"DXT1", b"DXT3", b"DXT5"] {
+        dds[84..88].copy_from_slice(code);
+        dds[128..].fill(255);
+        let img = decode_texture(&dds, None)?;
+        assert_eq!(img.rgba.len(), 4);
+        assert_eq!(img.rgba[3], if code == b"DXT1" { 0 } else { 255 });
+    }
     Ok(())
 }

@@ -230,8 +230,24 @@ fn dwells(studio: &Studio, idx: &bve_core::RouteIndex) -> Vec<Dwell> {
     }
     out
 }
+#[derive(PartialEq)]
+struct Inputs {
+    vars: [f64; 5],
+    manual: bool,
+    preview: Option<(bve_core::SectionIndex, u32)>,
+    selected: Option<EntityId>,
+    bench: Controls,
+}
+
 #[derive(Default)]
 pub(super) struct Playback {
+    inputs: Option<Inputs>,
+    trains: Vec<timetable::Train>,
+    dwell: Vec<Dwell>,
+    consist: Vec<Extra>,
+    animated: Option<Vec<usize>>,
+    evaluated: HashMap<usize, Vec<Extra>>,
+
     pub controls: Controls,
     programs: HashMap<AssetKey, Vec<LayerProgram>>,
     cars: HashMap<String, Vec<(Car, Option<AssetKey>)>>,
@@ -379,7 +395,13 @@ fn compile(
     dynamic
 }
 impl Playback {
+    pub fn invalidate(&mut self) {
+        self.inputs = None;
+        self.animated = None;
+        self.evaluated.clear();
+    }
     pub fn reset_traffic(&mut self) {
+        self.invalidate();
         self.cars.clear()
     }
     fn ensure(&mut self, r: &mut LoadedRoute, key: &AssetKey) {
@@ -448,7 +470,6 @@ impl Playback {
         r: &mut LoadedRoute,
         renderer: &mut RouteRenderer,
         train: &timetable::Train,
-        vars: [f64; 5],
     ) {
         let dir = &train.name;
         if !self.cars.contains_key(dir) {
@@ -572,8 +593,13 @@ impl Playback {
                 }
             }
         }
-        for (key, m) in pieces {
-            self.emit(renderer, &key, m, vars, 1.)
+        for (key, world) in pieces {
+            renderer.extras.push(Extra {
+                key: Some(key),
+                world,
+                uv: [0.; 2],
+                tint: [1.; 4],
+            });
         }
     }
 }
@@ -601,41 +627,102 @@ impl EditorApp {
         self.ghost(ui, response, rect, pose);
         let Some(r) = &mut self.route else { return };
         let vars = self.studio.vars();
-        let trains = self.studio.table.trains(Seconds(vars[0]));
-        let dwell = dwells(&self.studio, r.history.doc.index());
+        // Avoid racing the planned batch for ownership of shared decoded textures.
+        // Its static state still draws while streaming.
+        if self.streaming {
+            return;
+        }
         self.studio.bench.tick(self.last_dt);
         self.studio.turn.tick(self.last_dt);
+        let inputs = Inputs {
+            vars,
+            manual: self.studio.manual,
+            preview: self.work.preview,
+            selected: self.selected,
+            bench: self
+                .studio
+                .bench
+                .key
+                .as_ref()
+                .map(|k| self.studio.bench.values(k, vars[0]))
+                .unwrap_or_default(),
+        };
+        if self.studio.live.inputs.as_ref() != Some(&inputs) {
+            let dwell = dwells(&self.studio, r.history.doc.index());
+            let trains = self.studio.table.trains(Seconds(vars[0]));
+            let live = &mut self.studio.live;
+            let first = self.renderer.extras.len();
+            for train in &trains {
+                live.train(r, &mut self.renderer, train)
+            }
+            live.consist = self.renderer.extras.split_off(first);
+            live.dwell = dwell;
+            live.trains = trains;
+            live.inputs = Some(inputs);
+            live.evaluated.clear();
+        }
         let live = &mut self.studio.live;
-        for train in &trains {
-            live.train(r, &mut self.renderer, train, vars)
+        let frustum = crate::culling::Frustum::from_camera(&pose, f64::from(rect.aspect_ratio()));
+        let settings = crate::culling::CullSettings {
+            draw_distance_m: self.settings.draw_distance_m,
+            frustum_cull: true,
+        };
+        let visible = |bounds| crate::culling::is_aabb_visible(&bounds, &pose, &frustum, &settings);
+        let consist = std::mem::take(&mut live.consist);
+        for car in &consist {
+            if let Some(key) = &car.key {
+                if r.library
+                    .get(key)
+                    .is_some_and(|a| visible(a.local_bounds().transformed(car.world)))
+                {
+                    live.emit(&mut self.renderer, key, car.world, vars, 1.);
+                }
+            } else {
+                self.renderer.extras.push(car.clone());
+            }
         }
-        let pending = r
-            .library
-            .assets
-            .iter()
-            .filter(|(k, a)| a.stats.animated && !live.programs.contains_key(*k))
-            .take(3)
-            .map(|(k, _)| k.clone())
-            .collect::<Vec<_>>();
-        for k in pending {
-            live.ensure(r, &k)
-        }
-        let idx = r.history.doc.index();
-        for p in &r.scene.placements {
-            let Some(a) = r.library.get(&p.asset) else {
+        live.consist = consist;
+        let animated = live.animated.take().unwrap_or_else(|| {
+            r.scene
+                .placements
+                .iter()
+                .enumerate()
+                .filter_map(|(i, p)| {
+                    r.library
+                        .get(&p.asset)
+                        .is_some_and(|a| a.stats.animated)
+                        .then_some(i)
+                })
+                .collect()
+        });
+        let mut budget = 3;
+        for &i in &animated {
+            let p = &r.scene.placements[i];
+            let e = &r.scene.entities[p.entity];
+            if !self.settings.visibility.layers.is_visible(e.layer) || !visible(e.bounds) {
                 continue;
-            };
-            if !a.stats.animated || live.programs.get(&p.asset).is_none_or(Vec::is_empty) {
+            }
+            if !live.programs.contains_key(&p.asset) {
+                if budget == 0 {
+                    continue;
+                }
+                let key = p.asset.clone();
+                live.ensure(r, &key);
+                budget -= 1;
+            }
+            let p = &r.scene.placements[i];
+            if live.programs.get(&p.asset).is_none_or(Vec::is_empty) {
                 continue;
             }
             self.renderer.hidden.insert(p.entity);
-            let e = &r.scene.entities[p.entity];
-            if !self.settings.visibility.layers.is_visible(e.layer)
-                || pose.position.distance(p.world.w_axis.truncate())
-                    > self.settings.draw_distance_m + 200.
-            {
+            if let Some(cached) = live.evaluated.get(&i) {
+                self.renderer.extras.extend_from_slice(cached);
                 continue;
             }
+            let e = &r.scene.entities[p.entity];
+            let idx = r.history.doc.index();
+            let trains = &live.trains;
+            let dwell = &live.dwell;
             let mut v = vars;
             if let Some(section) = e
                 .provenance
@@ -674,10 +761,23 @@ impl EditorApp {
                 live.controls
                     .extend(self.studio.bench.values(&p.asset, v[0]));
             }
+            let start = self.renderer.extras.len();
             live.emit(&mut self.renderer, &p.asset, p.world, v, 1.);
+            if !self.studio.play {
+                live.evaluated
+                    .insert(i, self.renderer.extras[start..].to_vec());
+            }
             live.controls.clear();
         }
+        live.animated = Some(animated);
         for (k, m) in &self.studio.objects.array {
+            if !r
+                .library
+                .get(k)
+                .is_some_and(|a| visible(a.local_bounds().transformed(*m)))
+            {
+                continue;
+            }
             live.emit(&mut self.renderer, k, *m, vars, 0.55)
         }
     }
@@ -740,7 +840,7 @@ mod tests {
             );
             let trains = table.trains(Seconds(time));
             assert_eq!(trains.len(), 1);
-            live.train(&mut r, &mut renderer, &trains[0], vars);
+            live.train(&mut r, &mut renderer, &trains[0]);
             if time > 0. {
                 assert!(renderer.extras.len() >= 19);
             }
@@ -813,6 +913,7 @@ mod tests {
         let ctx = LoadContext {
             route_dir: dir.into(),
             object_roots: vec![],
+            ..Default::default()
         };
         assert!(compile(&path, &ctx, DMat4::IDENTITY, &mut layers, 0));
         let p = &mut layers[0];

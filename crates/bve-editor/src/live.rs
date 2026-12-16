@@ -242,22 +242,6 @@ pub(crate) fn preview_spline(
         if let Some(dx) = updates.get(&p.entity) {
             p.world = *dx * p.world;
             let e = &mut scene.entities[p.entity];
-            if let Some(spline) = next
-                .as_ref()
-                .filter(|_| matches!(e.kind, E::Rail | E::Dike | E::Wall))
-            {
-                let shape = crate::bend::Bend::new(
-                    spline,
-                    RailIndex(e.rail),
-                    e.track_pos,
-                    scene.block_length,
-                    p.world,
-                );
-                p.asset = p.asset.clone().curved(shape);
-                if let Some(asset) = &mut e.asset {
-                    std::sync::Arc::make_mut(asset).key = Some(p.asset.clone());
-                }
-            }
             if p.asset.is_span() {
                 if let Some((pair, _, _)) = e.provenance.node.and_then(|n| widths.get(&n)) {
                     p.asset = p.asset.clone().span(*pair);

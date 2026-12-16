@@ -281,6 +281,7 @@ pub struct Service {
     /// Ordered legs.
     pub stops: Vec<Waypoint>,
     source: String,
+    ordinal: usize,
 }
 impl Service {
     /// Evaluate the trapezoidal (or short triangular) velocity profile.
@@ -422,11 +423,27 @@ fn update(
 impl Service {
     /// Read a single TFO, keeping original comments, namespaces and unknown elements.
     pub fn parse(xml: &str) -> Result<Self, String> {
+        Self::parse_all(xml)?
+            .into_iter()
+            .next()
+            .ok_or_else(|| "missing TrackFollowingObject".into())
+    }
+    /// Read every train in document order, retaining its location for lossless edits.
+    pub fn parse_all(xml: &str) -> Result<Vec<Self>, String> {
         let doc = roxmltree::Document::parse(xml).map_err(|e| e.to_string())?;
-        let node = doc
+        let services: Vec<_> = doc
             .descendants()
-            .find(|x| x.has_tag_name("TrackFollowingObject"))
-            .ok_or("missing TrackFollowingObject")?;
+            .filter(|n| n.has_tag_name("TrackFollowingObject"))
+            .enumerate()
+            .map(|(i, node)| Self::from_node(xml, i, node))
+            .collect();
+        if services.is_empty() {
+            return Err("missing TrackFollowingObject".into());
+        }
+        Ok(services)
+    }
+
+    fn from_node(xml: &str, ordinal: usize, node: roxmltree::Node<'_, '_>) -> Self {
         let def = child(node, "Definition").unwrap_or(node);
         let train = child(node, "Train")
             .or_else(|| child(def, "Train"))
@@ -442,6 +459,7 @@ impl Service {
             reversed: field(train, "Reversed")
                 .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1"),
             source: xml.into(),
+            ordinal,
             ..Default::default()
         };
         for n in node
@@ -467,7 +485,7 @@ impl Service {
                 point: n.has_tag_name("Point"),
             });
         }
-        Ok(s)
+        s
     }
     fn definition(&self) -> [(&'static str, String); 2] {
         [
@@ -481,17 +499,25 @@ impl Service {
             ("Reversed", self.reversed.to_string()),
         ]
     }
+    /// Make this a new standalone service without duplicating its XML siblings.
+    pub fn detach(&mut self) {
+        self.source.clear();
+        self.ordinal = 0;
+    }
+
     /// Rewrite only edited ranges or produce a new native XML envelope.
     pub fn xml(&self) -> String {
         let xml = &self.source;
-        if let (Ok(doc), Ok(old)) = (roxmltree::Document::parse(xml), Self::parse(xml)) {
+        if let Ok(doc) = roxmltree::Document::parse(xml) {
             let mut edits = Vec::new();
             let Some(root) = doc
                 .descendants()
-                .find(|n| n.has_tag_name("TrackFollowingObject"))
+                .filter(|n| n.has_tag_name("TrackFollowingObject"))
+                .nth(self.ordinal)
             else {
                 return xml.clone();
             };
+            let old = Self::from_node(xml, self.ordinal, root);
             let def = child(root, "Definition");
             let train = child(root, "Train").or_else(|| def.and_then(|d| child(d, "Train")));
             let stops = child(root, "Stops");

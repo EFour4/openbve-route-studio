@@ -37,7 +37,9 @@ use crate::meshdata::{GpuVertex, PipelineClass, RenderMaterial};
 use crate::paths::LoadContext;
 
 /// Extensions tried for texture references without an extension.
-const TEXTURE_EXTENSIONS: &[&str] = &["png", "bmp", "jpg", "jpeg", "gif", "dds"];
+const TEXTURE_EXTENSIONS: &[&str] = &[
+    "png", "bmp", "jpg", "jpeg", "gif", "dds", "tga", "tif", "tiff",
+];
 /// Normalizes a filesystem path for stable map keys and display.
 ///
 /// On Windows, `std::fs::canonicalize` returns a `\\?\` verbatim path. Keys
@@ -71,8 +73,23 @@ pub fn normalize_fs_path(path: &Path) -> PathBuf {
 }
 
 /// Stable canonical path key for one mesh/animated asset.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct AssetKey(Arc<PathBuf>, Variant);
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct AssetKey(Arc<AssetPath>, Variant);
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct AssetPath {
+    path: PathBuf,
+    hash: u64,
+}
+
+// Path hashing walks every component. Cache it once for the thousands of
+// per-frame lookups, retaining the full path for equality and ordering.
+impl std::hash::Hash for AssetKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_u64(self.0.hash);
+        self.1.hash(state);
+    }
+}
 
 // Include native deformation in the cache identity so CPU picking, bounds and
 // GPU vertices all see the same mesh. Store exact f64 bits for Eq/Hash/Ord.
@@ -80,8 +97,6 @@ pub struct AssetKey(Arc<PathBuf>, Variant);
 enum Variant {
     Original,
     Aspect(u32),
-    Rail,
-    Bend(Arc<crate::bend::Bend>, bool),
     Mirror,
     Span([u64; 2]),
     Background,
@@ -97,28 +112,11 @@ impl AssetKey {
         };
         self
     }
+    pub(crate) fn unmodified_geometry(&self) -> bool {
+        matches!(self.1, Variant::Original | Variant::Aspect(_))
+    }
     pub(crate) fn is_span(&self) -> bool {
         matches!(self.1, Variant::Span(_))
-    }
-    pub(crate) fn rail(mut self) -> Self {
-        self.1 = Variant::Rail;
-        self
-    }
-    pub(crate) fn deformed(&self) -> bool {
-        matches!(self.1, Variant::Bend(..) | Variant::Span(_))
-    }
-    pub(crate) fn curved(mut self, bend: Option<crate::bend::Bend>) -> Self {
-        if let Variant::Bend(_, rail) = self.1 {
-            self.1 = if rail {
-                Variant::Rail
-            } else {
-                Variant::Original
-            }
-        }
-        if let Some(shape) = bend {
-            self.1 = Variant::Bend(Arc::new(shape), self.1 == Variant::Rail)
-        }
-        self
     }
     pub(crate) fn mirrored(mut self) -> Self {
         self.1 = Variant::Mirror;
@@ -138,19 +136,29 @@ impl AssetKey {
     /// Creates a normalized key for `path`.
     #[must_use]
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self(Arc::new(normalize_fs_path(&path.into())), Variant::Original)
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let path = normalize_fs_path(&path.into());
+        let mut hasher = DefaultHasher::new();
+        path.hash(&mut hasher);
+        Self(
+            Arc::new(AssetPath {
+                path,
+                hash: hasher.finish(),
+            }),
+            Variant::Original,
+        )
     }
 
     /// Returns the normalized path.
     #[must_use]
     pub fn path(&self) -> &Path {
-        self.0.as_path()
+        self.0.path.as_path()
     }
 }
 
 impl fmt::Display for AssetKey {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{}", self.0.display())
+        write!(formatter, "{}", self.path().display())
     }
 }
 
@@ -366,6 +374,7 @@ impl AssetLibrary {
                 self.assets.insert(result.key, asset);
             }
             Err(error) => {
+                self.assets.remove(&result.key);
                 self.failed.insert(result.key, error);
             }
         }
@@ -631,7 +640,7 @@ fn load_asset_inner(
                 };
                 let embedded = mesh.images;
                 let mut mesh = mesh.mesh;
-                prepare_variant(&mut mesh, &key.1);
+                prepare_variant(&mut mesh, &key.1, context.rail_sources.contains(path));
                 let source_path = part.mesh_path.clone();
                 let mut submeshes = Vec::new();
                 for submesh in &mesh.submeshes {
@@ -669,7 +678,7 @@ fn load_asset_inner(
                 read_mesh_for_path(path).map_err(|error| format!("{}: {error}", path.display()))?;
             let embedded = mesh.images;
             let mut mesh = mesh.mesh;
-            prepare_variant(&mut mesh, &key.1);
+            prepare_variant(&mut mesh, &key.1, context.rail_sources.contains(path));
             let source_path = path.to_path_buf();
             let mut submeshes = Vec::new();
             for submesh in &mesh.submeshes {
@@ -730,7 +739,44 @@ fn load_asset_inner(
     })
 }
 
-fn prepare_variant(mesh: &mut Mesh, variant: &Variant) {
+// Keep the order of potentially coplanar rail surfaces (e.g. a slab
+// with painted strips), while batching repeated, disjoint sleeper sections.
+struct Surface {
+    bounds: Aabb,
+    plane: Option<(DVec3, f64)>,
+}
+impl Surface {
+    fn of(part: &SubMesh) -> Self {
+        let bounds = Aabb::from_points(part.vertices.iter().map(|v| v.position));
+        let plane = (|| {
+            let [a, b, c, ..] = part.vertices.as_slice() else {
+                return None;
+            };
+            let normal = (b.position - a.position)
+                .cross(c.position - a.position)
+                .try_normalize()?;
+            let d = normal.dot(a.position);
+            part.vertices
+                .iter()
+                .all(|v| (normal.dot(v.position) - d).abs() < 1e-6)
+                .then_some((normal, d))
+        })();
+        Self { bounds, plane }
+    }
+    fn overlaps(&self, other: &Self) -> bool {
+        if self.bounds.min.cmpgt(other.bounds.max).any()
+            || other.bounds.min.cmpgt(self.bounds.max).any()
+        {
+            return false;
+        }
+        if let (Some((a, x)), Some((b, y))) = (self.plane, other.plane) {
+            let dot = a.dot(b);
+            return dot.abs() > 0.99999 && (x - dot.signum() * y).abs() < 1e-4;
+        }
+        true
+    }
+}
+fn prepare_variant(mesh: &mut Mesh, variant: &Variant, rail: bool) {
     match variant {
         Variant::Mirror => {
             for part in &mut mesh.submeshes {
@@ -743,26 +789,32 @@ fn prepare_variant(mesh: &mut Mesh, variant: &Variant) {
                 }
             }
         }
-        Variant::Bend(shape, _) => shape.apply(mesh),
         Variant::Span(bits) => fit_span(mesh, bits.map(f64::from_bits)),
         _ => {}
     }
     // Batch only within one mesh part. Never move geometry across animated
     // object boundaries or merge order-dependent translucent layers.
     let mut batches: Vec<SubMesh> = Vec::new();
+    let mut surfaces: Vec<Vec<Surface>> = Vec::new();
     for mut part in std::mem::take(&mut mesh.submeshes) {
         let opaque = part.material.color[3] == 255 && part.material.blend_mode == BlendMode::Normal;
-        // Overlapping rail builders may alternate sleepers, aprons and
-        // steel. Only combine adjacent batches to preserve their draw order.
-        let first = if matches!(variant, Variant::Rail | Variant::Bend(_, true)) {
-            batches.len().saturating_sub(1)
-        } else {
-            0
-        };
-        if let Some(dest) = batches[first..]
-            .iter_mut()
-            .find(|b| opaque && b.material == part.material && b.name == part.name)
-        {
+        let surface = rail.then(|| Surface::of(&part));
+        let target = batches
+            .iter()
+            .rposition(|b| opaque && b.material == part.material && b.name == part.name)
+            .filter(|&i| {
+                surface.as_ref().is_none_or(|s| {
+                    !surfaces[i + 1..]
+                        .iter()
+                        .flatten()
+                        .any(|prior| s.overlaps(prior))
+                })
+            });
+        if let Some(i) = target {
+            if let Some(s) = surface {
+                surfaces[i].push(s);
+            }
+            let dest = &mut batches[i];
             let offset = dest.vertices.len() as u32;
             for face in &mut part.faces {
                 for i in &mut face.indices {
@@ -773,6 +825,9 @@ fn prepare_variant(mesh: &mut Mesh, variant: &Variant) {
             dest.faces.append(&mut part.faces);
             dest.provenance.last_line = part.provenance.last_line;
         } else {
+            if let Some(s) = surface {
+                surfaces.push(vec![s]);
+            }
             batches.push(part);
         }
     }
@@ -1144,6 +1199,7 @@ mod tests {
         LoadContext {
             route_dir: dir.to_path_buf(),
             object_roots: vec![dir.to_path_buf()],
+            ..Default::default()
         }
     }
 
@@ -1206,7 +1262,7 @@ mod tests {
     }
 
     #[test]
-    fn color_key_texture_is_cutout_and_deduplicated() {
+    fn color_key_texture_is_cutout_and_deduplicated() -> anyhow::Result<()> {
         let dir = match tempfile::tempdir() {
             Ok(dir) => dir,
             Err(error) => panic!("tempdir: {error}"),
@@ -1246,10 +1302,13 @@ mod tests {
         match &submesh.texture {
             TextureRef::Key(key) => {
                 assert_eq!(key.transparent, Some([0, 0, 0]));
-                assert_eq!(key.path, AssetKey::new(&bmp));
+                // Compare with the on-disk casing returned by the resolver.
+                assert_eq!(key.path, AssetKey::new(bmp.canonicalize()?));
+                assert_eq!(second.parts[0].submeshes[0].texture, submesh.texture);
             }
             other => panic!("unexpected texture binding: {other:?}"),
         }
+        Ok(())
     }
 
     fn write_bmp(dir: &std::path::Path) -> std::path::PathBuf {
@@ -1359,4 +1418,25 @@ mod tests {
         assert_eq!(material_diffuse(&material), [1.0; 4]);
         let _ = DMat4::IDENTITY;
     }
+}
+
+#[test]
+fn stream_terminal_events_include_failures_and_exclude_extra_states() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    std::fs::write(dir.path().join("good.csv"), "CreateMeshBuilder\n")?;
+    let keys = ["good.csv", "missing.b3d"].map(|name| AssetKey::new(dir.path().join(name)));
+    let stream =
+        AssetStream::spawn(keys.to_vec(), LoadContext::default()).map_err(anyhow::Error::msg)?;
+    let mut terminal = HashSet::new();
+    let mut failed = 0;
+    while let LoaderEvent::Asset(job) = stream
+        .recv_timeout(Duration::from_secs(10))
+        .ok_or_else(|| anyhow::anyhow!("stream timeout"))?
+    {
+        assert!(terminal.insert(job.key));
+        failed += usize::from(job.result.is_err());
+    }
+    assert_eq!(terminal, HashSet::from(keys));
+    assert_eq!(failed, 1);
+    Ok(())
 }

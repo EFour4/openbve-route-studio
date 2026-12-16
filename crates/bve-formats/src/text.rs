@@ -27,6 +27,20 @@ pub struct LoadedText {
     pub encoding: TextEncoding,
 }
 
+pub(crate) fn trim_reference(s: &str) -> &str {
+    s.trim_matches(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ';'))
+}
+
+fn reference_hits(path: &Path, text: &str) -> usize {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    text.lines()
+        .filter(|s| !s.is_ascii())
+        .flat_map(|s| s.split([',', '=', ';', '"']))
+        .map(|s| trim_reference(s.trim().strip_prefix("Load ").unwrap_or(s)))
+        .filter(|s| !s.is_ascii() && s.contains('.') && dir.join(s.replace('\\', "/")).is_file())
+        .count()
+}
+
 /// Reads a text asset, auto-detecting its encoding unless one is supplied.
 ///
 /// A leading BOM is stripped from `text`; `encoding` still records
@@ -51,10 +65,27 @@ pub fn read_text_file(path: &Path, explicit: Option<TextEncoding>) -> Result<Loa
             });
         }
     }
-    let decoded = match explicit {
+    let mut decoded = match explicit {
         Some(encoding) => decode_bytes_as(&bytes, encoding),
         None => decode_bytes_auto(&bytes),
     };
+    // Short filenames may decode cleanly as both Big5 and Shift-JIS.
+    // A matching sibling is stronger evidence than a statistical guess.
+    if explicit.is_none() && bytes.len() <= 65536 {
+        let other = match decoded.encoding {
+            TextEncoding::Big5 => Some(TextEncoding::ShiftJis),
+            TextEncoding::ShiftJis => Some(TextEncoding::Big5),
+            _ => None,
+        };
+        if let Some(enc) = other {
+            let alternative = decode_bytes_as(&bytes, enc);
+            if !alternative.had_errors
+                && reference_hits(path, &alternative.text) > reference_hits(path, &decoded.text)
+            {
+                decoded = alternative;
+            }
+        }
+    }
     if decoded.had_errors {
         return Err(FormatError::encoding(
             path,
@@ -213,4 +244,23 @@ mod tests {
         assert_eq!(decode_utf16_bom(&[0xFF, 0xFE, 0x00, 0xD8], true), None);
         assert_eq!(decode_utf16_bom(&[b'A', 0], true), None);
     }
+}
+
+#[test]
+fn short_cjk_mesh_uses_the_matching_sibling() -> std::result::Result<(), Box<dyn std::error::Error>>
+{
+    let dir = tempfile::tempdir()?;
+    for (filename, encoding) in [
+        ("沙田.png", TextEncoding::Big5),
+        ("新宿.png", TextEncoding::ShiftJis),
+    ] {
+        let mesh = dir.path().join("station.csv");
+        fs::write(dir.path().join(filename), [])?;
+        let text = format!("CreateMeshBuilder\nLoadTexture,\"{filename}\";\n");
+        write_text_file(&mesh, &text, encoding)?;
+        let read = read_text_file(&mesh, None)?;
+        assert_eq!(read.text, text);
+        assert_eq!(read.encoding, encoding);
+    }
+    Ok(())
 }

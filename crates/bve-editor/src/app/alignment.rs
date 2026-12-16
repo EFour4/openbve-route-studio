@@ -510,6 +510,8 @@ impl EditorApp {
                 self.apply(ops)
             } else if let Ok(scene) = RouteScene::build(&r.history.doc) {
                 p.values = initial;
+                self.renderer.invalidate_view();
+                self.studio.live.invalidate();
                 r.scene = scene;
                 r.scene.refresh_bounds(&r.library);
                 self.pick_stale = true;
@@ -603,6 +605,8 @@ impl EditorApp {
             ) {
                 self.last_error = Some(e.to_string())
             }
+            self.renderer.invalidate_view();
+            self.studio.live.invalidate();
             self.work.refresh_variants(r, &mut self.renderer);
             if let Some(index) = &mut self.pick_index {
                 index.refit(&r.scene, &r.library)

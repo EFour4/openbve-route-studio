@@ -406,6 +406,7 @@ impl EditorApp {
         self.work.colors = i == 2;
         self.work.palette = i == 5;
         self.studio.table.open = i == 3;
+        self.studio.table.floating = false;
         self.studio.objects.spline = i == 4;
         self.studio.objects.pick_end = false;
         self.studio.objects.ready = false;
@@ -435,7 +436,7 @@ impl EditorApp {
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.colored_label(egui::Color32::from_rgb(105, 198, 246), "openBVE   4.2");
+                        ui.colored_label(egui::Color32::from_rgb(105, 198, 246), "openBVE   4.2.1");
                         for (menu, items) in [
                             (
                                 t("File", "檔案"),
@@ -849,7 +850,6 @@ impl EditorApp {
     }
     pub(super) fn studio_windows(&mut self, ctx: &egui::Context) {
         self.preferences(ctx);
-        self.timetable(ctx);
         self.object_windows(ctx);
     }
     pub(super) fn apply(&mut self, ops: Vec<Patch>) {
@@ -914,7 +914,7 @@ pub(super) fn compass(p: &egui::Painter, r: egui::Rect, camera: CameraPose) {
 fn effective_ppp(native: f32, scale: f32) -> f32 {
     native * scale.clamp(0.75, 2.)
 }
-fn typography(ctx: &egui::Context, scale: f32) {
+pub(super) fn typography(ctx: &egui::Context, scale: f32) {
     let native = ctx.native_pixels_per_point().unwrap_or(1.);
     ctx.set_zoom_factor(effective_ppp(native, scale) / native);
     ctx.all_styles_mut(|s| {

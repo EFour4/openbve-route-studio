@@ -17,10 +17,15 @@ pub(super) struct Train {
 #[derive(Default)]
 pub(super) struct Table {
     pub open: bool,
+    pub floating: bool,
+    texture_index: u32,
+    thumbnails: BTreeMap<String, Option<egui::TextureHandle>>,
+    stop_fields: std::collections::HashMap<(CstNodeId, usize), String>,
     pub draft: Service,
     pub services: Vec<(Option<CstNodeId>, String, Service)>,
     editing: Option<CstNodeId>,
-    page: usize,
+    selected_service: Option<usize>,
+    pub(super) page: usize,
     directives: Vec<bve_core::traffic::Directive>,
     graph: Diagram,
     graph_cache: Vec<Vec<(Clock, TrackPos)>>,
@@ -82,6 +87,8 @@ fn travel(idx: &RouteIndex, a: f64, b: f64) -> f64 {
 impl Table {
     pub fn refresh(&mut self, d: &RouteDocument, files: &BTreeMap<String, String>) -> bool {
         self.message.clear();
+        self.stop_fields.clear();
+        self.thumbnails.clear();
         self.player.clear();
         self.fields.clear();
         self.mileage.clear();
@@ -146,13 +153,32 @@ impl Table {
                     }
                 }
                 "route.tfoxml" | "track.tfoxml" => {
-                    let path = d.asset_roots().route_dir().join(val.replace('\\', "/"));
+                    let name = val
+                        .trim_matches(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ';'))
+                        .replace('\\', "/");
+                    let source = d.file(cmd.origin.span.file).and_then(|f| f.path().parent());
                     let xml = files
                         .get(val)
+                        .or_else(|| files.get(&name))
                         .cloned()
-                        .or_else(|| std::fs::read_to_string(path).ok());
-                    if let Some(s) = xml.and_then(|xml| Service::parse(&xml).ok()) {
-                        self.services.push((Some(cmd.origin.node), val.clone(), s))
+                        .or_else(|| {
+                            source
+                                .into_iter()
+                                .chain([d.asset_roots().route_dir()])
+                                .find_map(|dir| {
+                                    let path =
+                                        bve_core::resolve_case_insensitive_path(&dir.join(&name))?;
+                                    bve_formats::read_text_file(&path, None)
+                                        .ok()
+                                        .map(|f| f.text)
+                                })
+                        });
+                    if let Some(services) = xml.and_then(|xml| Service::parse_all(&xml).ok()) {
+                        self.services.extend(
+                            services
+                                .into_iter()
+                                .map(|s| (Some(cmd.origin.node), val.clone(), s)),
+                        );
                     } else {
                         self.message = format!("XML ? {val}")
                     }
@@ -177,7 +203,62 @@ impl Table {
                 points
             })
             .collect();
+        self.editing = None;
+        self.selected_service = None;
+        self.draft = Service::default();
+        self.select_service(0, false);
         true
+    }
+
+    fn select_service(&mut self, i: usize, focus: bool) {
+        let Some((id, _, service)) = self.services.get(i) else {
+            return;
+        };
+        self.selected_service = Some(i);
+        self.editing = *id;
+        self.draft = service.clone();
+        if focus {
+            self.page = 2;
+            self.graph.selected = Some(2 + self.interval.len() + i);
+            self.graph.visible
+                [2 + usize::from(service.stops.first().is_some_and(|p| p.direction < 0))] = true;
+        }
+    }
+
+    fn select_graph_line(&mut self, id: usize) {
+        if let Some(i) = id.checked_sub(2 + self.interval.len()) {
+            self.select_service(i, true)
+        }
+    }
+
+    fn label(&self, i: usize, l: Locale) -> String {
+        let (_, _, s) = &self.services[i];
+        let stop = s.stops.first();
+        let rail = stop.map_or(0, |p| p.rail.0);
+        let dir = if stop.is_some_and(|w| w.direction < 0) {
+            tr(l, "Opposing", "逆行")
+        } else {
+            tr(l, "Following", "順行")
+        };
+        let end = if s.leave.0 > 0 {
+            s.start.shift(s.leave.0 as i64)
+        } else {
+            self.graph_cache[i].last().map_or(s.start, |p| p.0)
+        };
+        let hm = |v: Clock| format!("{:02}:{:02}", v.0 / 3600, v.0 % 3600 / 60);
+        let folder = s
+            .directory
+            .trim_end_matches(['/', '\\'])
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or("");
+        format!(
+            "#{} [{} {rail} · {dir}] {}–{} ({folder})",
+            i + 1,
+            tr(l, "Rail", "軌道"),
+            hm(s.start),
+            hm(end)
+        )
     }
     pub fn trains(&self, time: Seconds) -> Vec<Train> {
         let mut result = vec![];
@@ -227,7 +308,9 @@ impl Table {
             Color32::from_rgb(63, 219, 161),
             Color32::from_rgb(192, 138, 255),
         ];
+        let names: Vec<_> = (0..self.services.len()).map(|i| self.label(i, l)).collect();
         let d = &mut self.graph;
+        let mut picked = None;
         let extent = idx.extent().0.max(2000.);
         let mut lines = vec![
             (0, cats[0].to_owned(), &self.player, 0),
@@ -236,9 +319,11 @@ impl Table {
         for dt in &self.interval {
             lines.push((1, format!("{} −{dt} s", cats[1]), &self.player, *dt))
         }
-        for ((_, name, s), points) in self.services.iter().zip(&self.graph_cache) {
+        for ((_, _, s), (points, name)) in
+            self.services.iter().zip(self.graph_cache.iter().zip(names))
+        {
             let dir = usize::from(s.stops.first().is_some_and(|w| w.direction < 0));
-            lines.push((2 + dir, name.clone(), points, 0));
+            lines.push((2 + dir, name, points, 0));
         }
         if d.span[0] == 0. {
             let first = self.player.first().map_or(*time, |v| v.0 .0 as f64);
@@ -255,7 +340,7 @@ impl Table {
             }
             ui.separator();
             let all = t("All services", "全部班次");
-            egui::ComboBox::from_id_salt("service")
+            egui::ComboBox::from_id_salt("diagram-filter")
                 .width(170.)
                 .selected_text(
                     d.selected
@@ -274,6 +359,7 @@ impl Table {
                             .clicked()
                         {
                             d.visible[*cat] = true;
+                            picked = Some(i);
                         }
                     }
                 });
@@ -285,8 +371,10 @@ impl Table {
         if d.span[0] == 0. {
             return;
         }
+        let available = ui.available_height().max(1.);
+        let height = (available * d.fraction).clamp(105., (available - 170.).max(105.));
         let (rect, res) = ui.allocate_exact_size(
-            egui::vec2(ui.available_width().max(420.), d.height),
+            egui::vec2(ui.available_width().max(420.), height),
             egui::Sense::click_and_drag(),
         );
         let r = egui::Rect::from_min_max(
@@ -390,7 +478,7 @@ impl Table {
         p.text(
             egui::pos2(rect.left() + 12., r.bottom() + 5.),
             egui::Align2::LEFT_TOP,
-            "km   /   h:m",
+            "km / h:m",
             egui::FontId::monospace(13.),
             text,
         );
@@ -433,6 +521,7 @@ impl Table {
         }
         if res.clicked() && r.contains(pointer) {
             d.selected = best.1;
+            picked = best.1;
             if best.1.is_none() {
                 *time = (d.start[0] + anchor[0] * d.span[0]).max(0.)
             }
@@ -445,12 +534,17 @@ impl Table {
             bar.center().y,
             (3., text),
         );
-        d.height = (d.height + split.drag_delta().y).clamp(165., 455.);
+        if split.dragged() {
+            d.fraction = ((height + split.drag_delta().y) / available).clamp(0.15, 0.8);
+        }
         split.on_hover_cursor(egui::CursorIcon::ResizeVertical);
         ui.horizontal_wrapped(|ui|{
  ui.label(t("Ctrl + wheel zoom · Drag axes to scale · Middle / right drag pan · Click service to isolate","Ctrl + 滾輪縮放 · 拖曳座標軸調整比例 · 中鍵／右鍵拖移 · 點選班次聚焦"));
  if conflict{ui.colored_label(Color32::GOLD,t("Headway < 60 s","列車間距少於 60 秒"));}
  });
+        if let Some(id) = picked {
+            self.select_graph_line(id)
+        }
     }
 }
 struct Diagram {
@@ -459,17 +553,17 @@ struct Diagram {
     visible: [bool; 4],
     selected: Option<usize>,
     solo: bool,
-    height: f32,
+    fraction: f32,
 }
 impl Default for Diagram {
     fn default() -> Self {
         Self {
             span: [0.; 2],
             start: [0.; 2],
-            visible: [true, true, true, false],
+            visible: [true; 4],
             selected: None,
             solo: false,
-            height: 280.,
+            fraction: 0.39,
         }
     }
 }
@@ -506,6 +600,7 @@ fn diagram_limits_and_solo() {
     d.zoom(1, 0.01, 0., 42000.);
     assert_eq!(d.span, [300., 2000.]);
     assert_eq!(d.start[0], 1650.);
+    d.visible[3] = false;
     assert_eq!(d.alpha(3, 3), None);
     d.selected = Some(2);
     assert_eq!(d.alpha(1, 1), Some(0.15));
@@ -526,7 +621,7 @@ fn entry(ui: &mut egui::Ui, text: &mut String, width: f32) -> bool {
     .lost_focus()
 }
 impl EditorApp {
-    pub(super) fn timetable(&mut self, ctx: &egui::Context) {
+    pub(super) fn timetable(&mut self, parent: &mut egui::Ui) {
         let Some(r) = self.route.as_mut() else { return };
         let l = self.locale;
         let t = |a, b| tr(l, a, b);
@@ -540,545 +635,508 @@ impl EditorApp {
         let mut moved = None;
         let mut applied_xml = None;
         let mut open = true;
-        egui::Window::new(t("Timetable & Traffic", "時間表與 AI 列車"))
-            .open(&mut open)
-            .default_size([1060., 610.])
-            .default_pos([200., 88.])
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    for (i, name) in [
-                        t("Schedule", "行車時間表"),
-                        t("Preceding trains", "前車跟馳"),
-                        t("Track-following trains", "沿線 AI 列車"),
-                        t("Stop markers & textures", "停車標與時間表貼圖"),
-                    ]
-                    .into_iter()
-                    .enumerate()
+        let mut locate = None;
+        let floating = tab.floating;
+        let mut contents = |ui: &mut egui::Ui| {
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .button(if floating {
+                        t("Fill workspace", "填滿工作區")
+                    } else {
+                        t("Float window", "切換為浮動視窗")
+                    })
+                    .on_hover_text(t(
+                        "Switch between a dock and a floating editor",
+                        "在工作區與浮動視窗之間切換",
+                    ))
+                    .clicked()
+                {
+                    tab.floating = !floating;
+                }
+                ui.separator();
+                for (i, name) in [
+                    t("Schedule", "行車時間表"),
+                    t("Preceding trains", "前車跟馳"),
+                    t("Track-following trains", "沿線 AI 列車"),
+                    t("Stop markers & textures", "停車標與時間表貼圖"),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    ui.selectable_value(&mut tab.page, i, name);
+                }
+            });
+            tab.graph(ui, &mut self.studio.time, l, idx);
+            ui.separator();
+            if tab.page == 0 {
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(
+                        egui::DragValue::new(&mut tab.delta)
+                            .suffix(" s")
+                            .custom_formatter(|v, _| {
+                                format!(
+                                    "{}{}",
+                                    if v < 0. { "-" } else { "+" },
+                                    Clock(v.abs() as u32).display()
+                                )
+                            })
+                            .custom_parser(|v| {
+                                Clock::parse(v.trim_start_matches(['+', '-']))
+                                    .map(|c| c.0 as f64 * if v.starts_with('-') { -1. } else { 1. })
+                            }),
+                    );
+                    if ui.button(t("Shift timetable", "全線班次平移")).clicked() {
+                        ops = shift(idx, 0, tab.delta)
+                    }
+                    ui.checkbox(&mut tab.ripple, t("Ripple downstream", "後續車站連鎖順延"));
+                    if ui
+                        .button(t("Calculate from limits", "依限速推算行車時間"))
+                        .clicked()
                     {
-                        ui.selectable_value(&mut tab.page, i, name);
+                        let mut prev = None;
+                        for s in &idx.stations {
+                            if let Some((p, clock)) = prev {
+                                let arrival: Clock =
+                                    Clock(clock).shift(travel(idx, p, s.track_pos.0).ceil() as i64);
+                                let departure =
+                                    arrival.shift(s.stop_duration.map_or(20., |v| v.0) as i64);
+                                ops.push(Patch::Set(s.origin.node, 1, arrival.csv()));
+                                ops.push(Patch::Set(s.origin.node, 2, departure.csv()));
+                                prev = Some((s.track_pos.0, departure.0))
+                            } else {
+                                prev = Some((
+                                    s.track_pos.0,
+                                    token(&s.departure_time)
+                                        .or_else(|| token(&s.arrival_time))
+                                        .unwrap_or(Clock(self.studio.time as u32))
+                                        .0,
+                                ))
+                            }
+                        }
+                    }
+                    if ui.button(t("+ Station", "＋新增車站")).clicked() {
+                        ops.push(Patch::Insert(
+                            Some(TrackPos(self.track_pos)),
+                            format!(
+                                "Track.Sta {};{};{};0;L;0;0;;20;100",
+                                t("Station", "車站"),
+                                Clock(self.studio.time as u32).csv(),
+                                Clock(self.studio.time as u32).shift(20).csv()
+                            ),
+                        ))
                     }
                 });
-                tab.graph(ui, &mut self.studio.time, l, idx);
-                ui.separator();
-                if tab.page == 0 {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.add(
-                            egui::DragValue::new(&mut tab.delta)
-                                .suffix(" s")
-                                .custom_formatter(|v, _| {
-                                    format!(
-                                        "{}{}",
-                                        if v < 0. { "-" } else { "+" },
-                                        Clock(v.abs() as u32).display()
-                                    )
-                                })
-                                .custom_parser(|v| {
-                                    Clock::parse(v.trim_start_matches(['+', '-'])).map(|c| {
-                                        c.0 as f64 * if v.starts_with('-') { -1. } else { 1. }
-                                    })
-                                }),
-                        );
-                        if ui.button(t("Shift timetable", "全線班次平移")).clicked() {
-                            ops = shift(idx, 0, tab.delta)
-                        }
-                        ui.checkbox(&mut tab.ripple, t("Ripple downstream", "後續車站連鎖順延"));
-                        if ui
-                            .button(t("Calculate from limits", "依限速推算行車時間"))
-                            .clicked()
-                        {
-                            let mut prev = None;
-                            for s in &idx.stations {
-                                if let Some((p, clock)) = prev {
-                                    let arrival: Clock = Clock(clock)
-                                        .shift(travel(idx, p, s.track_pos.0).ceil() as i64);
-                                    let departure =
-                                        arrival.shift(s.stop_duration.map_or(20., |v| v.0) as i64);
-                                    ops.push(Patch::Set(s.origin.node, 1, arrival.csv()));
-                                    ops.push(Patch::Set(s.origin.node, 2, departure.csv()));
-                                    prev = Some((s.track_pos.0, departure.0))
-                                } else {
-                                    prev = Some((
-                                        s.track_pos.0,
-                                        token(&s.departure_time)
-                                            .or_else(|| token(&s.arrival_time))
-                                            .unwrap_or(Clock(self.studio.time as u32))
-                                            .0,
-                                    ))
+                egui::ScrollArea::both()
+                    .id_salt("schedule-scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.set_min_width(1470.);
+                        egui::Grid::new("schedule")
+                            .striped(true)
+                            .min_col_width(28.)
+                            .show(ui, |ui| {
+                                for label in [
+                                    "↗",
+                                    t("Name", "車站名稱"),
+                                    "km",
+                                    "Δ m",
+                                    t("Arrival", "到站"),
+                                    t("Departure", "開車"),
+                                    t("Dwell s", "停站秒數"),
+                                    t("Run", "行車"),
+                                    "km/h",
+                                    t("Doors", "車門"),
+                                    t("Red", "紅燈"),
+                                    "%",
+                                    t("Arrival sound", "到站音效"),
+                                    t("Departure sound", "開車音效"),
+                                    t("Pass alarm", "通過警報"),
+                                    t("System", "系統"),
+                                    t("Table", "時間表"),
+                                ] {
+                                    ui.strong(label);
                                 }
-                            }
-                        }
-                        if ui.button(t("+ Station", "＋新增車站")).clicked() {
-                            ops.push(Patch::Insert(
-                                Some(TrackPos(self.track_pos)),
-                                format!(
-                                    "Track.Sta {};{};{};0;L;0;0;;20;100",
-                                    t("Station", "車站"),
-                                    Clock(self.studio.time as u32).csv(),
-                                    Clock(self.studio.time as u32).shift(20).csv()
-                                ),
-                            ))
-                        }
-                    });
-                    egui::ScrollArea::both()
-                        .max_height((575. - tab.graph.height).max(120.))
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            ui.set_min_width(1470.);
-                            egui::Grid::new("schedule")
-                                .striped(true)
-                                .min_col_width(28.)
-                                .show(ui, |ui| {
-                                    for label in [
-                                        "↗",
-                                        t("Name", "車站名稱"),
-                                        "km",
-                                        "Δ m",
-                                        t("Arrival", "到站"),
-                                        t("Departure", "開車"),
-                                        t("Dwell s", "停站秒數"),
-                                        t("Run", "行車"),
-                                        "km/h",
-                                        t("Doors", "車門"),
-                                        t("Red", "紅燈"),
-                                        "%",
-                                        t("Arrival sound", "到站音效"),
-                                        t("Departure sound", "開車音效"),
-                                        t("Pass alarm", "通過警報"),
-                                        t("System", "系統"),
-                                        t("Table", "時間表"),
-                                    ] {
-                                        ui.strong(label);
+                                ui.end_row();
+                                for (i, s) in idx.stations.iter().enumerate() {
+                                    let n = s.origin.node;
+                                    let prev = i.checked_sub(1).and_then(|i| idx.stations.get(i));
+                                    let dist = prev.map_or(0., |p| s.track_pos.0 - p.track_pos.0);
+                                    let arrival = token(&s.arrival_time);
+                                    let departure = token(&s.departure_time);
+                                    let run = arrival
+                                        .zip(prev.and_then(|v| token(&v.departure_time)))
+                                        .map(|(a, b)| a.0 as i64 - b.0 as i64);
+                                    if ui
+                                        .button("↗")
+                                        .on_hover_text(t(
+                                            "Teleport & sync clock",
+                                            "跳轉並同步預覽時間",
+                                        ))
+                                        .clicked()
+                                    {
+                                        jump = Some((i, arrival.or(departure)))
                                     }
-                                    ui.end_row();
-                                    for (i, s) in idx.stations.iter().enumerate() {
-                                        let n = s.origin.node;
-                                        let prev =
-                                            i.checked_sub(1).and_then(|i| idx.stations.get(i));
-                                        let dist =
-                                            prev.map_or(0., |p| s.track_pos.0 - p.track_pos.0);
-                                        let arrival = token(&s.arrival_time);
-                                        let departure = token(&s.departure_time);
-                                        let run = arrival
-                                            .zip(prev.and_then(|v| token(&v.departure_time)))
-                                            .map(|(a, b)| a.0 as i64 - b.0 as i64);
-                                        if ui
-                                            .button("↗")
-                                            .on_hover_text(t(
-                                                "Teleport & sync clock",
-                                                "跳轉並同步預覽時間",
-                                            ))
-                                            .clicked()
-                                        {
-                                            jump = Some((i, arrival.or(departure)))
+                                    let row = &mut tab.fields[i];
+                                    let mut commit = None;
+                                    if entry(ui, &mut row[0], 92.) && row[0] != s.name {
+                                        commit = Some(0)
+                                    }
+                                    let resp = ui.add(
+                                        egui::DragValue::new(&mut tab.mileage[i])
+                                            .speed(0.001)
+                                            .fixed_decimals(3),
+                                    );
+                                    if (resp.drag_stopped() || resp.lost_focus())
+                                        && (tab.mileage[i] * 1000. - s.track_pos.0).abs() > 1e-6
+                                    {
+                                        moved = Some((n, TrackPos(tab.mileage[i] * 1000.)))
+                                    }
+                                    ui.label(format!("{dist:.0}"));
+                                    for j in [1, 2, 8] {
+                                        if entry(ui, &mut row[j], if j == 8 { 44. } else { 78. }) {
+                                            commit = Some(j)
                                         }
-                                        let row = &mut tab.fields[i];
-                                        let mut commit = None;
-                                        if entry(ui, &mut row[0], 92.) && row[0] != s.name {
-                                            commit = Some(0)
-                                        }
-                                        let resp = ui.add(
-                                            egui::DragValue::new(&mut tab.mileage[i])
-                                                .speed(0.001)
-                                                .fixed_decimals(3),
-                                        );
-                                        if (resp.drag_stopped() || resp.lost_focus())
-                                            && (tab.mileage[i] * 1000. - s.track_pos.0).abs() > 1e-6
-                                        {
-                                            moved = Some((n, TrackPos(tab.mileage[i] * 1000.)))
-                                        }
-                                        ui.label(format!("{dist:.0}"));
-                                        for j in [1, 2, 8] {
-                                            if entry(
-                                                ui,
-                                                &mut row[j],
-                                                if j == 8 { 44. } else { 78. },
-                                            ) {
-                                                commit = Some(j)
-                                            }
-                                        }
-                                        if let Some(v) = run {
-                                            let valid = v > 0
-                                                && prev.is_some_and(|p| {
-                                                    v as f64
-                                                        >= travel(idx, p.track_pos.0, s.track_pos.0)
-                                                })
-                                                && departure
-                                                    .is_none_or(|d| arrival.is_none_or(|a| a <= d));
-                                            let color = if valid {
-                                                Color32::LIGHT_GREEN
-                                            } else {
-                                                Color32::LIGHT_RED
-                                            };
-                                            ui.colored_label(
-                                                color,
-                                                format!("{}:{:02}", v / 60, v.abs() % 60),
-                                            );
-                                            ui.colored_label(
-                                                color,
-                                                format!("{:.1}", dist * 3.6 / v.max(1) as f64),
-                                            );
+                                    }
+                                    if let Some(v) = run {
+                                        let valid = v > 0
+                                            && prev.is_some_and(|p| {
+                                                v as f64
+                                                    >= travel(idx, p.track_pos.0, s.track_pos.0)
+                                            })
+                                            && departure
+                                                .is_none_or(|d| arrival.is_none_or(|a| a <= d));
+                                        let color = if valid {
+                                            Color32::LIGHT_GREEN
                                         } else {
-                                            ui.label("—");
-                                            ui.label("—");
-                                        }
-                                        let sides = [
-                                            ("L", t("Left", "左門")),
-                                            ("R", t("Right", "右門")),
-                                            ("B", t("Both", "雙側")),
-                                            ("N", t("Pass", "通過")),
-                                        ];
-                                        let side = match row[4].as_str() {
-                                            "L" | "-1" => 0,
-                                            "R" | "1" => 1,
-                                            "B" => 2,
-                                            _ => 3,
+                                            Color32::LIGHT_RED
                                         };
-                                        egui::ComboBox::from_id_salt(("doors", i))
-                                            .width(59.)
-                                            .selected_text(sides[side].1)
-                                            .show_ui(ui, |ui| {
-                                                for (v, label) in sides {
-                                                    if ui
-                                                        .selectable_value(
-                                                            &mut row[4],
-                                                            v.into(),
-                                                            label,
-                                                        )
-                                                        .changed()
-                                                    {
-                                                        commit = Some(4)
-                                                    }
-                                                }
-                                            });
-                                        let mut red = s.forced_red_signal;
-                                        if ui.checkbox(&mut red, "").changed() {
-                                            row[5] = u8::from(red).to_string();
-                                            commit = Some(5)
-                                        }
-                                        for j in [9, 7, 10, 3, 6, 11] {
-                                            if entry(
-                                                ui,
-                                                &mut row[j],
-                                                if j == 7 || j == 10 { 130. } else { 46. },
-                                            ) {
-                                                commit = Some(j)
-                                            }
-                                        }
-                                        if let Some(j) = commit {
-                                            let mut value = row[j].clone();
-                                            let mut delta = 0;
-                                            if j == 1 || j == 2 {
-                                                if let Some(c) = Clock::parse(&value) {
-                                                    if Some(c)
-                                                        == (if j == 1 {
-                                                            arrival
-                                                        } else {
-                                                            departure
-                                                        })
-                                                    {
-                                                        ui.end_row();
-                                                        continue;
-                                                    }
-                                                    delta = c.0 as i64
-                                                        - if j == 1 { arrival } else { departure }
-                                                            .unwrap_or(c)
-                                                            .0
-                                                            as i64;
-                                                    value = time_arg(
-                                                        if j == 1 {
-                                                            &s.arrival_time
-                                                        } else {
-                                                            &s.departure_time
-                                                        },
-                                                        c,
-                                                    )
-                                                } else {
-                                                    tab.message =
-                                                        t("Invalid time", "時間格式無效").into();
-                                                    ui.end_row();
-                                                    continue;
-                                                }
-                                            }
-                                            if j == 8 {
-                                                let Some(seconds) = value
-                                                    .parse::<f64>()
-                                                    .ok()
-                                                    .filter(|s| s.is_finite() && *s >= 0.)
-                                                else {
-                                                    tab.message =
-                                                        t("Invalid dwell", "停站時間無效").into();
-                                                    ui.end_row();
-                                                    continue;
-                                                };
-                                                delta = (seconds
-                                                    - s.stop_duration.map_or(0., |v| v.0))
-                                                .round()
-                                                    as i64
-                                            }
-                                            ops.push(Patch::Set(n, j, value));
-                                            if tab.ripple && delta != 0 {
-                                                if j != 2 {
-                                                    if let Some(d) = departure {
-                                                        ops.push(Patch::Set(
-                                                            n,
-                                                            2,
-                                                            time_arg(
-                                                                &s.departure_time,
-                                                                d.shift(delta),
-                                                            ),
-                                                        ))
-                                                    }
-                                                }
-                                                ops.extend(shift(idx, i + 1, delta));
-                                            }
-                                        }
-                                        if ui.button("×").clicked() {
-                                            ops.push(Patch::Delete(n))
-                                        }
-                                        ui.end_row()
-                                    }
-                                });
-                        });
-                } else if tab.page == 1 {
-                    ui.horizontal(|ui| {
-                        ui.label(t("Headway", "前車時差"));
-                        ui.add(egui::DragValue::new(&mut tab.headway).suffix(" s"));
-                        if ui
-                            .button(t("Generate from player", "按玩家時間表產生前車"))
-                            .clicked()
-                        {
-                            for d in &idx.traffic {
-                                if d.name == "track.pretrain" {
-                                    ops.push(Patch::Delete(d.origin.node))
-                                }
-                            }
-                            for s in &idx.stations {
-                                if let Some(c) =
-                                    token(&s.arrival_time).or_else(|| token(&s.departure_time))
-                                {
-                                    ops.push(Patch::Insert(
-                                        Some(s.track_pos),
-                                        format!("Track.PreTrain {}", c.shift(tab.headway).csv()),
-                                    ))
-                                }
-                            }
-                        }
-                        if ui.button(t("+ Waypoint", "＋行車點")).clicked() {
-                            ops.push(Patch::Insert(
-                                Some(TrackPos(self.track_pos)),
-                                format!("Track.PreTrain {}", Clock(self.studio.time as u32).csv()),
-                            ))
-                        }
-                    });
-                }
-                if tab.page == 1 || tab.page == 3 {
-                    if tab.page == 3 {
-                        ui.horizontal(|ui| {
-                            for name in ["Train.Timetable(0).Day", "Train.Timetable(0).Night"] {
-                                if ui.button(format!("+ {name}")).clicked() {
-                                    ops.push(Patch::Insert(None, format!("{name} timetable.png")))
-                                }
-                            }
-                        });
-                    } else {
-                        ui.horizontal(|ui| {
-                            for name in ["Train.Folder", "Train.Interval"] {
-                                if !idx.traffic.iter().any(|d| d.name == name.to_lowercase())
-                                    && ui.button(format!("+ {name}")).clicked()
-                                {
-                                    ops.push(Patch::Insert(
-                                        None,
-                                        format!(
-                                            "{name} {}",
-                                            if name == "Train.Interval" {
-                                                "120"
-                                            } else {
-                                                "Train"
-                                            }
-                                        ),
-                                    ))
-                                }
-                            }
-                        });
-                    }
-                    egui::ScrollArea::vertical()
-                        .max_height((535. - tab.graph.height).max(120.))
-                        .show(ui, |ui| {
-                            for d in &idx.traffic {
-                                if d.name.ends_with("tfoxml")
-                                    || d.name.contains("timetable") != (tab.page == 3)
-                                {
-                                    continue;
-                                }
-                                ui.horizontal(|ui| {
-                                    ui.label(&d.name);
-                                    if d.name == "track.pretrain" {
-                                        let x = tab
-                                            .pre_mileage
-                                            .entry(d.origin.node)
-                                            .or_insert(d.position.0);
-                                        let mileage = ui.add(
-                                            egui::DragValue::new(&mut *x).speed(1.).suffix(" m"),
+                                        ui.colored_label(
+                                            color,
+                                            format!("{}:{:02}", v / 60, v.abs() % 60),
                                         );
-                                        if (mileage.drag_stopped() || mileage.lost_focus())
-                                            && *x != d.position.0
-                                        {
-                                            ops.push(Patch::Delete(d.origin.node));
-                                            ops.push(Patch::Insert(
-                                                Some(TrackPos(*x)),
-                                                format!("Track.PreTrain {}", d.values.join(";")),
-                                            ))
+                                        ui.colored_label(
+                                            color,
+                                            format!("{:.1}", dist * 3.6 / v.max(1) as f64),
+                                        );
+                                    } else {
+                                        ui.label("—");
+                                        ui.label("—");
+                                    }
+                                    let sides = [
+                                        ("L", t("Left", "左門")),
+                                        ("R", t("Right", "右門")),
+                                        ("B", t("Both", "雙側")),
+                                        ("N", t("Pass", "通過")),
+                                    ];
+                                    let side = match row[4].as_str() {
+                                        "L" | "-1" => 0,
+                                        "R" | "1" => 1,
+                                        "B" => 2,
+                                        _ => 3,
+                                    };
+                                    egui::ComboBox::from_id_salt(("doors", i))
+                                        .width(59.)
+                                        .selected_text(sides[side].1)
+                                        .show_ui(ui, |ui| {
+                                            for (v, label) in sides {
+                                                if ui
+                                                    .selectable_value(&mut row[4], v.into(), label)
+                                                    .changed()
+                                                {
+                                                    commit = Some(4)
+                                                }
+                                            }
+                                        });
+                                    let mut red = s.forced_red_signal;
+                                    if ui.checkbox(&mut red, "").changed() {
+                                        row[5] = u8::from(red).to_string();
+                                        commit = Some(5)
+                                    }
+                                    for j in [9, 7, 10, 3, 6, 11] {
+                                        if entry(
+                                            ui,
+                                            &mut row[j],
+                                            if j == 7 || j == 10 { 130. } else { 46. },
+                                        ) {
+                                            commit = Some(j)
                                         }
                                     }
-                                    for (j, val) in d.values.iter().enumerate() {
-                                        if let Some(value) = buffer(ui, (d.origin.node, j), val) {
-                                            if d.name == "track.pretrain" {
-                                                if let Some(clock) = Clock::parse(&value) {
-                                                    ops.push(Patch::Set(
-                                                        d.origin.node,
-                                                        j,
-                                                        clock.csv(),
-                                                    ));
-                                                } else {
-                                                    tab.message =
-                                                        t("Invalid time", "時間格式無效").into();
+                                    if let Some(j) = commit {
+                                        let mut value = row[j].clone();
+                                        let mut delta = 0;
+                                        if j == 1 || j == 2 {
+                                            if let Some(c) = Clock::parse(&value) {
+                                                if Some(c)
+                                                    == (if j == 1 { arrival } else { departure })
+                                                {
+                                                    ui.end_row();
+                                                    continue;
                                                 }
+                                                delta = c.0 as i64
+                                                    - if j == 1 { arrival } else { departure }
+                                                        .unwrap_or(c)
+                                                        .0
+                                                        as i64;
+                                                value = time_arg(
+                                                    if j == 1 {
+                                                        &s.arrival_time
+                                                    } else {
+                                                        &s.departure_time
+                                                    },
+                                                    c,
+                                                )
                                             } else {
-                                                ops.push(Patch::Set(d.origin.node, j, value))
+                                                tab.message =
+                                                    t("Invalid time", "時間格式無效").into();
+                                                ui.end_row();
+                                                continue;
                                             }
+                                        }
+                                        if j == 8 {
+                                            let Some(seconds) = value
+                                                .parse::<f64>()
+                                                .ok()
+                                                .filter(|s| s.is_finite() && *s >= 0.)
+                                            else {
+                                                tab.message =
+                                                    t("Invalid dwell", "停站時間無效").into();
+                                                ui.end_row();
+                                                continue;
+                                            };
+                                            delta = (seconds - s.stop_duration.map_or(0., |v| v.0))
+                                                .round()
+                                                as i64
+                                        }
+                                        ops.push(Patch::Set(n, j, value));
+                                        if tab.ripple && delta != 0 {
+                                            if j != 2 {
+                                                if let Some(d) = departure {
+                                                    ops.push(Patch::Set(
+                                                        n,
+                                                        2,
+                                                        time_arg(&s.departure_time, d.shift(delta)),
+                                                    ))
+                                                }
+                                            }
+                                            ops.extend(shift(idx, i + 1, delta));
                                         }
                                     }
                                     if ui.button("×").clicked() {
-                                        ops.push(Patch::Delete(d.origin.node))
+                                        ops.push(Patch::Delete(n))
                                     }
-                                });
-                            }
-                            if tab.page == 3 {
-                                for stop in &idx.stops {
-                                    ui.horizontal(|ui| {
-                                        let label = idx
-                                            .stations
-                                            .iter()
-                                            .rev()
-                                            .find(|s| s.track_pos <= stop.track_pos)
-                                            .map_or("—", |s| s.name.as_str());
-                                        ui.label(format!("{label} • {:.1} m", stop.track_pos.0));
-                                        for (j, val) in [
-                                            stop.direction.to_string(),
-                                            stop.backward_tolerance.0.to_string(),
-                                            stop.forward_tolerance.0.to_string(),
-                                            stop.cars.to_string(),
-                                        ]
-                                        .iter()
-                                        .enumerate()
-                                        {
-                                            if let Some(value) =
-                                                buffer(ui, (stop.origin.node, j), val)
-                                            {
-                                                ops.push(Patch::Set(stop.origin.node, j, value))
-                                            }
-                                        }
-                                        if ui.button("×").clicked() {
-                                            ops.push(Patch::Delete(stop.origin.node))
-                                        }
-                                    });
+                                    ui.end_row()
                                 }
-                                if ui.button("+ Track.Stop").clicked() {
-                                    ops.push(Patch::Insert(
-                                        Some(TrackPos(self.track_pos)),
-                                        "Track.Stop 0;5;5;0".into(),
-                                    ))
+                            });
+                    });
+            } else if tab.page == 1 {
+                ui.horizontal(|ui| {
+                    ui.label(t("Headway", "前車時差"));
+                    ui.add(egui::DragValue::new(&mut tab.headway).suffix(" s"));
+                    if ui
+                        .button(t("Generate from player", "按玩家時間表產生前車"))
+                        .clicked()
+                    {
+                        for d in &idx.traffic {
+                            if d.name == "track.pretrain" {
+                                ops.push(Patch::Delete(d.origin.node))
+                            }
+                        }
+                        for s in &idx.stations {
+                            if let Some(c) =
+                                token(&s.arrival_time).or_else(|| token(&s.departure_time))
+                            {
+                                ops.push(Patch::Insert(
+                                    Some(s.track_pos),
+                                    format!("Track.PreTrain {}", c.shift(tab.headway).csv()),
+                                ))
+                            }
+                        }
+                    }
+                    if ui.button(t("+ Waypoint", "＋行車點")).clicked() {
+                        ops.push(Patch::Insert(
+                            Some(TrackPos(self.track_pos)),
+                            format!("Track.PreTrain {}", Clock(self.studio.time as u32).csv()),
+                        ))
+                    }
+                });
+            }
+            if tab.page == 3 {
+                locate = tab.stop_page(ui, l, &r.history.doc, TrackPos(self.track_pos), &mut ops);
+            }
+            if tab.page == 1 {
+                {
+                    ui.horizontal(|ui| {
+                        for name in ["Train.Folder", "Train.Interval"] {
+                            if !idx.traffic.iter().any(|d| d.name == name.to_lowercase())
+                                && ui.button(format!("+ {name}")).clicked()
+                            {
+                                ops.push(Patch::Insert(
+                                    None,
+                                    format!(
+                                        "{name} {}",
+                                        if name == "Train.Interval" {
+                                            "120"
+                                        } else {
+                                            "Train"
+                                        }
+                                    ),
+                                ))
+                            }
+                        }
+                    });
+                }
+                egui::ScrollArea::both()
+                    .auto_shrink([false, false])
+                    .id_salt("pre-scroll")
+                    .show(ui, |ui| {
+                        for d in &idx.traffic {
+                            if d.name.ends_with("tfoxml")
+                                || d.name.contains("timetable") != (tab.page == 3)
+                            {
+                                continue;
+                            }
+                            ui.horizontal(|ui| {
+                                ui.label(&d.name);
+                                if d.name == "track.pretrain" {
+                                    let x = tab
+                                        .pre_mileage
+                                        .entry(d.origin.node)
+                                        .or_insert(d.position.0);
+                                    let mileage = ui
+                                        .add(egui::DragValue::new(&mut *x).speed(1.).suffix(" m"));
+                                    if (mileage.drag_stopped() || mileage.lost_focus())
+                                        && *x != d.position.0
+                                    {
+                                        ops.push(Patch::Delete(d.origin.node));
+                                        ops.push(Patch::Insert(
+                                            Some(TrackPos(*x)),
+                                            format!("Track.PreTrain {}", d.values.join(";")),
+                                        ))
+                                    }
+                                }
+                                for (j, val) in d.values.iter().enumerate() {
+                                    if let Some(value) = buffer(ui, (d.origin.node, j), val) {
+                                        if d.name == "track.pretrain" {
+                                            if let Some(clock) = Clock::parse(&value) {
+                                                ops.push(Patch::Set(d.origin.node, j, clock.csv()));
+                                            } else {
+                                                tab.message =
+                                                    t("Invalid time", "時間格式無效").into();
+                                            }
+                                        } else {
+                                            ops.push(Patch::Set(d.origin.node, j, value))
+                                        }
+                                    }
+                                }
+                                if ui.button("×").clicked() {
+                                    ops.push(Patch::Delete(d.origin.node))
+                                }
+                            });
+                        }
+                    });
+            }
+            if tab.page == 2 {
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button(t("New", "新增")).clicked() {
+                        tab.selected_service = None;
+                        tab.draft = Service::default();
+                        tab.draft.start = Clock(self.studio.time as u32);
+                        tab.editing = None
+                    }
+                    if ui.button(t("Duplicate", "複製")).clicked() {
+                        tab.selected_service = None;
+                        tab.draft.detach();
+                        tab.editing = None
+                    }
+                    if ui.button(t("Open XML…", "開啟 XML…")).clicked() {
+                        if let Some(path) = rfd::FileDialog::new()
+                            .add_filter("TFO", &["xml"])
+                            .pick_file()
+                        {
+                            match std::fs::read_to_string(path)
+                                .map_err(|e| e.to_string())
+                                .and_then(|s| Service::parse(&s))
+                            {
+                                Ok(s) => {
+                                    tab.selected_service = None;
+                                    tab.draft = s;
+                                    tab.editing = None
+                                }
+                                Err(e) => tab.message = e,
+                            }
+                        }
+                    }
+                    ui.strong(format!(
+                        "{} ({})",
+                        t("Services", "班次"),
+                        tab.services.len()
+                    ));
+                    let selected = tab
+                        .selected_service
+                        .map(|i| tab.label(i, l))
+                        .unwrap_or_else(|| t("New service", "新增班次").into());
+                    egui::ComboBox::from_id_salt("tfo-editor-service")
+                        .selected_text(selected)
+                        .width(400.)
+                        .height(320.)
+                        .show_ui(ui, |ui| {
+                            for i in 0..tab.services.len() {
+                                if ui
+                                    .selectable_label(
+                                        tab.selected_service == Some(i),
+                                        tab.label(i, l),
+                                    )
+                                    .on_hover_text(&tab.services[i].1)
+                                    .clicked()
+                                {
+                                    tab.select_service(i, true);
                                 }
                             }
                         });
-                }
-                if tab.page == 2 {
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.button(t("New", "新增")).clicked() {
-                            tab.draft = Service::default();
-                            tab.draft.start = Clock(self.studio.time as u32);
-                            tab.editing = None
-                        }
-                        if ui.button(t("Duplicate", "複製")).clicked() {
-                            tab.editing = None
-                        }
-                        if ui.button(t("Open XML…", "開啟 XML…")).clicked() {
-                            if let Some(path) = rfd::FileDialog::new()
-                                .add_filter("TFO", &["xml"])
-                                .pick_file()
-                            {
-                                match std::fs::read_to_string(path)
-                                    .map_err(|e| e.to_string())
-                                    .and_then(|s| Service::parse(&s))
-                                {
-                                    Ok(s) => {
-                                        tab.draft = s;
-                                        tab.editing = None
-                                    }
-                                    Err(e) => tab.message = e,
-                                }
-                            }
-                        }
-                        let selected = tab
-                            .services
+                });
+                let draft = &mut tab.draft;
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(t("Appearance", "出現時間"));
+                    clock(ui, &mut draft.start);
+                    ui.label(t("Duration", "顯示時長"));
+                    clock(ui, &mut draft.leave);
+                    ui.checkbox(&mut draft.reversed, t("Reverse consist", "反向編組"));
+                    ui.label(t("Train folder", "列車資料夾"));
+                    ui.text_edit_singleline(&mut draft.directory);
+                    if ui.button(t("Discover trains", "搜尋列車")).clicked() {
+                        tab.dirs = r
+                            .history
+                            .doc
+                            .asset_roots()
+                            .train_roots()
                             .iter()
-                            .find(|v| v.0 == tab.editing)
-                            .map_or(t("Services", "班次"), |s| s.1.as_str());
-                        egui::ComboBox::from_id_salt("service")
-                            .selected_text(selected)
-                            .width(340.)
-                            .show_ui(ui, |ui| {
-                                for (i, (id, name, s)) in tab.services.iter().enumerate() {
-                                    let service_id = 2 + tab.interval.len() + i;
-                                    if ui.selectable_label(tab.editing == *id, name).clicked() {
-                                        tab.graph.selected = Some(service_id);
-                                        tab.graph.visible[2 + usize::from(
-                                            s.stops.first().is_some_and(|v| v.direction < 0),
-                                        )] = true;
-                                        tab.editing = *id;
-                                        tab.draft = s.clone();
-                                    }
-                                }
-                            });
-                    });
-                    let draft = &mut tab.draft;
-                    ui.horizontal(|ui| {
-                        ui.label(t("Appearance", "出現時間"));
-                        clock(ui, &mut draft.start);
-                        ui.label(t("Duration", "顯示時長"));
-                        clock(ui, &mut draft.leave);
-                        ui.checkbox(&mut draft.reversed, t("Reverse consist", "反向編組"));
-                        ui.text_edit_singleline(&mut draft.directory);
-                        if ui.button(t("Discover trains", "搜尋列車")).clicked() {
-                            tab.dirs = r
-                                .history
-                                .doc
-                                .asset_roots()
-                                .train_roots()
-                                .iter()
-                                .filter_map(|p| p.read_dir().ok())
-                                .flatten()
-                                .flatten()
-                                .filter(|e| e.path().is_dir())
-                                .map(|e| e.file_name().to_string_lossy().into_owned())
-                                .collect()
-                        }
-                        egui::ComboBox::from_id_salt("trains")
-                            .selected_text(t("Consist", "列車編組"))
-                            .show_ui(ui, |ui| {
-                                for dir in &tab.dirs {
-                                    ui.selectable_value(&mut draft.directory, dir.clone(), dir);
-                                }
-                            });
-                    });
-                    egui::ScrollArea::both().max_height(250.).show(ui, |ui| {
+                            .filter_map(|p| p.read_dir().ok())
+                            .flatten()
+                            .flatten()
+                            .filter(|e| e.path().is_dir())
+                            .map(|e| e.file_name().to_string_lossy().into_owned())
+                            .collect()
+                    }
+                    egui::ComboBox::from_id_salt("trains")
+                        .selected_text(t("Consist", "列車編組"))
+                        .show_ui(ui, |ui| {
+                            for dir in &tab.dirs {
+                                ui.selectable_value(&mut draft.directory, dir.clone(), dir);
+                            }
+                        });
+                });
+                egui::ScrollArea::both()
+                    .auto_shrink([false, false])
+                    .id_salt("tfo-points")
+                    .max_height((ui.available_height() - 42.).max(70.))
+                    .show(ui, |ui| {
                         egui::Grid::new("points").striped(true).show(ui, |ui| {
                             for name in [
-                                "m",
+                                t("Position (m)", "里程 (m)"),
                                 t("Rail", "軌道"),
                                 t("Dwell", "停站時間"),
                                 t("Doors", "車門"),
-                                "±",
+                                t("Direction", "方向"),
                                 "km/h",
                                 t("Accel.", "加速"),
                                 t("Brake", "減速"),
@@ -1110,64 +1168,101 @@ impl EditorApp {
                             }
                         });
                     });
-                    ui.horizontal(|ui| {
-                        if ui.button(t("+ Waypoint", "＋行車點")).clicked() {
-                            draft.stops.push(Waypoint {
-                                pos: TrackPos(self.track_pos),
-                                rail: RailIndex(self.track_rail),
-                                ..Default::default()
-                            })
-                        }
-                        ui.toggle_value(
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button(t("+ Waypoint", "＋行車點")).clicked() {
+                        draft.stops.push(Waypoint {
+                            pos: TrackPos(self.track_pos),
+                            rail: RailIndex(self.track_rail),
+                            ..Default::default()
+                        })
+                    }
+                    if ui
+                        .toggle_value(
                             &mut self.studio.pick_stop,
                             t("Pick rail in viewport", "於視口選取軌道"),
-                        );
-                        if ui
-                            .add_enabled(
-                                draft.stops.len() >= 2 && !draft.directory.is_empty(),
-                                egui::Button::new(t(
-                                    "Apply XML & reference",
-                                    "套用 XML 及路線引用",
-                                )),
-                            )
-                            .clicked()
-                        {
-                            let mut i = 1;
-                            let name = loop {
-                                let name = format!("traffic-{i}.xml");
-                                if !r.history.companions.contains_key(&name)
-                                    && !r.history.doc.asset_roots().route_dir().join(&name).exists()
-                                {
-                                    break name;
-                                }
-                                i += 1
-                            };
-                            let xml = draft.xml();
-                            if Service::parse(&xml).is_err() {
-                                tab.message = t("Invalid XML", "XML 格式無效").into();
-                                return;
+                        )
+                        .changed()
+                        && self.studio.pick_stop
+                    {
+                        tab.floating = true;
+                    }
+                    if ui
+                        .add_enabled(
+                            !draft.stops.is_empty() && !draft.directory.is_empty(),
+                            egui::Button::new(t("Apply XML & reference", "套用 XML 及路線引用")),
+                        )
+                        .clicked()
+                    {
+                        let mut i = 1;
+                        let name = loop {
+                            let name = format!("traffic-{i}.xml");
+                            if !r.history.companions.contains_key(&name)
+                                && !r.history.doc.asset_roots().route_dir().join(&name).exists()
+                            {
+                                break name;
                             }
-                            applied_xml = Some(name.clone());
-                            r.history.companions.insert(name.clone(), xml);
-                            ops.push(if let Some(id) = tab.editing {
-                                Patch::Set(id, 0, name)
-                            } else {
-                                Patch::Insert(None, format!("Route.TfoXML {name}"))
-                            });
+                            i += 1
+                        };
+                        let xml = draft.xml();
+                        if Service::parse(&xml).is_err() {
+                            tab.message = t("Invalid XML", "XML 格式無效").into();
+                            return;
                         }
-                        if let Some(n) = tab.editing {
-                            if ui.button(t("Remove reference", "刪除引用")).clicked() {
-                                ops.push(Patch::Delete(n));
-                                tab.editing = None
-                            }
+                        let ordinal = tab.selected_service.map_or(0, |i| {
+                            tab.services[..i]
+                                .iter()
+                                .filter(|v| v.0 == tab.editing)
+                                .count()
+                        });
+                        applied_xml = Some((name.clone(), ordinal));
+                        r.history.companions.insert(name.clone(), xml);
+                        ops.push(if let Some(id) = tab.editing {
+                            Patch::Set(id, 0, name)
+                        } else {
+                            Patch::Insert(None, format!("Route.TfoXML {name}"))
+                        });
+                    }
+                    if let Some(n) = tab.editing {
+                        if ui.button(t("Remove reference", "刪除引用")).clicked() {
+                            ops.push(Patch::Delete(n));
+                            tab.editing = None
                         }
-                    });
-                }
-                if !tab.message.is_empty() {
-                    ui.colored_label(Color32::GOLD, &tab.message);
-                }
-            });
+                    }
+                });
+            }
+            if !tab.message.is_empty() {
+                ui.colored_label(Color32::GOLD, &tab.message);
+            }
+        };
+        if floating {
+            egui::Window::new(t("Timetable & Traffic", "時間表與 AI 列車"))
+                .id("traffic-window".into())
+                .open(&mut open)
+                .resizable(true)
+                .default_size([1200., 780.])
+                .min_size([640., 400.])
+                .show(parent.ctx(), contents);
+        } else {
+            contents(parent);
+        }
         tab.open = open;
+        if locate.is_some() || jump.is_some() {
+            tab.floating = true
+        }
+        if let Some(pos) = locate {
+            self.mode = CameraMode::TrackFollow;
+            self.track_rail = 0;
+            self.track_pos = pos.0;
+            self.reference_track_pos = pos.0;
+            self.selected_jump = None;
+            self.selected = r
+                .scene
+                .entities
+                .iter()
+                .find(|e| e.kind == EntityKind::Stop && e.track_pos == pos.0)
+                .map(|e| e.id);
+            self.select_entity();
+        }
         if let Some((i, time)) = jump {
             self.jump_to_station(i);
             if let Some(time) = time {
@@ -1191,11 +1286,16 @@ impl EditorApp {
             }
         }
         self.apply(ops);
-        if let Some(name) = applied_xml {
+        if let Some((name, ordinal)) = applied_xml {
             let tab = &mut self.studio.table;
-            if let Some((id, _, service)) = tab.services.iter().find(|s| s.1 == name) {
-                tab.editing = *id;
-                tab.draft = service.clone();
+            if let Some((i, _)) = tab
+                .services
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.1 == name)
+                .nth(ordinal)
+            {
+                tab.select_service(i, true);
             }
         }
     }
@@ -1289,4 +1389,358 @@ mod tests {
         );
         Ok(())
     }
+}
+
+#[test]
+fn included_services_select_and_patch_one_sibling() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cfg = dir.path().join("Config");
+    std::fs::create_dir(&cfg)?;
+    let node="<TrackFollowingObject><Train><Directory>EMU</Directory></Train><Stops><Stop><Rail>3</Rail><Direction>-1</Direction><StopPosition>42</StopPosition></Stop></Stops></TrackFollowingObject>";
+    let xml = format!(
+        "<openBVE>{node}<!--retain-->{}</openBVE>",
+        node.replace("EMU", "B")
+    );
+    std::fs::write(cfg.join("both.xml"), &xml)?;
+    std::fs::write(cfg.join("list.csv"), "Route.TfoXML both.xml")?;
+    let mut d = RouteDocument::from_text(
+        dir.path().join("main.csv"),
+        "$Include(Config/list.csv)\n$Include(extra.xml)\nWith Track\n0,.Pitch 0\n100,.Pitch 0",
+    )?;
+    let files = BTreeMap::from([(
+        "extra.xml".to_string(),
+        format!("<openBVE>{node}</openBVE>"),
+    )]);
+    let mut tab = Table::default();
+    tab.refresh(&d, &files);
+    assert_eq!(tab.services.len(), 3);
+    assert_eq!(tab.draft.directory, "EMU");
+    // Exercise real egui pointer hit testing on the second service.
+    tab.graph_cache[1] = vec![
+        (Clock(100), TrackPos(1000.)),
+        (Clock(1200), TrackPos(1000.)),
+    ];
+    let ctx = egui::Context::default();
+    let mut time = 0.;
+    let mut draw = |events| {
+        ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200., 720.),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ui| tab.graph(ui, &mut time, Locale::En, d.index()),
+        )
+    };
+    let out = draw(vec![]);
+    let pos = out
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            egui::Shape::Path(path) if path.points.len() == 2 => {
+                Some(path.points[0].lerp(path.points[1], 0.5))
+            }
+            _ => None,
+        })
+        .context("service line")?;
+    for pressed in [true, false] {
+        draw(vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+    }
+    assert_eq!(tab.page, 2);
+    assert_eq!(tab.draft.directory, "B");
+    assert!(tab
+        .label(1, Locale::ZhHantHk)
+        .contains("#2 [軌道 3 · 逆行]"));
+    tab.draft.directory = "Edited".into();
+    assert_eq!(tab.draft.xml(), xml.replace(">B<", ">Edited<"));
+    tab.select_graph_line(4);
+    d.batch(&[Patch::Set(
+        tab.editing.context("direct XML")?,
+        0,
+        "test.xml".into(),
+    )])?;
+    assert!(d.render_root().contains("$Include(test.xml)"));
+    Ok(())
+}
+
+impl Table {
+    fn stop_page(
+        &mut self,
+        ui: &mut egui::Ui,
+        l: Locale,
+        doc: &RouteDocument,
+        pos: TrackPos,
+        ops: &mut Vec<Patch>,
+    ) -> Option<TrackPos> {
+        let t = |a, b| tr(l, a, b);
+        let idx = doc.index();
+        let mut target = None;
+        let unit = idx.options.units_of_length.last().copied().unwrap_or(1.);
+        let texture_help = t("Choose a day and night image for the driving cab. Match i to the timetable index on the station's Track.Sta command.","選擇駕駛室顯示的日間／夜間時刻表圖片。編號 i 對應車站 Track.Sta 的「時間表索引」。");
+        let marker_help = t("Set the driver's stopping point and the allowed distance before and beyond it in metres. Use 0 for all train lengths, or 9 or 12 for that car count only.","設定司機到站對位停車點及前後容許距離（米）。車卡數填 0 適用於所有編組，填 9 或 12 則只適用於該車卡數的列車。");
+        egui::ScrollArea::both()
+            .id_salt("stop-page")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let width = ui.available_width().max(1000.);
+                egui::Frame::new()
+                    .fill(Color32::from_rgb(27, 48, 62))
+                    .inner_margin(10.)
+                    .corner_radius(5.)
+                    .show(ui, |ui| {
+                        ui.set_width(width - 22.);
+                        ui.strong(t(
+                            "Cab timetable textures · Train.Timetable(i).Day / .Night",
+                            "司機室時間表貼圖 · Train.Timetable(i).Day / .Night",
+                        ));
+                        ui.colored_label(Color32::from_rgb(214, 232, 241), texture_help);
+                        ui.add_space(4.);
+                        ui.strong(t(
+                            "Platform stop markers · Track.Stop",
+                            "月台停車位置標 · Track.Stop",
+                        ));
+                        ui.colored_label(Color32::from_rgb(214, 232, 241), marker_help);
+                    });
+                ui.add_space(6.);
+                ui.horizontal(|ui| {
+                    ui.label(t("Timetable index", "時間表索引"));
+                    ui.add(egui::DragValue::new(&mut self.texture_index));
+                    for (period, label) in [
+                        ("Day", t("Day image…", "瀏覽日間貼圖…")),
+                        ("Night", t("Night image…", "瀏覽夜間貼圖…")),
+                    ] {
+                        let name = format!("Train.Timetable({}).{period}", self.texture_index);
+                        if ui.button(label).on_hover_text(&name).clicked() {
+                            if let Some(file) = browse_image(doc) {
+                                if let Some(d) = idx
+                                    .traffic
+                                    .iter()
+                                    .find(|d| d.name.eq_ignore_ascii_case(&name))
+                                {
+                                    ops.push(Patch::Set(d.origin.node, 0, file))
+                                } else {
+                                    ops.push(Patch::Insert(None, format!("{name} {file}")))
+                                }
+                            }
+                        }
+                    }
+                });
+                for d in idx.traffic.iter().filter(|d| d.name.contains("timetable")) {
+                    let Some(val) = d.values.first() else {
+                        continue;
+                    };
+                    let node = d.origin.node;
+                    ui.horizontal(|ui| {
+                        ui.label(&d.name);
+                        if let Some(value) = buffer(ui, (node, 0), val) {
+                            ops.push(Patch::Set(node, 0, value))
+                        }
+                        if ui.button(t("Browse…", "瀏覽…")).clicked() {
+                            if let Some(file) = browse_image(doc) {
+                                ops.push(Patch::Set(node, 0, file))
+                            }
+                        }
+                        let image = self.thumbnails.entry(val.clone()).or_insert_with(|| {
+                            let dir = doc.file(d.origin.span.file)?.path().parent()?;
+                            let file = LoadContext::from_document(doc).resolve_reference(
+                                dir,
+                                val,
+                                &["png", "bmp", "jpg", "tga", "tif", "dds"],
+                            )?;
+                            let img = bve_formats::load_texture(&file).ok()?;
+                            let color = egui::ColorImage::from_rgba_unmultiplied(
+                                [img.width as usize, img.height as usize],
+                                &img.rgba,
+                            );
+                            Some(
+                                ui.ctx()
+                                    .load_texture(val, color, egui::TextureOptions::LINEAR),
+                            )
+                        });
+                        if let Some(tex) = image {
+                            ui.add(egui::Image::new(&*tex).max_size(egui::vec2(140., 64.)))
+                                .on_hover_text(val);
+                        } else {
+                            ui.colored_label(Color32::GOLD, t("Image unavailable", "未能載入貼圖"))
+                                .on_hover_text(val);
+                        }
+                        if ui.button(t("Remove", "刪除")).clicked() {
+                            ops.push(Patch::Delete(node))
+                        }
+                    });
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.heading(t("Platform stop markers", "月台停車位置標"));
+                    if ui
+                        .button(t("+ Add at cursor", "＋ 在目前里程新增停車標"))
+                        .on_hover_text("Track.Stop 0;5;5;0")
+                        .clicked()
+                    {
+                        ops.push(Patch::Insert(
+                            Some(pos),
+                            format!("Track.Stop 0;{0};{0};0", 5. / unit),
+                        ))
+                    }
+                });
+                let sides = [
+                    t("Left −1", "左方 -1"),
+                    t("Hidden / centre 0", "不顯示或置中 0"),
+                    t("Right +1", "右方 +1"),
+                ];
+                egui::Grid::new("track-stops")
+                    .striped(true)
+                    .spacing([((width - 780.) / 9.).clamp(16., 65.), 5.])
+                    .min_row_height(25.)
+                    .show(ui, |ui| {
+                        for header in [
+                            t("Station / position (m)", "所屬車站 / 里程 (m)"),
+                            t("Marker side", "標誌擺放方向"),
+                            t("Before (m)", "後方容許誤差 (m)"),
+                            t("Beyond (m)", "前方容許誤差 (m)"),
+                            t("Cars (0 = all)", "適用車卡數 (0=全部通用)"),
+                            t("Viewport", "視口定位"),
+                            t("Remove", "刪除"),
+                        ] {
+                            ui.strong(header);
+                        }
+                        ui.end_row();
+                        for stop in &idx.stops {
+                            let id = stop.origin.node;
+                            let raw = doc
+                                .file(stop.origin.span.file)
+                                .and_then(|f| f.expr(id))
+                                .map_or("Track.Stop", |e| e.raw());
+                            let station = idx
+                                .stations
+                                .iter()
+                                .rev()
+                                .find(|s| s.track_pos <= stop.track_pos)
+                                .map_or("—", |s| s.name.as_str());
+                            ui.label(format!("{station}   {:.1} m", stop.track_pos.0))
+                                .on_hover_text(raw);
+                            let mut side = stop.direction;
+                            egui::ComboBox::from_id_salt(("stop-side", id))
+                                .width(146.)
+                                .selected_text(sides[(side.clamp(-1, 1) + 1) as usize])
+                                .show_ui(ui, |ui| {
+                                    for (i, name) in sides.into_iter().enumerate() {
+                                        ui.selectable_value(&mut side, i as i8 - 1, name);
+                                    }
+                                })
+                                .response
+                                .on_hover_text(raw);
+                            if side != stop.direction {
+                                ops.push(Patch::Set(id, 0, side.to_string()))
+                            }
+                            for (j, val) in [
+                                stop.backward_tolerance.0,
+                                stop.forward_tolerance.0,
+                                stop.cars as f64,
+                            ]
+                            .into_iter()
+                            .enumerate()
+                            {
+                                let key = (id, j + 1);
+                                let text = val.to_string();
+                                let field =
+                                    self.stop_fields.entry(key).or_insert_with(|| text.clone());
+                                let response = ui
+                                    .add(
+                                        egui::TextEdit::singleline(field)
+                                            .id_salt(key)
+                                            .desired_width(104.),
+                                    )
+                                    .on_hover_text(raw);
+                                if response.lost_focus() && *field != text {
+                                    let parsed = if j == 2 {
+                                        field.trim().parse::<u16>().ok().map(|v| v.to_string())
+                                    } else {
+                                        field
+                                            .trim()
+                                            .parse::<f64>()
+                                            .ok()
+                                            .filter(|v| v.is_finite() && *v >= 0.)
+                                            .map(|v| (v / unit).to_string())
+                                    };
+                                    if let Some(value) = parsed {
+                                        ops.push(Patch::Set(id, j + 1, value))
+                                    } else {
+                                        *field = text;
+                                        self.message =
+                                            t("Check stop value", "請檢查停車標數值").into()
+                                    }
+                                }
+                            }
+                            if ui
+                                .button(t("↗ Locate", "↗ 視口定位"))
+                                .on_hover_text(raw)
+                                .clicked()
+                            {
+                                target = Some(stop.track_pos)
+                            }
+                            if ui.button(t("Delete", "刪除")).on_hover_text(raw).clicked() {
+                                ops.push(Patch::Delete(id))
+                            }
+                            ui.end_row();
+                        }
+                    });
+            });
+        target
+    }
+}
+
+fn browse_image(doc: &RouteDocument) -> Option<String> {
+    let dir = doc.asset_roots().route_dir();
+    let file = rfd::FileDialog::new()
+        .set_directory(dir)
+        .add_filter(
+            "Image",
+            &[
+                "png", "bmp", "gif", "jpg", "jpeg", "tga", "tif", "tiff", "dds",
+            ],
+        )
+        .pick_file()?;
+    Some(
+        file.strip_prefix(dir)
+            .unwrap_or(&file)
+            .to_string_lossy()
+            .into_owned(),
+    )
+}
+
+#[test]
+fn stop_and_timetable_fields_round_trip() -> Result<()> {
+    let input="; preserved\nTrain.Timetable(3).Day old.png\nTrain.Timetable(3).Night moon.png\nWith Track\n0,.Sta A\n25,.Stop -1;5;5;0,.Fog 20;100\n";
+    let mut d = RouteDocument::from_text("test.csv", input)?;
+    let idx = d.index();
+    let stop = idx.stops[0].origin.node;
+    let mut edits = vec![
+        Patch::Set(idx.traffic[0].origin.node, 0, "day.png".into()),
+        Patch::Set(idx.traffic[1].origin.node, 0, "night.png".into()),
+    ];
+    for (i, v) in ["1", "3.5", "2", "9"].into_iter().enumerate() {
+        edits.push(Patch::Set(stop, i, v.into()))
+    }
+    d.batch(&edits)?;
+    assert_eq!(
+        d.render_root(),
+        input
+            .replace("old.png", "day.png")
+            .replace("moon.png", "night.png")
+            .replace("-1;5;5;0", "1;3.5;2;9")
+    );
+    assert_eq!(d.index().stops[0].cars, 9);
+    Ok(())
 }

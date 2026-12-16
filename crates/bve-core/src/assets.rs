@@ -364,11 +364,15 @@ impl AssetRoots {
     /// Backslashes and forward slashes are both accepted. Object roots are
     /// tried before the route directory. Missing extensions are retried with
     /// openBVE's common static/animated extensions (`.b3d`, `.csv`,
-    /// `.animated`, `.obj`), and every candidate is matched
+    /// `.animated`, `.x`, `.obj`), and every candidate is matched
     /// case-insensitively when the exact casing does not exist.
     #[must_use]
     pub fn resolve(&self, declared: &str) -> (PathBuf, bool) {
-        let raw = declared.trim().trim_matches(['"', '\'']);
+        self.resolve_from(declared, None)
+    }
+    fn resolve_from(&self, declared: &str, dir: Option<&Path>) -> (PathBuf, bool) {
+        let raw =
+            declared.trim_matches(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ';'));
         let normalized = raw.replace('\\', "/");
         let declared_path = Path::new(&normalized);
         let absolute_declared = absolute_clean(declared_path);
@@ -379,6 +383,10 @@ impl AssetRoots {
             for root in &self.object_roots {
                 candidates.push(absolute_clean(&root.join(declared_path)));
             }
+            if let Some(dir) = dir.filter(|d| *d != self.route_dir) {
+                candidates.push(absolute_clean(&dir.join(declared_path)));
+                candidates.push(absolute_clean(&dir.join("Object").join(declared_path)));
+            }
             candidates.push(absolute_clean(&self.route_dir.join(declared_path)));
         }
 
@@ -388,7 +396,7 @@ impl AssetRoots {
                 return (found, true);
             }
             if !has_extension {
-                for extension in ["b3d", "csv", "animated", "obj", "x"] {
+                for extension in ["b3d", "csv", "animated", "x", "obj"] {
                     let mut with_extension = candidate.clone();
                     with_extension.set_extension(extension);
                     if let Some(found) = resolve_case_insensitive_path(&with_extension) {
@@ -426,12 +434,14 @@ impl AssetDictionary {
     pub(crate) fn from_declarations(
         roots: AssetRoots,
         declarations: Vec<(AssetDeclaration, CommandOrigin)>,
+        files: &std::collections::BTreeMap<crate::FileId, crate::CstFile>,
     ) -> Self {
         clear_directory_cache();
         let mut entries: Vec<AssetEntry> = Vec::new();
         let mut positions: HashMap<(AssetKind, i64), usize> = HashMap::new();
         for (declaration, origin) in declarations {
-            let entry = entry_from_declaration(&roots, declaration, origin);
+            let dir = files.get(&origin.span.file).and_then(|f| f.path().parent());
+            let entry = entry_from_declaration(&roots, declaration, origin, dir);
             let key = (entry.kind, entry.index);
             if let Some(&existing) = positions.get(&key) {
                 entries[existing] = entry;
@@ -620,10 +630,11 @@ fn entry_from_declaration(
     roots: &AssetRoots,
     declaration: AssetDeclaration,
     origin: CommandOrigin,
+    dir: Option<&Path>,
 ) -> AssetEntry {
     match declaration {
         AssetDeclaration::Structure { kind, index, path } => {
-            let (resolved_path, exists) = roots.resolve(&path);
+            let (resolved_path, exists) = roots.resolve_from(&path, dir);
             AssetEntry {
                 kind: AssetKind::Structure(kind),
                 index,
@@ -638,7 +649,7 @@ fn entry_from_declaration(
             }
         }
         AssetDeclaration::Background { index, path } => {
-            let (resolved_path, exists) = roots.resolve(&path);
+            let (resolved_path, exists) = roots.resolve_from(&path, dir);
             AssetEntry {
                 kind: AssetKind::Background,
                 index,
@@ -658,10 +669,10 @@ fn entry_from_declaration(
             glow_path,
             form,
         } => {
-            let (resolved_path, exists) = roots.resolve(&path);
+            let (resolved_path, exists) = roots.resolve_from(&path, dir);
             let (glow_resolved_path, glow_exists) = match glow_path.as_deref() {
                 Some(glow) => {
-                    let (resolved, exists) = roots.resolve(glow);
+                    let (resolved, exists) = roots.resolve_from(glow, dir);
                     (Some(resolved), Some(exists))
                 }
                 None => (None, None),
@@ -1107,7 +1118,9 @@ mod tests {
     #[test]
     fn resolves_case_insensitively_across_object_and_route_roots() {
         let temp = tempfile::tempdir().unwrap_or_else(|error| panic!("tempdir: {error}"));
-        let root = temp.path();
+        // On Windows TEMP can use different casing than the on-disk parent.
+        let disk_root = resolve_case_insensitive_path(temp.path());
+        let root = disk_root.as_deref().unwrap_or(temp.path());
         let route_dir = root.join("Railway").join("Route").join("Sample");
         let object_file = root
             .join("Railway")
@@ -1177,6 +1190,7 @@ mod tests {
                     origin,
                 ),
             ],
+            &Default::default(),
         );
         assert!(dict
             .structure(StructureKind::Beacon, StructureId(9))
@@ -1196,7 +1210,9 @@ mod tests {
     #[test]
     fn case_walker_finds_file_when_exact_path_is_wrong_on_sensitive_filesystems() {
         let temp = tempfile::tempdir().unwrap_or_else(|error| panic!("tempdir: {error}"));
-        let directory = temp.path().join("MiXeD");
+        let root =
+            resolve_case_insensitive_path(temp.path()).unwrap_or_else(|| temp.path().to_owned());
+        let directory = root.join("MiXeD");
         fs::create_dir_all(&directory).unwrap_or_else(|error| panic!("mkdir: {error}"));
         let file = directory.join("FiLe.TxT");
         fs::write(&file, b"ok").unwrap_or_else(|error| panic!("write: {error}"));
@@ -1204,4 +1220,19 @@ mod tests {
         let resolved = resolve_case_insensitive_path(&wrong);
         assert_eq!(resolved, Some(file));
     }
+}
+
+#[test]
+fn included_extensionless_directx() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let pack = dir.path().join("Config");
+    fs::create_dir(&pack)?;
+    fs::write(pack.join("Rail.X"), "")?;
+    fs::write(pack.join("items.csv"), "With Structure\n.Rail(0) rail")?;
+    let doc = crate::RouteDocument::from_text(
+        dir.path().join("route.csv"),
+        "$Include(config/items.csv)\nWith Track\n0\n25",
+    )?;
+    assert!(doc.index().assets.entries()[0].exists);
+    Ok(())
 }

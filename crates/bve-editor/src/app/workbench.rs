@@ -34,6 +34,8 @@ pub(super) struct Workspace {
 
 impl LoadedRoute {
     pub(super) fn load_missing(&mut self, mut keys: Vec<AssetKey>) {
+        keys.sort_unstable();
+        keys.dedup();
         keys.retain(|k| {
             !self.library.assets.contains_key(k) && !self.library.failed.contains_key(k)
         });
@@ -100,7 +102,7 @@ impl EditorApp {
             .work
             .transient
             .drain(..)
-            .chain(r.scene.asset_keys.iter().filter(|k| k.deformed()).cloned())
+            .chain(r.scene.asset_keys.iter().filter(|k| k.is_span()).cloned())
             .filter(|k| scene.asset_keys.binary_search(k).is_err())
             .collect::<Vec<_>>();
         self.renderer.retire(&expired);
@@ -108,6 +110,8 @@ impl EditorApp {
             r.library.assets.remove(&k);
             r.library.failed.remove(&k);
         }
+        self.renderer.invalidate_view();
+        self.studio.live.invalidate();
         self.studio.refresh_traffic(&r.history);
         r.scene = scene;
         r.load_missing(keys);
@@ -173,6 +177,8 @@ impl EditorApp {
             if d == &old {
                 return;
             }
+            self.renderer.invalidate_view();
+            self.studio.live.invalidate();
             if let Err(e) = live::preview(&mut r.scene, &r.history.doc, &old, d, &r.library) {
                 self.last_error = Some(e.to_string());
                 self.work.current = Some(old);
@@ -321,6 +327,7 @@ impl EditorApp {
                 });
             });
         if let Some((i, v)) = aspect {
+            self.renderer.invalidate_view();
             if let Some((prev, _)) = self.work.preview.filter(|(p, _)| *p != i) {
                 live::aspect(&mut r.scene, r.history.doc.index(), prev, 0);
             }

@@ -121,6 +121,7 @@ impl Browser {
             focus: false,
         }
     }
+    #[cfg(not(test))]
     pub fn remember(&mut self, path: &Path) {
         self.open = false;
         let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());

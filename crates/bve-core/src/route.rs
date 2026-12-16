@@ -615,7 +615,7 @@ impl RouteDocument {
                 message: message.into(),
             });
         }
-        let index = builder.finish();
+        let index = builder.finish(&self.files);
         self.index = index;
         Ok(())
     }
@@ -739,6 +739,20 @@ impl RouteDocument {
                     }
                     "include" => {
                         if !builder.active {
+                            return Ok(());
+                        }
+                        // Direct XML includes are traffic references, not CSV fragments.
+                        let filename = directive.argument.trim().trim_matches('"');
+                        if Path::new(filename)
+                            .extension()
+                            .is_some_and(|e| e.eq_ignore_ascii_case("xml"))
+                        {
+                            builder.traffic.push(crate::traffic::Directive {
+                                origin,
+                                position: TrackPos(builder.current_track_pos),
+                                name: "route.tfoxml".into(),
+                                values: vec![filename.to_owned()],
+                            });
                             return Ok(());
                         }
                         let Some((child, offset)) =
@@ -865,7 +879,11 @@ impl RouteDocument {
                         {
                             break;
                         }
-                        if dir.file_name() == candidate.iter().next() {
+                        if dir
+                            .file_name()
+                            .zip(candidate.iter().next())
+                            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+                        {
                             if let Some(parent) = dir.parent() {
                                 options.push(parent.join(candidate));
                             }
@@ -1028,8 +1046,11 @@ impl RouteDocument {
                             return Err(self.syntax_for_node(*id, "invalid field"));
                         }
                         let raw = file.expr(*id).ok_or(CoreError::UnknownNode(*id))?.raw();
-                        let text = parse_invocation(raw)
-                            .and_then(|inv| replace_argument(raw, &inv, *index, value))
+                        let (prefix, body) = raw.split_at(raw.len() - raw.trim_start().len());
+                        let (token, body) = body.strip_prefix('$').map_or(("", body), |v| ("$", v));
+                        let text = parse_invocation(body)
+                            .and_then(|inv| replace_argument(body, &inv, *index, value))
+                            .map(|new| format!("{prefix}{token}{new}"))
                             .ok_or_else(|| self.syntax_for_node(*id, "unpatchable field"))?;
                         file.replace_expr_raw(*id, text);
                     } else {
@@ -2878,7 +2899,7 @@ impl IndexBuilder {
         Ok(Some(kind))
     }
 
-    fn finish(mut self) -> RouteIndex {
+    fn finish(mut self, files: &BTreeMap<FileId, CstFile>) -> RouteIndex {
         self.pending
             .sort_by(|left, right| left.track_pos.0.total_cmp(&right.track_pos.0));
 
@@ -2981,7 +3002,7 @@ impl IndexBuilder {
             gauge: options.gauge,
         };
         index.secondary_rails = SecondaryRailSchedule::from_commands(&index.rails);
-        index.assets = AssetDictionary::from_declarations(self.asset_roots, self.assets);
+        index.assets = AssetDictionary::from_declarations(self.asset_roots, self.assets, files);
         index
     }
 }

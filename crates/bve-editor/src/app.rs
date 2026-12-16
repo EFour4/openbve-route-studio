@@ -7,7 +7,7 @@
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use anyhow::{anyhow, Context as _, Result};
 use bve_core::{RailIndex, RouteDocument};
@@ -86,6 +86,8 @@ impl OutlinerTab {
 }
 
 mod alignment;
+#[cfg(test)]
+mod captures;
 mod objects;
 mod playback;
 mod studio;
@@ -141,6 +143,7 @@ pub struct EditorApp {
     streaming: bool,
     stream_started: Instant,
     stream_elapsed_ms: Option<f64>,
+    planned_jobs: usize,
     asset_events: usize,
     upload_budget_ms: f64,
 
@@ -171,8 +174,22 @@ impl EditorApp {
         install_cjk(&cc.egui_ctx);
         Locale::default().select(&cc.egui_ctx);
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
+        let mut app = Self::with_renderer(wgpu_state);
+        app.restore_prefs(&cc.egui_ctx);
+        if let Some(route) = initial_route {
+            if let Err(error) = app.load_route(&route, false) {
+                app.last_error = Some(format!("{error:#}"));
+                app.browser.input = route.display().to_string();
+                app.browser.show();
+            }
+        } else {
+            app.browser.show();
+        }
+        app
+    }
+    fn with_renderer(wgpu_state: eframe::egui_wgpu::RenderState) -> Self {
         let renderer = RouteRenderer::new(&wgpu_state.device, &wgpu_state.queue);
-        let mut app = Self {
+        Self {
             studio: Studio::default(),
             work: Default::default(),
             route: None,
@@ -212,6 +229,7 @@ impl EditorApp {
             streaming: false,
             stream_started: Instant::now(),
             stream_elapsed_ms: None,
+            planned_jobs: 0,
             asset_events: 0,
             upload_budget_ms: UPLOAD_BUDGET_MS,
             browser: Browser::new(),
@@ -228,18 +246,7 @@ impl EditorApp {
             outliner_tab: OutlinerTab::Stations,
             outliner_filter: String::new(),
             nearby_radius: NEARBY_DEFAULT_M,
-        };
-        app.restore_prefs(&cc.egui_ctx);
-        if let Some(route) = initial_route {
-            if let Err(error) = app.load_route(&route, false) {
-                app.last_error = Some(format!("{error:#}"));
-                app.browser.input = route.display().to_string();
-                app.browser.show();
-            }
-        } else {
-            app.browser.show();
         }
-        app
     }
 
     /// Loads a route, builds its scene, resets streamed state, and starts
@@ -278,6 +285,7 @@ impl EditorApp {
 
         // Commit point: everything below cannot fail.
         self.renderer.reset_assets();
+        self.renderer.original_curves = crate::bend::OriginalCurves::capture(&scene);
         self.pick_index = None;
         self.pick_stale = true;
         self.selected = None;
@@ -288,10 +296,12 @@ impl EditorApp {
         self.streaming = true;
         self.stream_started = Instant::now();
         self.stream_elapsed_ms = None;
+        self.planned_jobs = scene.asset_keys.len();
         self.asset_events = 0;
         self.route_load_ms = route_load_ms;
         self.scene_build_ms = scene_build_ms;
         self.route_path = Some(path.to_path_buf());
+        #[cfg(not(test))]
         self.browser.remember(path);
         self.last_error = None;
         self.last_stats = FrameStats::default();
@@ -768,7 +778,7 @@ impl EditorApp {
                 route.scene.extent,
                 route.scene.station_jumps.clone(),
                 route.scene.rail_ids(),
-                route.scene.asset_keys.len(),
+                self.planned_jobs,
                 route.library.loaded_count(),
                 route.library.failed_count(),
                 route.scene.entities.len(),
@@ -889,10 +899,11 @@ impl EditorApp {
                                 } else if self.mode == CameraMode::FreeFly {
                                     ui.label(format!("{} m/s", self.fly_speed));
                                 }
-                                if self.streaming || uploaded < *queued {
+                                if self.streaming || uploaded < *loaded {
                                     ui.spinner();
-                                    ui.label(format!("{loaded} / {queued}"));
                                 }
+                                ui.label(format!("{} / {queued}", self.asset_events))
+                                    .on_hover_text(format!("GPU {uploaded} / {loaded}"));
                                 if *failed > 0 {
                                     ui.colored_label(
                                         egui::Color32::GOLD,
@@ -995,6 +1006,8 @@ impl EditorApp {
                                     );
                                 });
                                 ui.checkbox(&mut self.settings.alignment, lang.tr("Alignment"));
+                                ui.checkbox(&mut self.settings.smooth_straight, tr(lang, "Preview smooth straight rails", "平滑直軌彎度預覽"))
+                                    .on_hover_text(tr(lang,"Bend existing vertices on edited straight Rail 0 blocks only. Picking stays on the chord.","只彎曲已編輯的 0 號直軌現有頂點，點選仍沿直弦。"));
                             });
 
                             self.dirty_label(ui);
@@ -1286,14 +1299,8 @@ impl EditorApp {
             });
     }
 
-    fn draw_viewport(
-        &mut self,
-        ui: &mut egui::Ui,
-        frame: &mut eframe::Frame,
-        pending_drop: &mut Option<PathBuf>,
-    ) {
+    fn draw_viewport(&mut self, ui: &mut egui::Ui) {
         let lang = Locale::current(ui);
-        let _ = frame;
         let ppp = ui.ctx().pixels_per_point();
         self.guide(ui);
         let viewport_rect = ui.available_rect_before_wrap();
@@ -1395,10 +1402,10 @@ impl EditorApp {
             self.handle_viewport_input(ui, &response, rect, ppp);
         }
 
-        self.update_extras(ui, &response, rect, pose_before);
         // Recompute the final pose for rendering after input/state changes.
         let pose = self.current_pose().unwrap_or(pose_before);
         self.cached_pose = Some(pose);
+        self.update_extras(ui, &response, rect, pose);
 
         let Some(route) = self.route.as_ref() else {
             return;
@@ -1410,8 +1417,11 @@ impl EditorApp {
             settings: &self.settings,
             selected_entity: self.selected,
         };
-        let stats = self.renderer.render(&input);
-        self.last_stats = stats;
+        if self.studio.play || self.streaming {
+            self.last_stats = self.renderer.render(&input);
+        } else if let Some(stats) = self.renderer.paused_frame(&input) {
+            self.last_stats = stats;
+        }
 
         if let Some(texture_id) = self.texture_id {
             let painter = ui.painter_at(rect);
@@ -1449,7 +1459,6 @@ impl EditorApp {
             ui.painter_at(rect)
                 .rect_filled(rect, 0.0, egui::Color32::from_rgb(14, 20, 30));
         }
-        let _ = pending_drop;
     }
 
     fn draw_open_dialog(&mut self, ctx: &egui::Context) {
@@ -1465,7 +1474,13 @@ impl EditorApp {
 }
 
 impl eframe::App for EditorApp {
-    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.workspace_ui(ui);
+    }
+}
+
+impl EditorApp {
+    fn workspace_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         self.update_fps();
         self.mode_before_ui = self.mode;
@@ -1497,22 +1512,29 @@ impl eframe::App for EditorApp {
         }
 
         self.shell(ui);
-        self.draw_toolbar(ui);
-        self.edit_toolbar(ui);
-        self.shelf(ui);
-        self.draw_outliner(ui);
-        self.draw_inspector(ui);
-        egui::CentralPanel::default()
-            .frame(egui::Frame::NONE)
-            .show(ui, |ui| {
-                let mut pending_drop = None;
-                self.draw_viewport(ui, frame, &mut pending_drop);
-            });
+        let docked = self.route.is_some() && self.studio.table.open && !self.studio.table.floating;
+        if docked {
+            egui::CentralPanel::default().show(ui, |ui| self.timetable(ui));
+        } else {
+            self.draw_toolbar(ui);
+            self.edit_toolbar(ui);
+            self.shelf(ui);
+            self.draw_outliner(ui);
+            self.draw_inspector(ui);
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ui, |ui| {
+                    self.draw_viewport(ui);
+                    if self.studio.table.floating {
+                        self.timetable(ui);
+                    }
+                });
+        }
         self.draw_open_dialog(&ctx);
         self.studio_windows(&ctx);
         self.edit_dialogs(&ctx);
         // Continuous repaint for FPS, streaming progress and camera animation.
-        ctx.request_repaint_after(Duration::from_millis(8));
+        ctx.request_repaint();
     }
 }
 

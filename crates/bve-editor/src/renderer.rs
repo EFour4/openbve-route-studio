@@ -87,6 +87,7 @@ struct InstanceRaw {
     model: [[f32; 4]; 4],
     tint: [f32; 4],
     uv_bias: [f32; 4],
+    curve: [f32; 2],
 }
 
 impl InstanceRaw {
@@ -98,6 +99,7 @@ impl InstanceRaw {
             model: relative.to_cols_array_2d(),
             tint,
             uv_bias: [0.; 4],
+            curve: [0.; 2],
         }
     }
 
@@ -119,13 +121,15 @@ const MESH_VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 3] = wgpu::vertex_attr_arr
     6 => Float32x3,
     7 => Float32x2
 ];
-const INSTANCE_ATTRIBUTES: [wgpu::VertexAttribute; 6] = wgpu::vertex_attr_array![
+const INSTANCE_ATTRIBUTES: [wgpu::VertexAttribute; 8] = wgpu::vertex_attr_array![
     0 => Float32x4,
     1 => Float32x4,
     2 => Float32x4,
     3 => Float32x4,
     4 => Float32x4,
-    8 => Float32x4
+    8 => Float32x4,
+    9 => Float32,
+    10 => Float32
 ];
 const LINE_ATTRIBUTES: [wgpu::VertexAttribute; 2] = wgpu::vertex_attr_array![
     0 => Float32x3,
@@ -155,7 +159,7 @@ const LINE_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout 
 // ---------------------------------------------------------------------------
 
 /// Renderer-side settings for one frame.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct RenderSettings {
     /// Layer/grid/overlay visibility.
     pub visibility: VisibilitySettings,
@@ -173,6 +177,8 @@ pub struct RenderSettings {
     pub gradient_only: bool,
     /// Cyan Track 0 overlay.
     pub alignment: bool,
+    /// GPU-only preview for edited primary-rail blocks.
+    pub smooth_straight: bool,
 }
 
 impl Default for RenderSettings {
@@ -186,6 +192,7 @@ impl Default for RenderSettings {
             sky: true,
             gradient_only: false,
             alignment: true,
+            smooth_straight: false,
         }
     }
 }
@@ -222,6 +229,8 @@ pub struct FrameStats {
     pub empty_culled: usize,
     /// Placements waiting for asset upload or streaming.
     pub pending_upload: usize,
+    /// Submitted draws using a missing or not-yet-uploaded texture.
+    pub checker_draws: usize,
     /// Number of GPU meshes currently uploaded.
     pub gpu_meshes: usize,
     /// Number of uploaded/dedup textures (including white/checker fallbacks).
@@ -329,12 +338,15 @@ struct GpuRange {
 }
 
 struct GpuPart {
+    bounds: Aabb,
     uv_shift: [f64; 2],
     local: DMat4,
     submeshes: Vec<usize>,
 }
 
 struct GpuAsset {
+    animated: bool,
+    bounds: Aabb,
     parts: Vec<GpuPart>,
 }
 
@@ -388,10 +400,6 @@ impl DynamicBuffer {
         queue.write_buffer(&self.buffer, 0, bytes);
     }
 
-    fn slice(&self, start: u64, end: u64) -> wgpu::BufferSlice<'_> {
-        self.buffer.slice(start..end)
-    }
-
     fn slice_all(&self) -> wgpu::BufferSlice<'_> {
         self.buffer.slice(..)
     }
@@ -409,6 +417,7 @@ enum DrawLayer {
 
 type Batches = BTreeMap<(usize, PipelineKey), Vec<InstanceRaw>>;
 
+#[derive(PartialEq)]
 struct DrawRecord {
     rail: bool,
     mesh_id: usize,
@@ -423,15 +432,28 @@ struct DrawRecord {
 // Renderer
 // ---------------------------------------------------------------------------
 
-/// Main offscreen route renderer.
+#[derive(Clone, PartialEq)]
 pub(crate) struct Extra {
     pub key: Option<AssetKey>,
     pub world: DMat4,
     pub uv: [f64; 2],
     pub tint: [f32; 4],
 }
+// The offscreen color target survives egui repaints. Scene edits and uploads
+// invalidate it explicitly, while transient overlays are compared by value.
+struct PausedView {
+    pose: CameraPose,
+    settings: RenderSettings,
+    selection: Option<EntityId>,
+    generation: u64,
+    extras: Vec<Extra>,
+    hidden: HashSet<usize>,
+    overlays: Vec<([DVec3; 2], [f32; 4])>,
+}
+
 /// GPU route renderer and per-frame preview geometry.
 pub struct RouteRenderer {
+    pub(crate) original_curves: crate::bend::OriginalCurves,
     pub(crate) extras: Vec<Extra>,
     pub(crate) hidden: std::collections::HashSet<usize>,
     device: wgpu::Device,
@@ -452,8 +474,13 @@ pub struct RouteRenderer {
     textures: HashMap<TextureKey, GpuTexture>,
     failed_textures: HashMap<TextureKey, String>,
     gpu_meshes: Vec<GpuMesh>,
+    paused: Option<PausedView>,
+    previous_draws: Vec<DrawRecord>,
+    bundle: Option<(wgpu::RenderBundle, usize)>,
+    shared_parts: HashMap<(std::path::PathBuf, usize), Vec<usize>>,
     gpu_assets: HashMap<AssetKey, GpuAsset>,
     procedural_mesh_ids: HashMap<ProceduralMeshKind, usize>,
+    pending_assets: Vec<AssetKey>,
     uploaded_assets: HashSet<AssetKey>,
     uploaded_texture_keys: HashSet<TextureKey>,
     target: Option<OffscreenTarget>,
@@ -666,9 +693,15 @@ impl RouteRenderer {
             failed_textures: HashMap::new(),
             gpu_meshes: Vec::new(),
             gpu_assets: HashMap::new(),
+            paused: None,
+            previous_draws: Vec::new(),
+            bundle: None,
+            shared_parts: HashMap::new(),
+            original_curves: Default::default(),
             extras: vec![],
             hidden: Default::default(),
             procedural_mesh_ids: HashMap::new(),
+            pending_assets: Vec::new(),
             uploaded_assets: HashSet::new(),
             uploaded_texture_keys: HashSet::new(),
             target: None,
@@ -729,6 +762,8 @@ impl RouteRenderer {
     /// Retire transient span variants when a rail drag changes the gap.
     /// Material textures stay shared. Procedural meshes occupy a fixed prefix.
     pub(crate) fn retire(&mut self, keys: &[AssetKey]) {
+        self.invalidate_view();
+        self.bundle = None;
         let mut removed = Vec::new();
         for key in keys {
             self.uploaded_assets.remove(key);
@@ -743,6 +778,12 @@ impl RouteRenderer {
         for i in removed {
             remap[i] = usize::MAX;
         }
+        // The same source may still be referenced by other assemblies.
+        for asset in self.gpu_assets.values() {
+            for &i in asset.parts.iter().flat_map(|part| &part.submeshes) {
+                remap[i] = 0;
+            }
+        }
         let mut dest = 0;
         let mut slots = remap.iter_mut();
         self.gpu_meshes.retain(|_| {
@@ -754,6 +795,15 @@ impl RouteRenderer {
             }
             *slot = dest;
             dest += 1;
+            true
+        });
+        self.shared_parts.retain(|_, ids| {
+            for i in ids {
+                *i = remap[*i];
+                if *i == usize::MAX {
+                    return false;
+                }
+            }
             true
         });
         for asset in self.gpu_assets.values_mut() {
@@ -768,8 +818,13 @@ impl RouteRenderer {
     pub fn reset_assets(&mut self) {
         let keep = self.procedural_mesh_count();
         self.gpu_meshes.truncate(keep);
+        self.invalidate_view();
+        self.bundle = None;
+        self.shared_parts.clear();
+        self.previous_draws.clear();
         self.gpu_assets.clear();
         self.uploaded_assets.clear();
+        self.pending_assets.clear();
         self.uploaded_texture_keys.clear();
         self.textures.clear();
         self.failed_textures.clear();
@@ -852,17 +907,24 @@ impl RouteRenderer {
     pub fn upload_pending(&mut self, library: &AssetLibrary, budget_ms: f64) -> UploadStats {
         let started = Instant::now();
         let mut stats = UploadStats::default();
-        let mut pending: Vec<AssetKey> = library
-            .assets
-            .keys()
-            .filter(|key| !self.uploaded_assets.contains(*key))
-            .cloned()
-            .collect();
-        pending.sort();
-        for key in pending {
-            if stats.assets_uploaded > 0 && started.elapsed().as_secs_f64() * 1000.0 >= budget_ms {
-                break;
+        // Keep the upload backlog between frames. Rebuilding and sorting it
+        // every frame can consume the entire upload budget before any GPU work.
+        if self.pending_assets.is_empty() || !budget_ms.is_finite() {
+            if self.uploaded_assets.len() == library.loaded_count() {
+                return stats;
             }
+            self.pending_assets = library
+                .assets
+                .keys()
+                .filter(|key| !self.uploaded_assets.contains(*key))
+                .cloned()
+                .collect();
+            self.pending_assets.sort_unstable_by(|a, b| b.cmp(a));
+        }
+        while stats.assets_uploaded == 0 || started.elapsed().as_secs_f64() * 1000.0 < budget_ms {
+            let Some(key) = self.pending_assets.pop() else {
+                break;
+            };
             let Some(asset) = library.get(&key) else {
                 continue;
             };
@@ -910,26 +972,52 @@ impl RouteRenderer {
             }
         }
 
+        self.invalidate_view();
+        self.bundle = None;
         let mut parts = Vec::with_capacity(asset.parts.len());
         for part in &asset.parts {
-            let mut submeshes = Vec::new();
-            for submesh in &part.submeshes {
-                if !submesh.is_drawable() {
-                    continue;
-                }
-                if let Some(mesh_id) = self.upload_submesh(submesh) {
-                    submeshes.push(mesh_id);
-                }
-            }
+            // Only immutable sources share buffers. Rail ordering can split
+            // one material into more batches than an ordinary object.
+            let source = asset.key.unmodified_geometry().then(|| {
+                (
+                    crate::asset::normalize_fs_path(&part.source_path),
+                    part.submeshes.len(),
+                )
+            });
+            let submeshes =
+                if let Some(ids) = source.as_ref().and_then(|k| self.shared_parts.get(k)) {
+                    ids.clone()
+                } else {
+                    let mut submeshes = Vec::new();
+                    for submesh in &part.submeshes {
+                        if !submesh.is_drawable() {
+                            continue;
+                        }
+                        if let Some(mesh_id) = self.upload_submesh(submesh) {
+                            submeshes.push(mesh_id);
+                        }
+                    }
+                    if let Some(source) = source {
+                        self.shared_parts.insert(source, submeshes.clone());
+                    }
+                    submeshes
+                };
             parts.push(GpuPart {
+                bounds: part.bounds,
                 uv_shift: part.uv_shift,
                 local: part.local,
                 submeshes,
             });
         }
         if parts.iter().any(|part| !part.submeshes.is_empty()) {
-            self.gpu_assets
-                .insert(asset.key.clone(), GpuAsset { parts });
+            self.gpu_assets.insert(
+                asset.key.clone(),
+                GpuAsset {
+                    parts,
+                    animated: asset.stats.animated,
+                    bounds: asset.local_bounds(),
+                },
+            );
         }
         (uploaded_textures, failed_textures)
     }
@@ -1042,9 +1130,39 @@ impl RouteRenderer {
         }
     }
 
+    pub(crate) fn invalidate_view(&mut self) {
+        self.paused = None;
+    }
+
+    pub(crate) fn paused_frame(&mut self, input: &FrameInput<'_>) -> Option<FrameStats> {
+        if self.paused.as_ref().is_some_and(|v| {
+            v.pose == *input.pose
+                && v.settings == *input.settings
+                && v.selection == input.selected_entity
+                && v.generation == self.target_generation
+                && v.extras == self.extras
+                && v.hidden == self.hidden
+                && v.overlays == input.scene.overlays
+        }) {
+            return None;
+        }
+        let stats = self.render(input);
+        self.paused = Some(PausedView {
+            pose: *input.pose,
+            settings: input.settings.clone(),
+            selection: input.selected_entity,
+            generation: self.target_generation,
+            extras: self.extras.clone(),
+            hidden: self.hidden.clone(),
+            overlays: input.scene.overlays.clone(),
+        });
+        Some(stats)
+    }
+
     /// Renders one frame into the current offscreen target.
     #[must_use]
     pub fn render(&mut self, input: &FrameInput<'_>) -> FrameStats {
+        self.invalidate_view();
         let Some(target) = self.target.as_ref() else {
             return FrameStats::default();
         };
@@ -1053,6 +1171,48 @@ impl RouteRenderer {
         let color_view = target.color_view.clone();
         let depth_view = target.depth_view.clone();
         self.render_views(&color_view, &depth_view, width, height, input)
+    }
+
+    fn record_meshes<'a>(
+        &'a self,
+        pass: &mut impl wgpu::util::RenderEncoder<'a>,
+        draws: &[DrawRecord],
+    ) -> usize {
+        let mut checker_draws = 0;
+        let mut last_pipeline = None;
+        pass.set_bind_group(0, Some(&self.globals_bind_group), &[]);
+        pass.set_vertex_buffer(1, self.instance_buffer.slice_all());
+        for record in draws {
+            let Some(pipeline) = self.mesh_pipelines.get(&(record.pipeline, record.rail)) else {
+                continue;
+            };
+            let Some(mesh) = self.gpu_meshes.get(record.mesh_id) else {
+                continue;
+            };
+            let Some(index_end) = record.index_start.checked_add(record.index_count) else {
+                continue;
+            };
+            let Some(instance_end) = record.instance_start.checked_add(record.instance_count)
+            else {
+                continue;
+            };
+            if last_pipeline != Some((record.pipeline, record.rail)) {
+                pass.set_pipeline(pipeline);
+                last_pipeline = Some((record.pipeline, record.rail));
+            }
+            pass.set_bind_group(1, Some(&mesh.material_bind_group), &[]);
+            let texture = self.texture_bind_group(&mesh.texture);
+            checker_draws += usize::from(std::ptr::eq(texture, &self.checker_bind_group));
+            pass.set_bind_group(2, Some(texture), &[]);
+            pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+            pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(
+                record.index_start..index_end,
+                0,
+                record.instance_start..instance_end,
+            );
+        }
+        checker_draws
     }
 
     fn render_views(
@@ -1100,22 +1260,29 @@ impl RouteRenderer {
                 stats.layer_hidden += 1;
                 continue;
             }
-            let Some(asset) = input.library.get(&placement.asset) else {
-                stats.pending_upload += 1;
-                continue;
-            };
-            if !asset.stats.has_geometry() {
-                stats.empty_culled += 1;
-                continue;
-            }
-            let aabb = asset.local_bounds().transformed(placement.world);
-            if !cull_visible(&aabb, input.pose, &frustum, &cull_settings, &mut stats) {
+            // Reject distant blocks before hashing asset paths or transforming submeshes.
+            if entity.bounds.distance_squared_to_point(input.pose.position)
+                > draw_distance * draw_distance
+            {
+                stats.distance_culled += 1;
                 continue;
             }
             let Some(gpu_asset) = self.gpu_assets.get(&placement.asset) else {
-                stats.pending_upload += 1;
+                if input
+                    .library
+                    .get(&placement.asset)
+                    .is_some_and(|a| !a.stats.has_geometry())
+                {
+                    stats.empty_culled += 1;
+                } else {
+                    stats.pending_upload += 1;
+                }
                 continue;
             };
+            let aabb = gpu_asset.bounds.transformed(placement.world);
+            if !cull_visible(&aabb, input.pose, &frustum, &cull_settings, &mut stats) {
+                continue;
+            }
             stats.visible_placements += 1;
             let order = match entity.kind {
                 EntityKind::Ground => DrawLayer::Ground,
@@ -1129,8 +1296,26 @@ impl RouteRenderer {
                 if part.submeshes.is_empty() {
                     continue;
                 }
+                if gpu_asset.parts.len() > 1
+                    && !is_aabb_visible(
+                        &part.bounds.transformed(placement.world),
+                        input.pose,
+                        &frustum,
+                        &cull_settings,
+                    )
+                {
+                    continue;
+                }
                 let base = placement.world * part.local;
                 let mut instance = InstanceRaw::from_world(base, input.pose.position, [1.0; 4]);
+                if input.settings.smooth_straight
+                    && !gpu_asset.animated
+                    && matches!(order, DrawLayer::Rail(0))
+                {
+                    instance.curve =
+                        self.original_curves
+                            .preview(input.scene, entity, gpu_asset.bounds);
+                }
                 instance.uv_bias[0] = part.uv_shift[0] as f32;
                 instance.uv_bias[1] = part.uv_shift[1] as f32;
                 // Push underlays away by a small relative amount, independent
@@ -1145,7 +1330,7 @@ impl RouteRenderer {
                         continue;
                     };
                     for range in &mesh.ranges {
-                        if asset.stats.animated {
+                        if gpu_asset.animated {
                             layer
                                 .entry((mesh_id, range.pipeline))
                                 .or_default()
@@ -1171,16 +1356,14 @@ impl RouteRenderer {
                 let Some(gpu) = self.gpu_assets.get(key) else {
                     continue;
                 };
-                if let Some(asset) = input.library.get(key) {
-                    if !cull_visible(
-                        &asset.local_bounds().transformed(extra.world),
-                        input.pose,
-                        &frustum,
-                        &cull_settings,
-                        &mut stats,
-                    ) {
-                        continue;
-                    }
+                if !cull_visible(
+                    &gpu.bounds.transformed(extra.world),
+                    input.pose,
+                    &frustum,
+                    &cull_settings,
+                    &mut stats,
+                ) {
+                    continue;
                 }
                 for part in &gpu.parts {
                     let mut instance = InstanceRaw::from_world(
@@ -1224,6 +1407,12 @@ impl RouteRenderer {
         for entity in &input.scene.entities {
             if !input.settings.visibility.layers.is_visible(entity.layer) {
                 stats.layer_hidden += entity.procedural.len();
+                continue;
+            }
+            if entity.procedural.is_empty()
+                || entity.bounds.distance_squared_to_point(input.pose.position)
+                    > draw_distance * draw_distance
+            {
                 continue;
             }
             for instance in &entity.procedural {
@@ -1476,43 +1665,35 @@ impl RouteRenderer {
                 pass.draw(0..3, 0..1);
                 stats.draw_calls += 1;
             }
-            for record in &draws {
-                let Some(pipeline) = self.mesh_pipelines.get(&(record.pipeline, record.rail))
-                else {
-                    continue;
-                };
-                let Some(mesh) = self.gpu_meshes.get(record.mesh_id) else {
-                    continue;
-                };
-                let Some(index_end) = record.index_start.checked_add(record.index_count) else {
-                    continue;
-                };
-                let Some(instance_end) = record.instance_start.checked_add(record.instance_count)
-                else {
-                    continue;
-                };
-                let Some(instance_byte_start) =
-                    u64::from(record.instance_start).checked_mul(InstanceRaw::SIZE)
-                else {
-                    continue;
-                };
-                let Some(instance_byte_end) =
-                    u64::from(instance_end).checked_mul(InstanceRaw::SIZE)
-                else {
-                    continue;
-                };
-                pass.set_pipeline(pipeline);
-                pass.set_bind_group(0, &self.globals_bind_group, &[]);
-                pass.set_bind_group(1, &mesh.material_bind_group, &[]);
-                pass.set_bind_group(2, self.texture_bind_group(&mesh.texture), &[]);
-                pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
-                pass.set_vertex_buffer(
-                    1,
-                    self.instance_buffer
-                        .slice(instance_byte_start, instance_byte_end),
-                );
-                pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(record.index_start..index_end, 0, 0..record.instance_count);
+            // Instance transforms and uniforms change independently of the draw
+            // list. Record once after two identical lists. A moving camera
+            // with changing visibility stays on the direct drawing path.
+            if draws != self.previous_draws || draws.is_empty() {
+                self.bundle = None;
+                self.previous_draws = draws;
+                stats.checker_draws = self.record_meshes(&mut pass, &self.previous_draws);
+            } else {
+                if self.bundle.is_none() {
+                    let mut bundle = self.device.create_render_bundle_encoder(
+                        &wgpu::RenderBundleEncoderDescriptor {
+                            label: Some("bve-visible-geometry"),
+                            color_formats: &[Some(OFFSCREEN_COLOR_FORMAT)],
+                            depth_stencil: Some(wgpu::RenderBundleDepthStencil {
+                                format: DEPTH_FORMAT,
+                                depth_read_only: false,
+                                stencil_read_only: true,
+                            }),
+                            sample_count: 1,
+                            multiview: None,
+                        },
+                    );
+                    let checkers = self.record_meshes(&mut bundle, &draws);
+                    self.bundle = Some((bundle.finish(&Default::default()), checkers));
+                }
+                if let Some((bundle, checkers)) = &self.bundle {
+                    stats.checker_draws = *checkers;
+                    pass.execute_bundles([bundle]);
+                }
             }
             if !depth_lines.is_empty() {
                 pass.set_pipeline(&self.line_depth_pipeline);

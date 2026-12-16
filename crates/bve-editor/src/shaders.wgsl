@@ -41,6 +41,8 @@ struct MeshVertexInput {
     @location(6) normal: vec3<f32>,
     @location(7) uv: vec2<f32>,
     @location(8) uv_bias: vec4<f32>,
+    @location(9) inv_radius: f32,
+    @location(10) block_length: f32,
 };
 
 struct MeshVertexOutput {
@@ -59,7 +61,19 @@ fn vs_mesh(input: MeshVertexInput) -> MeshVertexOutput {
         input.model_2,
         input.model_3,
     );
-    let world_position = model * vec4<f32>(input.position, 1.0);
+    var local = input.position;
+    if input.inv_radius != 0.0 {
+        // LH forward is -Z here. Use the horizontal chord (excluding grade).
+        // Rationalize the difference of circle ordinates to avoid cancellation.
+        let t = clamp(-local.z / input.block_length, 0.0, 1.0);
+        let chord = length(input.model_2.xz) * input.block_length;
+        let k = input.inv_radius;
+        let h = 0.5 * chord * k;
+        let u = (2.0 * t - 1.0) * h;
+        let denom = sqrt(max(0.0, 1.0 - u*u)) + sqrt(max(0.0, 1.0 - h*h));
+        local.x -= k * chord * chord * t * (1.0 - t) / max(denom, 0.00001);
+    }
+    let world_position = model * vec4<f32>(local, 1.0);
     var output: MeshVertexOutput;
     output.clip_position = globals.view_proj * world_position;
     // Chord fitting scales local Z independently. Use the cofactor matrix

@@ -1,239 +1,199 @@
-//! Shared CPU/GPU block geometry. Stationing and attachment chords stay native.
-use bve_core::{RailIndex, TrackPos, TrackSpline};
-use bve_formats::{Face, Mesh, Vertex};
-use glam::{DMat4, DVec3};
-use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::Arc;
+//! Preview metadata only. Original mesh vertices, pick geometry and source files stay rigid.
+use crate::{
+    geom::Aabb,
+    scene::{Entity, EntityKind, RouteScene},
+};
+use bve_core::TrackPos;
+use std::collections::HashMap;
 
-// Quantise local frames to 0.1 micrometre for sharing along constant curves.
-const SCALE: f64 = 1e7;
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct Bend {
-    length: u64,
-    digest: u64,
-    frames: Arc<[[i64; 12]]>,
-}
+#[derive(Default)]
+pub(crate) struct OriginalCurves(HashMap<u64, f64>);
 
-// Asset lookups happen per visible placement per frame. Hash the large
-// frame array once and retain structural comparison for collision safety.
-impl Hash for Bend {
-    fn hash<H: Hasher>(&self, h: &mut H) {
-        h.write_u64(self.length);
-        h.write_u64(self.digest);
+impl OriginalCurves {
+    pub fn capture(scene: &RouteScene) -> Self {
+        Self(
+            scene
+                .spline
+                .samples()
+                .iter()
+                .map(|sample| (sample.track_pos.0.to_bits(), sample.radius.0))
+                .collect(),
+        )
     }
-}
-impl Bend {
-    pub fn new(
-        s: &TrackSpline,
-        rail: RailIndex,
-        start: f64,
-        length: f64,
-        world: DMat4,
-    ) -> Option<Self> {
-        let inv = world.inverse();
-        let sample = |p| s.secondary_rail_at(rail, TrackPos(p));
-        let a = sample(start)?;
-        let b = sample(start + length)?;
-        let point = |v: &bve_core::SecondaryRailFollower| {
-            let (sin, cos) = v.primary.yaw.0.sin_cos();
-            v.primary.world_position
-                + DVec3::new(v.offset.x.0 * cos, v.offset.y.0, -v.offset.x.0 * sin)
-        };
-        let from = point(&a);
-        let to = point(&b);
-        let rise = to.y - from.y;
-        let prev = sample(start - length).map_or(rise, |v| from.y - point(&v).y);
-        let next = sample(start + length * 2.).map_or(rise, |v| point(&v).y - to.y);
-        let slope0 = (prev + rise) * 0.5;
-        let slope1 = (next + rise) * 0.5;
-        let delta = b.offset.x.0 - a.offset.x.0;
-        let slope_x0 =
-            sample(start - length).map_or(delta, |v| (b.offset.x.0 - v.offset.x.0) * 0.5);
-        let slope_x1 =
-            sample(start + length * 2.).map_or(delta, |v| (v.offset.x.0 - a.offset.x.0) * 0.5);
-        let angle = (b.primary.yaw.0 - a.primary.yaw.0).abs();
-        if angle < 1e-10
-            && (rise - prev).abs()
-                + (rise - next).abs()
-                + delta.abs()
-                + slope_x0.abs()
-                + slope_x1.abs()
-                < 1e-7
-            && (from - world.w_axis.truncate()).length() < 1e-7
-            && (to - world.transform_point3(DVec3::Z * length)).length() < 1e-7
+
+    // Only preview changed blocks. Reverting an edit or undoing it restores rigid placement.
+    pub fn preview(&self, scene: &RouteScene, entity: &Entity, bounds: Aabb) -> [f32; 2] {
+        if entity.kind != EntityKind::Rail
+            || entity.rail != 0
+            || bounds.min.x >= 0.
+            || (bounds.min.x + bounds.max.x).abs() > 0.001
+            || bounds.min.z.abs() > 0.01
+            || (bounds.max.z - scene.block_length).abs() > 0.01
         {
-            return None;
+            return [0.; 2];
         }
-        let n = if angle > 0.15 { 32 } else { 16 };
-        let mut frames = Vec::with_capacity(n + 1);
-        for i in 0..=n {
-            let u = i as f64 / n as f64;
-            let v = sample(start + length * u)?;
-            let (sin, cos) = v.primary.yaw.0.sin_cos();
-            let right = DVec3::new(cos, 0., -sin);
-            let forward = DVec3::new(sin, 0., cos);
-            let hermite = |d: f64, m0: f64, m1: f64| {
-                let aa = m0 + m1 - 2. * d;
-                let bb = 3. * d - 2. * m0 - m1;
-                (
-                    u * (m0 + u * (bb + u * aa)),
-                    m0 + u * (2. * bb + 3. * aa * u),
-                )
-            };
-            let (dy, vy) = hermite(rise, slope0, slope1);
-            let (dx, vx) = hermite(delta, slope_x0, slope_x1);
-            let x = a.offset.x.0 + dx;
-            let mut p = v.primary.world_position + right * x;
-            p.y = from.y + dy;
-            // Use the same endpoint sample on both sides of a joint.
-            let horizontal = length / (1. + v.primary.slope.powi(2)).sqrt();
-            let z = (forward * (horizontal * (1. - x * v.primary.curvature))
-                + right * vx
-                + DVec3::Y * vy)
-                .try_normalize()?;
-            let side = DVec3::Y.cross(z).try_normalize()?;
-            let mut frame = [0; 12];
-            for (j, t) in [
-                inv.transform_point3(p),
-                inv.transform_vector3(side),
-                inv.transform_vector3(z.cross(side)),
-                inv.transform_vector3(z),
-            ]
-            .iter()
-            .enumerate()
-            {
-                frame[j * 3..j * 3 + 3]
-                    .copy_from_slice(&t.to_array().map(|q| (q * SCALE).round() as i64));
-            }
-            frames.push(frame);
-        }
-        let mut hash = DefaultHasher::new();
-        frames.hash(&mut hash);
-        Some(Self {
-            digest: hash.finish(),
-            length: length.to_bits(),
-            frames: frames.into(),
-        })
-    }
-    fn warp(&self, mut v: Vertex) -> Vertex {
-        let length = f64::from_bits(self.length);
-        let z = v.position.z.clamp(0., length);
-        let u = z / length * (self.frames.len() - 1) as f64;
-        let i = (u.floor() as usize).min(self.frames.len() - 2);
-        let vec = |j: usize| {
-            let get = |k: usize| {
-                DVec3::new(
-                    self.frames[k][j] as f64,
-                    self.frames[k][j + 1] as f64,
-                    self.frames[k][j + 2] as f64,
-                ) / SCALE
-            };
-            get(i).lerp(get(i + 1), u - i as f64)
+        let Some(sample) = scene.spline.follow(TrackPos(entity.track_pos)) else {
+            return [0.; 2];
         };
-        let rotate = |p: DVec3| vec(3) * p.x + vec(6) * p.y + vec(9) * p.z;
-        v.position = vec(0) + rotate(v.position - DVec3::Z * z);
-        v.normal = rotate(v.normal).normalize_or_zero();
-        v
-    }
-    pub fn apply(&self, mesh: &mut Mesh) {
-        let step = f64::from_bits(self.length) / (self.frames.len() - 1) as f64;
-        for part in &mut mesh.submeshes {
-            let old = std::mem::take(&mut part.vertices);
-            for face in std::mem::take(&mut part.faces) {
-                let mut poly: Vec<_> = face
-                    .indices
-                    .iter()
-                    .filter_map(|&i| old.get(i as usize).copied())
-                    .collect();
-                if poly.len() < 3 {
-                    continue;
-                }
-                let emit = |p: &[Vertex], part: &mut bve_formats::SubMesh| {
-                    if p.len() < 3 {
-                        return;
-                    }
-                    let base = part.vertices.len() as u32;
-                    part.vertices.extend(p.iter().map(|v| self.warp(*v)));
-                    part.faces.push(Face {
-                        indices: (base..part.vertices.len() as u32).collect(),
-                        double_sided: face.double_sided,
-                    })
-                };
-                let min = poly
-                    .iter()
-                    .map(|v| v.position.z)
-                    .fold(f64::INFINITY, f64::min);
-                let max = poly
-                    .iter()
-                    .map(|v| v.position.z)
-                    .fold(f64::NEG_INFINITY, f64::max);
-                for i in 1..self.frames.len() - 1 {
-                    let z = step * i as f64;
-                    if z <= min + 1e-8 || z >= max - 1e-8 {
-                        continue;
-                    }
-                    let (mut lo, mut hi) = (vec![], vec![]);
-                    for (&a, &b) in poly.iter().zip(poly.iter().cycle().skip(1)) {
-                        let d = a.position.z - z;
-                        let e = b.position.z - z;
-                        if d <= 0. {
-                            lo.push(a)
-                        }
-                        if d >= 0. {
-                            hi.push(a)
-                        }
-                        if d * e < 0. {
-                            let t = d / (d - e);
-                            let cut = Vertex::with_attributes(
-                                a.position.lerp(b.position, t),
-                                a.normal.lerp(b.normal, t),
-                                a.uv.lerp(b.uv, t),
-                            );
-                            lo.push(cut);
-                            hi.push(cut)
-                        }
-                    }
-                    emit(&lo, part);
-                    poly = hi;
-                }
-                emit(&poly, part)
-            }
+        if sample.curvature == 0.
+            || self.0.is_empty()
+            || self.0.get(&entity.track_pos.to_bits()) == Some(&sample.radius.0)
+        {
+            return [0.; 2];
         }
+        [sample.curvature as f32, scene.block_length as f32]
     }
 }
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn split_long_faces_and_share_graded_joints() -> anyhow::Result<()> {
-        use anyhow::Context;
-        for radius in [-80, 300] {
-            let doc = bve_core::RouteDocument::from_text(
-                "arc.csv",
-                &format!(
-                    "With Track\n0,.Curve {radius},.RailStart 5;4;0\n25,.Pitch 45,.Curve 0,.Rail 5;5;1\n50,.Rail 5;6;1\n75,.Pitch 0"
-                ),
-            )?;
-            let s = doc
-                .index()
-                .integrate(bve_core::IntegrationOptions::to(TrackPos(75.)))?;
-            for id in [RailIndex(0), RailIndex(5)] {
-                let bend = |start| Bend::new(&s, id, start, 25., DMat4::IDENTITY).context("curve");
-                let b = bend(0.)?;
-                let mut mesh = Mesh::new();
-                let mut part = bve_formats::SubMesh::new(None);
-                for (x, z) in [(-1., 0.), (1., 0.), (1., 25.), (-1., 25.)] {
-                    part.vertices.push(Vertex::new(DVec3::new(x, 0., z)))
-                }
-                part.faces.push(Face::new(vec![0, 1, 2, 3]));
-                mesh.submeshes.push(part);
-                b.apply(&mut mesh);
-                assert!(mesh.submeshes[0].faces.len() >= 16);
-                let warp = |b: &Bend, z| b.warp(Vertex::new(DVec3::new(1., 3., z))).position;
-                assert!(warp(&b, 25.).distance(warp(&bend(25.)?, 0.)) < 1e-6);
-                assert!(warp(&b, 12.5).distance(warp(&b, 0.).lerp(warp(&b, 25.), 0.5)) > 0.2);
+
+#[test]
+fn rigid_jobs_and_signed_shader_midpoints() -> anyhow::Result<()> {
+    use anyhow::Context;
+    use glam::DVec3;
+    let dir = tempfile::tempdir()?;
+    std::fs::write(dir.path().join("rail.b3d"), "[MeshBuilder]\n")?;
+    let scene = |r: f64| -> anyhow::Result<_> {
+        let doc = bve_core::RouteDocument::from_text(dir.path().join("route.csv"),
+        &format!("With Structure\n.Rail(0) rail.b3d\n.WallL(0) rail.b3d\n.DikeR(0) rail.b3d\nWith Track\n0,.Rail 2;4;0;0,.Wall 0;-1;0,.Dike 0;1;0,.Curve {r},.Pitch 32\n25,.Curve {}\n50,.Curve {r}\n100,.Curve 0", -r))?;
+        RouteScene::build(&doc)
+    };
+    let original = OriginalCurves::capture(&scene(0.)?);
+    let bounds = Aabb::from_corners(DVec3::NEG_X, DVec3::new(1., 1., 25.));
+    for r in [-300., 300.] {
+        let scene = scene(r)?;
+        assert_eq!(scene.asset_keys.len(), 1);
+        assert!(scene.placements.len() >= 12);
+        let unchanged = OriginalCurves::capture(&scene);
+        for p in &scene.placements {
+            let e = &scene.entities[p.entity];
+            assert_eq!(unchanged.preview(&scene, e, bounds), [0.; 2]);
+            let [k, length] = original.preview(&scene, e, bounds);
+            if e.kind != EntityKind::Rail || e.rail != 0 {
+                assert_eq!(k, 0.);
+                continue;
             }
+            if e.track_pos >= 100. {
+                continue;
+            }
+            let midpoint = scene
+                .spline
+                .follow(TrackPos(e.track_pos + 12.5))
+                .context("midpoint")?;
+            let half = (p.world.z_axis.x.hypot(p.world.z_axis.z) as f32) * length * 0.5;
+            let x = -k * half * half / (1. + (1. - (half * k).powi(2)).sqrt());
+            assert!(x as f64 * midpoint.radius.0 < 0.);
+            assert!(
+                p.world
+                    .transform_point3(DVec3::new(x as f64, 0., 12.5))
+                    .distance(midpoint.world_position)
+                    < 0.001
+            );
+            assert_eq!(
+                original.preview(&scene, e, bounds.expanded(DVec3::X * 1.1)),
+                [0.; 2]
+            );
         }
-        Ok(())
     }
+    Ok(())
+}
+
+#[test]
+fn gpu_rail_midpoint_tracks_the_spline_and_invalidates_paused_views() -> anyhow::Result<()> {
+    use crate::{
+        asset::{load_assets_blocking, AssetLibrary},
+        camera::CameraPose,
+        paths::LoadContext,
+        renderer::{FrameInput, RenderSettings, RouteRenderer},
+    };
+    use anyhow::Context;
+    use glam::DVec3;
+    let dir = tempfile::tempdir()?;
+    // The red centre marker is 4 cm wide. The two end markers establish
+    // the full block's bounds, outside the top-down camera's field of view.
+    let mut mesh = String::from("CreateMeshBuilder\nSetColor,255,0,0\n");
+    for (i, z) in [0., 12.48, 24.96].into_iter().enumerate() {
+        for (x, dz) in [(-0.02, 0.), (0.02, 0.), (0.02, 0.04), (-0.02, 0.04)] {
+            mesh.push_str(&format!("AddVertex,{x},0,{}\n", z + dz));
+        }
+        let n = i * 4;
+        mesh.push_str(&format!("AddFace2,{n},{},{},{}\n", n + 1, n + 2, n + 3));
+    }
+    std::fs::write(dir.path().join("marker.csv"), mesh)?;
+    let doc = |radius: i32| {
+        bve_core::RouteDocument::from_text(
+        dir.path().join("route.csv"),
+        &format!("With Structure\n.Rail(0) marker.csv\nWith Track\n0,.Curve {radius}\n25,.Curve 0\n50")
+    )
+    };
+    let original = doc(0)?;
+    let baseline = RouteScene::build(&original)?;
+    let gpu = crate::headless::create_gpu_context()?;
+    let mut renderer = RouteRenderer::new(&gpu.device, &gpu.queue);
+    renderer.original_curves = OriginalCurves::capture(&baseline);
+    let mut library = AssetLibrary::new();
+    for result in load_assets_blocking(&baseline.asset_keys, &LoadContext::from_document(&original))
+    {
+        library.insert(result);
+    }
+    renderer.upload_all(&library);
+    renderer.ensure_target(1536, 768);
+    for radius in [-300, 300] {
+        let mut scene = RouteScene::build(&doc(radius)?)?;
+        scene.refresh_bounds(&library);
+        let world = scene.placements.first().context("primary rail")?.world;
+        let centre = world.transform_point3(DVec3::Z * 12.5);
+        let pose = CameraPose::from_basis(
+            centre + DVec3::Y,
+            DVec3::NEG_Y,
+            world.z_axis.truncate(),
+            0.7,
+            0.1,
+            100.,
+        )
+        .context("camera")?;
+        let midpoint = scene
+            .spline
+            .follow(TrackPos(12.5))
+            .context("spline")?
+            .world_position;
+        renderer.invalidate_view();
+        for enabled in [false, true] {
+            let settings = RenderSettings {
+                smooth_straight: enabled,
+                alignment: false,
+                fullbright: true,
+                sky: false,
+                ..Default::default()
+            };
+            let input = FrameInput {
+                scene: &scene,
+                library: &library,
+                pose: &pose,
+                settings: &settings,
+                selected_entity: None,
+            };
+            assert!(renderer.paused_frame(&input).is_some());
+            assert!(renderer.paused_frame(&input).is_none());
+            let data = renderer.read_target_rgba().map_err(anyhow::Error::msg)?;
+            let mut sum = 0.;
+            let mut count = 0.;
+            for (i, rgba) in data.chunks_exact(4).enumerate() {
+                if rgba[0] > 200 && rgba[1] < 20 && rgba[2] < 20 {
+                    sum += (i % 1536) as f64 + 0.5;
+                    count += 1.;
+                }
+            }
+            assert!(count > 100.);
+            let x = (sum / count - 768.) * (0.35_f64).tan() / 384.;
+            let expected = if enabled {
+                (midpoint - centre).dot(pose.right)
+            } else {
+                0.
+            };
+            assert!(
+                (x - expected).abs() < 0.001,
+                "radius {radius}, enabled {enabled}: {x} vs {expected}"
+            );
+        }
+    }
+    Ok(())
 }

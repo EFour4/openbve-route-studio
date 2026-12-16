@@ -1196,7 +1196,7 @@ fn parse_include(lines: &[RawLine], span: SectionSpan, source_path: &Path) -> Re
                 })?;
             }
         } else {
-            files.push(trimmed.to_owned());
+            files.push(crate::text::trim_reference(trimmed).to_owned());
         }
     }
     Ok(IncludeBlock {
@@ -1329,7 +1329,7 @@ fn parse_refresh_rate(value: &str) -> FieldResult<f64> {
 fn parse_states(value: &str) -> Vec<String> {
     value
         .split(',')
-        .map(str::trim)
+        .map(crate::text::trim_reference)
         .filter(|state| !state.is_empty())
         .map(str::to_owned)
         .collect()

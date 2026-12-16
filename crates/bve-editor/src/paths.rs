@@ -17,6 +17,8 @@ pub struct LoadContext {
     pub route_dir: PathBuf,
     /// Discovered `Railway/Object` roots, in resolution order.
     pub object_roots: Vec<PathBuf>,
+    /// Rail sources preserve builder order even when shared with other tables.
+    pub rail_sources: std::collections::HashSet<PathBuf>,
 }
 
 impl LoadContext {
@@ -33,6 +35,14 @@ impl LoadContext {
             .unwrap_or_default();
         Self {
             route_dir,
+            rail_sources: document
+                .index()
+                .assets
+                .entries()
+                .iter()
+                .filter(|e| e.kind == bve_core::AssetKind::Structure(bve_core::StructureKind::Rail))
+                .map(|e| crate::asset::normalize_fs_path(&e.resolved_path))
+                .collect(),
             object_roots: document.asset_roots().object_roots().to_vec(),
         }
     }
@@ -47,7 +57,8 @@ impl LoadContext {
         reference: &str,
         fallback_extensions: &[&str],
     ) -> Option<PathBuf> {
-        let trimmed = reference.trim().trim_matches('"').trim_matches('\'');
+        let trimmed =
+            reference.trim_matches(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ';'));
         if trimmed.is_empty() {
             return None;
         }
@@ -78,6 +89,23 @@ impl LoadContext {
             }
         }
 
+        let relative = Path::new(normalized.trim_start_matches('/'));
+        if relative != requested {
+            candidates.push(base_dir.join(relative));
+        }
+        // Prefer authored locations. Search common sibling texture folders
+        // only within the pack, never a different route's train or scenery.
+        let texture_dirs = ["Textures", "Texture", "Tex"];
+        candidates.extend(texture_dirs.map(|name| base_dir.join(name).join(relative)));
+        for dir in base_dir.ancestors().skip(1).take(3) {
+            if dir.file_name().is_none_or(|n| {
+                n.eq_ignore_ascii_case("Object") || n.eq_ignore_ascii_case("Railway")
+            }) {
+                break;
+            }
+            candidates.push(dir.join(relative));
+            candidates.extend(texture_dirs.map(|name| dir.join(name).join(relative)));
+        }
         for candidate in &candidates {
             if let Some(found) = find_exact(candidate) {
                 return Some(found);
@@ -155,11 +183,30 @@ mod tests {
         let context = LoadContext {
             route_dir: root.path().join("Route"),
             object_roots: vec![obj],
+            ..Default::default()
         };
         let resolved = context.resolve_reference(&mesh_dir, r"..\Tex\tree.png", &["png", "bmp"]);
         let expected = fs::canonicalize(tex_dir.join("Tree.PNG")).ok();
         assert!(resolved.is_some());
         assert_eq!(resolved, expected);
+    }
+
+    #[test]
+    fn quoted_texture_in_sibling_folder() -> std::io::Result<()> {
+        let root = temp_dir();
+        let pack = root.path().join("Object/Station");
+        fs::create_dir_all(pack.join("Models"))?;
+        fs::create_dir_all(pack.join("Textures"))?;
+        let image = pack.join("Textures/Pillar.TGA");
+        fs::write(&image, [])?;
+        let ctx = LoadContext::default();
+        let found =
+            ctx.resolve_reference(&pack.join("Models"), "  \"Pillar.png\" ; ", &["bmp", "tga"]);
+        assert_eq!(
+            found.as_deref().map(|p| p.canonicalize()).transpose()?,
+            Some(image.canonicalize()?)
+        );
+        Ok(())
     }
 
     #[test]
@@ -176,6 +223,7 @@ mod tests {
         let context = LoadContext {
             route_dir: root.path().join("Route"),
             object_roots: vec![obj.clone()],
+            ..Default::default()
         };
         let resolved = context.resolve_reference(
             &root.path().join("Route"),

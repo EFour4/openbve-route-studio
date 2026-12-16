@@ -1,0 +1,303 @@
+//! Optional read-only fixture checks. Set BVE_EAST, BVE_TML and BVE_KW to
+//! route files. Captures are always written into the workspace's docs directory.
+use super::*;
+use anyhow::ensure;
+use eframe::egui_wgpu;
+use std::sync::Arc;
+
+const SIZE: [u32; 2] = [1600, 900];
+
+fn screen() -> egui::Rect {
+    egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(SIZE[0] as f32, SIZE[1] as f32))
+}
+
+fn capture(renderer: &RouteRenderer, name: &str) -> Result<()> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../docs")
+        .join(format!("m4_2_1-{name}.png"));
+    let data = renderer.read_target_rgba().map_err(anyhow::Error::msg)?;
+    image::save_buffer(path, &data, SIZE[0], SIZE[1], image::ColorType::Rgba8)?;
+    Ok(())
+}
+
+fn draw_ui(
+    output: &RouteRenderer,
+    app: &mut EditorApp,
+    ctx: &egui::Context,
+    events: Vec<egui::Event>,
+) -> Result<Vec<(String, egui::Pos2)>> {
+    let out = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(screen()),
+            events,
+            ..Default::default()
+        },
+        |ui| app.workspace_ui(ui),
+    );
+    let labels = out
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) => Some((t.galley.text().to_owned(), t.pos + egui::vec2(12., 7.))),
+            _ => None,
+        })
+        .collect();
+    let jobs = ctx.tessellate(out.shapes, out.pixels_per_point);
+    let state = &app.wgpu_state;
+    let mut paint = state.renderer.write();
+    let desc = egui_wgpu::ScreenDescriptor {
+        size_in_pixels: SIZE,
+        pixels_per_point: out.pixels_per_point,
+    };
+    for (id, tex) in out.textures_delta.set {
+        paint.update_texture(&state.device, &state.queue, id, &tex)
+    }
+    let mut encoder = state.device.create_command_encoder(&Default::default());
+    let commands = paint.update_buffers(&state.device, &state.queue, &mut encoder, &jobs, &desc);
+    let view = output
+        .target()
+        .context("offscreen")?
+        .color_texture()
+        .create_view(&wgpu::TextureViewDescriptor {
+            format: Some(state.target_format),
+            ..Default::default()
+        });
+    {
+        let mut pass = encoder
+            .begin_render_pass(&wgpu::RenderPassDescriptor {
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            })
+            .forget_lifetime();
+        paint.render(&mut pass, &jobs, &desc);
+    }
+    state
+        .queue
+        .submit(commands.into_iter().chain([encoder.finish()]));
+    for id in out.textures_delta.free {
+        paint.free_texture(&id)
+    }
+    Ok(labels)
+}
+
+fn timetable(output: &RouteRenderer, app: &mut EditorApp, ctx: &egui::Context) -> Result<()> {
+    app.workspace(3);
+    app.studio.table.page = 3;
+    for _ in 0..4 {
+        draw_ui(output, app, ctx, vec![])?;
+    }
+    capture(output, "timetable-tfo-stops")?;
+    app.studio.table.page = 2;
+    for _ in 0..3 {
+        draw_ui(output, app, ctx, vec![])?;
+    }
+    let labels = draw_ui(output, app, ctx, vec![])?;
+    let pos = labels
+        .iter()
+        .find(|(s, _)| s.starts_with("#1 ["))
+        .context("first service")?
+        .1;
+    let click = |app: &mut EditorApp, pos| -> Result<()> {
+        for pressed in [true, false] {
+            draw_ui(
+                output,
+                app,
+                ctx,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            )?;
+        }
+        Ok(())
+    };
+    click(app, pos)?;
+    for _ in 0..10 {
+        draw_ui(output, app, ctx, vec![])?;
+    }
+    let labels = draw_ui(output, app, ctx, vec![])?;
+    capture(output, "timetable-tfo-selector")?;
+    let second = labels
+        .iter()
+        .find(|(s, _)| s.starts_with("#2 ["))
+        .context("service #2")?
+        .1;
+    click(app, second)?;
+    ensure!(
+        app.studio.table.draft.xml() == app.studio.table.services[1].2.xml(),
+        "popup selection did not update the draft"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires local route packs and a GPU"]
+fn capture_real() -> Result<()> {
+    let gpu = headless::create_gpu_context()?;
+    println!("{}", gpu.adapter_summary);
+    let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let painter = egui_wgpu::Renderer::new(&gpu.device, format, Default::default());
+    let state = egui_wgpu::RenderState {
+        adapter: gpu.adapter,
+        available_adapters: vec![],
+        device: gpu.device.clone(),
+        queue: gpu.queue,
+        target_format: format,
+        renderer: Arc::new(egui::epaint::mutex::RwLock::new(painter)),
+        surface_config: egui_wgpu::SurfaceConfig::HIGH_THROUGHPUT,
+    };
+    let ctx = egui::Context::default();
+    install_cjk(&ctx);
+    ctx.set_visuals(egui::Visuals::dark());
+    studio::typography(&ctx, 1.);
+    let mut output = RouteRenderer::new(&state.device, &state.queue);
+    output.ensure_target(SIZE[0], SIZE[1]);
+    let raw_ctx = egui::Context::default();
+    let mut app = EditorApp::with_renderer(state);
+    app.studio.rate = 1.;
+    app.studio.distance = 5.;
+    app.locale = Locale::ZhHantHk;
+    app.locale.select(&ctx);
+    for var in ["BVE_EAST", "BVE_TML", "BVE_KW"] {
+        let Some(path) = std::env::var_os(var) else {
+            continue;
+        };
+        let start = Instant::now();
+        app.load_route(Path::new(&path), false)?;
+        app.workspace(0);
+        while app.streaming {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            app.poll_stream();
+            app.upload_pending();
+            ensure!(start.elapsed().as_secs() < 120, "stream timeout");
+        }
+        let r = app.route.as_ref().context("route")?;
+        app.renderer.upload_all(&r.library);
+        println!(
+            "{var} {}/{} jobs, {} services, {} GPU meshes, load {:.2}s",
+            app.asset_events,
+            app.planned_jobs,
+            app.studio.table.services.len(),
+            app.renderer.gpu_mesh_count(),
+            start.elapsed().as_secs_f64()
+        );
+        ensure!(app.asset_events == app.planned_jobs && r.library.failed_count() == 0);
+        app.settings.alignment = false;
+        ensure!(app.renderer.uploaded_asset_count() == r.library.loaded_count());
+        let views = match var {
+            "BVE_EAST" => vec![
+                ("ver2022-sht-textures", 27047., -3.55, 3.15, 0.055),
+                ("ver2022-lmc", 340., -2., 3.2, -0.06),
+            ],
+            "BVE_TML" => vec![
+                ("tmldn-taw", 46850., -1., 3.3, -0.07),
+                ("tmldn-smooth-viaduct", 47000., -1., 3.3, -0.07),
+                ("tmldn-river", 47250., -1., 6., -0.13),
+            ],
+            _ => vec![("kwun-tong", 840., 0., 2.6, -0.06)],
+        };
+        for (name, at, x, y, grade) in views {
+            let f = app
+                .route
+                .as_ref()
+                .context("route")?
+                .scene
+                .spline
+                .follow(TrackPos(at))
+                .context("position")?;
+            let pose = CameraPose::from_basis(
+                f.world_position + f.side * x + DVec3::Y * y,
+                f.direction + DVec3::Y * grade,
+                DVec3::Y,
+                0.92,
+                0.1,
+                120000.,
+            )
+            .context("pose")?;
+            app.renderer.ensure_target(SIZE[0], SIZE[1]);
+            if let Some(id) = app.texture_id.take() {
+                app.wgpu_state.renderer.write().free_texture(&id);
+            }
+            let mut elapsed = Instant::now();
+            let mut cpu = 0.;
+            // Give lazy animation programs time to compile before sampling.
+            const WARM: usize = 90;
+            const FRAMES: usize = 120;
+            for i in 0..WARM + FRAMES {
+                if i == WARM {
+                    gpu.device.poll(wgpu::PollType::wait_indefinitely())?;
+                    elapsed = Instant::now()
+                }
+                let _ = raw_ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen()),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let res = ui.allocate_rect(screen(), egui::Sense::hover());
+                        app.update_extras(ui, &res, screen(), pose);
+                    },
+                );
+                let r = app.route.as_ref().context("route")?;
+                app.renderer.upload_all(&r.library);
+                app.last_stats = app.renderer.render(&FrameInput {
+                    scene: &r.scene,
+                    library: &r.library,
+                    pose: &pose,
+                    settings: &app.settings,
+                    selected_entity: None,
+                });
+                if i >= WARM {
+                    cpu += app.last_stats.total_ms;
+                }
+            }
+            gpu.device.poll(wgpu::PollType::wait_indefinitely())?;
+            let stats = &app.last_stats;
+            let fps = FRAMES as f64 / elapsed.elapsed().as_secs_f64();
+            println!(
+                "{name} full redraw {fps:.1} FPS, {:.2} ms mean CPU, {} draws, {} visible, {} checker draws, {} texture failures",
+                cpu / FRAMES as f64, stats.draw_calls,stats.visible_instances,stats.checker_draws,app.renderer.failed_texture_count()
+            );
+            capture(&app.renderer, name)?;
+            if var == "BVE_EAST" {
+                ensure!(stats.checker_draws == 0 && app.renderer.failed_texture_count() == 0);
+            }
+            app.mode = CameraMode::FreeFly;
+            app.fly = free_from_pose(&pose);
+            app.track_pos = at;
+            for _ in 0..12 {
+                draw_ui(&output, &mut app, &ctx, vec![])?;
+            }
+            gpu.device.poll(wgpu::PollType::wait_indefinitely())?;
+            let start = Instant::now();
+            for _ in 0..60 {
+                draw_ui(&output, &mut app, &ctx, vec![])?;
+            }
+            gpu.device.poll(wgpu::PollType::wait_indefinitely())?;
+            println!(
+                "{name} paused workspace {:.1} FPS",
+                60. / start.elapsed().as_secs_f64()
+            );
+        }
+        if var == "BVE_EAST" {
+            ensure!(app.studio.table.services.len() == 19);
+            timetable(&output, &mut app, &ctx)?
+        }
+    }
+    ensure!(pollster::block_on(scope.pop()).is_none());
+    Ok(())
+}

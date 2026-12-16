@@ -19,7 +19,7 @@ serde = { version = "1.0.230", features = ["derive"] }
 thiserror = "2.0.21"
 encoding_rs = "0.8.35"
 chardetng = "0.1.17"
-image = { version = "0.25.8", default-features = false, features = ["png", "bmp", "jpeg", "gif"] }
+image = { version = "0.25.8", default-features = false, features = ["png", "bmp", "jpeg", "gif", "dds", "tga", "tiff"] }
 tempfile = "3.23"
 anyhow = "1.0"
 bytemuck = { version = "1.25.2", features = ["derive"] }

@@ -1163,12 +1163,12 @@ impl Parser<'_> {
             CommandKind::LoadTexture => {
                 let daytime = args
                     .first()
-                    .map(|token| token.trim())
+                    .map(|token| crate::text::trim_reference(token))
                     .filter(|token| !token.is_empty())
                     .map(str::to_owned);
                 let nighttime = args
                     .get(1)
-                    .map(|token| token.trim())
+                    .map(|token| crate::text::trim_reference(token))
                     .filter(|token| !token.is_empty())
                     .map(str::to_owned);
                 if daytime.is_none() && nighttime.is_none() {

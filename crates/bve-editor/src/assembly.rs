@@ -336,6 +336,7 @@ mod tests {
         LoadContext {
             route_dir: dir.to_path_buf(),
             object_roots: vec![dir.to_path_buf()],
+            ..Default::default()
         }
     }
 

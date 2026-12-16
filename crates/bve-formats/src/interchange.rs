@@ -41,6 +41,16 @@ fn ext(path: &Path) -> String {
         .to_string_lossy()
         .to_ascii_lowercase()
 }
+struct DirectXPack(polysmelt::assets::Folder);
+impl polysmelt::assets::Assets for DirectXPack {
+    fn find(&self, reference: &str, dir: &Path) -> Option<std::path::PathBuf> {
+        let name = crate::text::trim_reference(reference).replace('\\', "/");
+        self.0
+            .find(name.trim_start_matches('/'), dir)
+            .or_else(|| dir.parent().and_then(|parent| self.0.find(&name, parent)))
+    }
+}
+
 /// Import with an optional extra reflection (e.g. LH OBJ) and user unit multiplier.
 pub fn load(path: &Path, scale: f64, flip: bool) -> Result<Import> {
     if !scale.is_finite() || scale <= 0. {
@@ -54,7 +64,24 @@ pub fn load(path: &Path, scale: f64, flip: bool) -> Result<Import> {
                 o3d(&fs::read(path).map_err(|e| error(path, e))?).map_err(|e| error(path, e))?
         }
         _ => {
-            let data = polysmelt::open(path)
+            let source = if ext(path) == "x" {
+                let dir = path.parent().unwrap_or(Path::new("."));
+                let pack = DirectXPack(polysmelt::assets::Folder::new(dir));
+                let bytes = fs::read(path).map_err(|e| error(path, e))?;
+                if bytes.get(8..12) == Some(b"txt ") {
+                    let text = crate::read_text_file(path, None)?;
+                    polysmelt::Loader::new().read_with(
+                        text.text.into_bytes(),
+                        &path.to_string_lossy(),
+                        &pack,
+                    )
+                } else {
+                    polysmelt::Loader::new().open_with(path, &pack)
+                }
+            } else {
+                polysmelt::open(path)
+            };
+            let data = source
                 .and_then(|d| d.flatten(polysmelt::document::Pose::Rest))
                 .map_err(|e| error(path, e))?
                 .ok_or_else(|| error(path, "no static geometry"))?;

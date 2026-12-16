@@ -29,18 +29,22 @@ track geometry. `bve-formats` reads meshes, materials and animation formulas.
 `bve-mesh-ops` builds profiles and lofts. `bve-editor` connects editing tools,
 CPU picking and a camera-relative wgpu renderer through eframe.
 
-## Milestone 4.2
+## Milestone 4.2.1
 
-[Viewport](docs/m4_2-clean-ui-dpi.png) · [Crossover](docs/m4_2-smooth-curve-crossover.png) ·
-[Platform doors](docs/m4_2-psd-open-preview.png) · [Train graph](docs/m4_2-scalable-diagram.png)
+[Tai Wai](docs/m4_2_1-tmldn-taw.png) · [Platform exit](docs/m4_2_1-tmldn-smooth-viaduct.png) ·
+[River viaduct](docs/m4_2_1-tmldn-river.png) · [Sha Tin PIDS](docs/m4_2_1-ver2022-sht-textures.png) ·
+[Lok Ma Chau](docs/m4_2_1-ver2022-lmc.png) · [Whampoa](docs/m4_2_1-kwun-tong.png)
 
 - **Edit → Preferences → Interface** changes language and scales the OS DPI
   by 75–200%. **Q** selects, **W/E/G** move, rotate or slide along a rail.
   **T** toggles the labelled tool shelf. Open the simulation drawer above
   the status strip for time, doors, distance, speed and signal controls.
-- Rail, wall and dike meshes use subdivided arc sections with smooth vertical
-  interpolation. Range edits of at least 75 m ease curvature and grade by
-  default. Turn easing off for an immediate change.
+- Rails, walls and dikes share source geometry across blocks. Each block
+  follows the 3D chord of its own rail. For edited curves, **平滑直軌彎度預覽**
+  in the overlay menu optionally bends existing vertices on symmetric,
+  block-length Rail 0 meshes in the vertex shader. A mesh with only end
+  vertices stays straight. Picking, saved geometry and secondary rails stay
+  on the chord. Range edits of at least 75 m ease curvature and grade by default.
 - **Crossover** starts on the main line. Click a start block, then a secondary
   rail at least 50 m ahead. Adjust the block mileages and target in the guide.
   The green ribbon shows the design path. Apply once and undo with **Ctrl+Z**.
@@ -54,9 +58,15 @@ CPU picking and a camera-relative wgpu renderer through eframe.
   to return to simulation values. Automatic doors use nearby scheduled station
   stops and AI dwell periods within 325 m on the matching rail. Explicit test
   inputs take precedence.
-- **Timetable & Traffic** supports Ctrl+wheel zoom, independent axis drags,
-  middle/right pan and a draggable splitter. Click a service or choose it from
-  the list, then use Solo. Opposing traffic is initially hidden.
+- **Timetable & Traffic** fills the central workspace. Use **切換為浮動視窗**
+  to float it over the route or **填滿工作區** to dock again. Drag the splitter
+  to balance the graph and table. Use Ctrl+wheel to zoom, drag an axis to
+  scale it, or pan with the middle or right button.
+- Click a train line or pick a [service](docs/m4_2_1-timetable-tfo-selector.png)
+  to open its waypoints. The selector includes each train in referenced XML
+  documents. Applying an edit preserves other services in the same file.
+  The [stop and timetable page](docs/m4_2_1-timetable-tfo-stops.png) previews
+  day and night images and shows the original CSV command on hover.
 
 ### Verification
 
@@ -67,12 +77,45 @@ southbound 2024 TGMT-EX route to include it in `cargo test --workspace`.
 The synthetic tests also check 50, 75 and 100 m turnouts with a changing
 offset, grade, curve and rotated FreeObj.
 
-The RTX 5070 Ti Vulkan check loaded 3,745 asset variants and 3,835 textures
-with zero failures and zero wgpu validation errors. The route index reported
-257 non-fatal diagnostics. The four 1600×900 window captures show the
-Traditional Chinese interface, the proposed route through UNI, open NHUH
-doors at 37,175 m and the train graph. Station labels are spaced to avoid
-overlap. Zoom the mileage axis to reveal closely spaced stops.
+### Real-route checks
+
+The release `--headless-check` runs used Vulkan on an RTX 5070 Ti with a
+1600×900 target and a 3,000 m draw distance. All planned jobs completed.
+All three runs had zero asset failures, texture decode failures and wgpu
+validation errors. Route diagnostics include unsupported commands kept in the CST.
+
+| Route | Completed jobs | Uploaded textures | TFO services | Route diagnostics |
+| --- | ---: | ---: | ---: | ---: |
+| East Rail southbound ver2022 R | 1,381 / 1,381 | 4,279 | 19 | 247 |
+| TMLDN 20144 | 2,957 / 2,957 | 7,581 | 36 | 505 |
+| Kwun Tong Line (2016) | 324 / 324 | 986 | 0 | 205 |
+
+Kwun Tong also reports 17 missing texture references on its C-Train models.
+These references have no matching file in the route pack. The loader keeps
+the diagnostic and avoids substituting artwork from other rolling stock.
+
+Set `BVE_EAST`, `BVE_TML` and `BVE_KW` to the respective CSV file paths and run
+`cargo test --release -p bve-editor --lib capture_real -- --ignored --nocapture`
+to refresh the screenshots in `docs/`. The test loads the routes read-only.
+It checks the rendered frames for checkerboard draws at Sha Tin and Lok Ma Chau,
+opens the service popup and selects the second train.
+
+The following measurements are from one isolated, uncapped offscreen run.
+Full redraws include culling, per-frame instance uploads and GPU rendering
+at a fixed camera with the clock paused. The renderer reuses wgpu commands
+when the draw list matches. Each sample uses 120 frames after 90 warm-up
+frames. CPU time covers the renderer only. The paused workspace column
+measures 60 complete egui frames compositing a retained 3D target.
+Camera movement, playback, streaming and display refresh can change these rates.
+
+| Location | Full redraw FPS | Mean CPU ms | Paused workspace FPS |
+| --- | ---: | ---: | ---: |
+| Tai Wai 46.850 km | 101.2 | 9.58 | 992.1 |
+| Tai Wai 47.000 km | 97.1 | 9.99 | 893.7 |
+| River viaduct 47.250 km | 96.2 | 10.07 | 873.3 |
+| Sha Tin 27.047 km | 144.5 | 6.75 | 1,590.1 |
+| Lok Ma Chau 0.340 km | 1,147.6 | 0.85 | 1,798.8 |
+| Whampoa 0.840 km | 536.8 | 1.79 | 1,153.6 |
 
 ## License
 
@@ -93,7 +136,7 @@ respective owners. See [Contributing](CONTRIBUTING.md) and [CI](.github/workflow
 | M3.2.3 | Legacy CSV defaults, VB6 numbers, recoverable indexing and Inspector diagnostics | Complete |
 | M4 | Track/beacon/signal gizmos, bitfield inspector, section/link visualisation, undo/redo | Ready for review |
 | M4.1 | Authoring workspaces, route protection, playback, alignment, imports, splines and traffic | In review with limitations below |
-| M4.2 | Track deformation, turnouts, animation bench, scalable graph and DPI-aware shell | In review |
+| M4.2.1 | Rigid rail instancing, edited-curve preview, turnouts, animation bench, scalable graph and DPI-aware shell | In review |
 | M5 | `Tab` local asset edit mode, mesh/UV/normal/colour-key tools and animated file editing | Not started |
 
 ## Workspace layout
@@ -891,7 +934,7 @@ glam (0.34.3). The UI opens in 繁體中文 unless the saved language is English
   ground height affect the common alignment. Drag the red or green handle for
   curve or grade. **在此軌道試乘** selects the rail for Track-Follow. Play with
   a nonzero cruise speed to advance the cab.
-- See [Milestone 4.2](#milestone-42) for the two-click crossover workflow.
+- See [Milestone 4.2.1](#milestone-421) for the two-click crossover workflow.
 - **物件庫面板** groups declarations by path and allows registration from the
   Object library. Drag the preview to orbit and scroll to zoom. In the viewport,
   rotate the ghost by wheel or **[ / ]**, offset it with **Shift+drag**, then
