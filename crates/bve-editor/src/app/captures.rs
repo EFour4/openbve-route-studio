@@ -1033,9 +1033,14 @@ fn benchmark_viewport(app: &mut EditorApp, start: f64) -> Result<()> {
     let snapshot =
         |graphics: &graphics::Viewport, renderer: &RouteRenderer, name: &str| -> Result<Vec<u8>> {
             let view = graphics.view(renderer.target().context("target")?);
-            let data = renderer
+            let mut data = renderer
                 .read_rgba(view.texture())
                 .map_err(anyhow::Error::msg)?;
+            // NGX and frame interpolation return RGB with unspecified alpha.
+            // The viewport is opaque. Compare RGB and preserve it in PNG viewers.
+            for pixel in data.chunks_exact_mut(4) {
+                pixel[3] = 255;
+            }
             let t = view.texture();
             image::save_buffer(
                 base.join(format!("compare-{name}.png")),

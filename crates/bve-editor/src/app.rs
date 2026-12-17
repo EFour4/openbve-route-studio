@@ -1394,6 +1394,11 @@ impl EditorApp {
         }
         if let Some(texture_id) = self.texture_id {
             let painter = ui.painter_at(rect);
+            // egui uses premultiplied alpha. The upscalers supply final RGB
+            // but may leave alpha at zero, so keep panel colours out of RGB.
+            if self.graphics.active() {
+                painter.rect_filled(rect, 0., egui::Color32::BLACK);
+            }
             painter.image(
                 texture_id,
                 rect,
