@@ -610,6 +610,38 @@ mod tests {
     use bve_core::{IntegrationMode, IntegrationOptions};
 
     #[test]
+    fn indexed_audio_and_signal_declarations_are_effective_and_reversible() -> Result<()> {
+        let text = "With Options
+.ObjectVisibility 1
+With Train
+.Run(5) 1
+.Rail(5) 2
+Train.Flange(5) 3
+With Route
+.Signal(1) 40
+With Track
+0,.Pitch 0
+";
+        let doc = RouteDocument::from_text("demo.csv", text)?;
+        let idx = doc.index();
+        assert!(idx.warnings.is_empty(), "{:?}", idx.warnings);
+        assert_eq!(idx.options.object_visibility, Some(1));
+        assert_eq!(idx.options.run_sounds[&5], 2);
+        assert_eq!(idx.options.flange_sounds[&5], 3);
+        assert_eq!(idx.options.signal_speeds[&1], 40.);
+        let mut h = History::new(doc);
+        let (next, _, moved) = change(
+            &h.doc,
+            &json!({"action":"insert","kind":"Train.Run","indices":[7],"arguments":[4]}),
+        )?;
+        h.transaction(next, None, &moved)?;
+        assert_eq!(h.doc.index().options.run_sounds[&7], 4);
+        h.step(false, None)?;
+        assert_eq!(h.doc.render_root(), text);
+        Ok(())
+    }
+
+    #[test]
     fn every_declaration_can_be_inserted_listed_updated_and_removed() -> Result<()> {
         let base = RouteDocument::from_text("route.csv", "With Track\n0,.Pitch 0\n100,.Pitch 0\n")?;
         assert_eq!(SPECS.len(), 70);

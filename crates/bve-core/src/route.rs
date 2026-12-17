@@ -46,6 +46,18 @@ pub struct RouteOptions {
     pub cant_behavior: CantBehavior,
     /// `Options.SectionBehavior`.
     pub section_behavior: SectionBehavior,
+    /// Explicit simulator object disposal mode. Studio retains its own viewport culling.
+    #[serde(default)]
+    pub object_visibility: Option<u8>,
+    /// Run sound index by rail type (Train.Run or Train.Rail).
+    #[serde(default)]
+    pub run_sounds: BTreeMap<i32, i32>,
+    /// Flange sound index by rail type.
+    #[serde(default)]
+    pub flange_sounds: BTreeMap<i32, i32>,
+    /// Signal aspect speed limits in authored speed units.
+    #[serde(default)]
+    pub signal_speeds: BTreeMap<i32, f64>,
     /// `Route.Gauge` converted to metres.
     pub gauge: Meters,
 }
@@ -58,6 +70,10 @@ impl Default for RouteOptions {
             block_length: DEFAULT_BLOCK_LENGTH,
             cant_behavior: CantBehavior::Unsigned,
             section_behavior: SectionBehavior::Default,
+            object_visibility: Default::default(),
+            run_sounds: Default::default(),
+            flange_sounds: Default::default(),
+            signal_speeds: Default::default(),
             gauge: DEFAULT_RAIL_GAUGE,
         }
     }
@@ -2309,6 +2325,10 @@ struct IndexBuilder {
     block_length: Meters,
     cant_behavior: CantBehavior,
     section_behavior: SectionBehavior,
+    object_visibility: Option<u8>,
+    run_sounds: BTreeMap<i32, i32>,
+    flange_sounds: BTreeMap<i32, i32>,
+    signal_speeds: BTreeMap<i32, f64>,
     gauge: Meters,
     with_prefix: Option<String>,
     current_track_pos: f64,
@@ -2334,6 +2354,10 @@ impl Default for IndexBuilder {
             block_length: DEFAULT_BLOCK_LENGTH,
             cant_behavior: CantBehavior::Unsigned,
             section_behavior: SectionBehavior::Default,
+            object_visibility: Default::default(),
+            run_sounds: Default::default(),
+            flange_sounds: Default::default(),
+            signal_speeds: Default::default(),
             gauge: DEFAULT_RAIL_GAUGE,
             with_prefix: None,
             current_track_pos: 0.0,
@@ -2547,6 +2571,62 @@ impl IndexBuilder {
             return Ok(());
         }
 
+        // Indexed declarations have two separate pieces of data, e.g.
+        // Train.Run(5) 2. Do not feed them to the simple Track argument parser.
+        if (namespace.eq_ignore_ascii_case("Train") || namespace.eq_ignore_ascii_case("Route"))
+            && expanded.contains('(')
+        {
+            if let Some((head, _)) = expanded.split_once('(') {
+                let key = head
+                    .trim_end()
+                    .split_once('.')
+                    .map(|(_, s)| s.to_ascii_lowercase())
+                    .unwrap_or_default();
+                let signal = namespace.eq_ignore_ascii_case("Route") && key == "signal";
+                if signal
+                    || (namespace.eq_ignore_ascii_case("Train")
+                        && matches!(key.as_str(), "run" | "rail" | "flange"))
+                {
+                    let (index, tail) = crate::assets::parse_indexed_head(
+                        source,
+                        &expanded[head.len()..],
+                        "declaration index",
+                    )
+                    .map_err(|e| source.error(e))?;
+                    let value = tail
+                        .trim_start_matches('=')
+                        .split(';')
+                        .next()
+                        .unwrap_or_default()
+                        .trim();
+                    // parse_indexed_head validates a nonnegative i32.
+                    let index = index as i32;
+                    if signal {
+                        let limit = source.number(value, "signal speed")?;
+                        if limit < 0. {
+                            return Err(source.error("negative signal speed"));
+                        }
+                        self.signal_speeds.insert(index, limit);
+                    } else {
+                        let sound = if value.is_empty() {
+                            0
+                        } else {
+                            parse_i32(value, "sound index", source)?
+                        };
+                        if sound < 0 {
+                            return Err(source.error("negative sound index"));
+                        }
+                        let table = if key == "flange" {
+                            &mut self.flange_sounds
+                        } else {
+                            &mut self.run_sounds
+                        };
+                        table.insert(index, sound);
+                    }
+                    return Ok(());
+                }
+            }
+        }
         if self.parse_cycle(expanded, source)?
             || self
                 .environment
@@ -2906,6 +2986,13 @@ impl IndexBuilder {
                         return Err(source.error("Options.CantBehavior must be 0 or 1"));
                     }
                 };
+            }
+            "options.objectvisibility" => {
+                let mode = optional_i64(invocation, raw, 0, 0, "object visibility", source)?;
+                if !(0..=3).contains(&mode) {
+                    return Err(source.error("Options.ObjectVisibility must be 0–3"));
+                }
+                self.object_visibility = Some(mode as u8);
             }
             "options.sectionbehavior" => {
                 let value = optional_i64(invocation, raw, 0, 0, "section behavior", source)?;
@@ -3332,6 +3419,10 @@ impl IndexBuilder {
             block_length: self.block_length,
             cant_behavior: self.cant_behavior,
             section_behavior: self.section_behavior,
+            object_visibility: self.object_visibility,
+            run_sounds: self.run_sounds,
+            flange_sounds: self.flange_sounds,
+            signal_speeds: self.signal_speeds,
             gauge: self.gauge,
         };
         self.environment

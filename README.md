@@ -402,7 +402,7 @@ the GUI. MCP clients can inspect them with `inspect_asset_mesh`.
 | `get_editor_status`, `open_route`, `reload` | Read selection, native camera, GPU and stream progress. Pass `path` to open. Opening and reloading refuse to discard unsaved changes. |
 | `get_recent_logs`, `list_route_warnings` | Optional `limit`. Logs also accept `level` and `keyword`. |
 | `get_diagnostics`, `jump_to_source` | Read the diagnostic report or jump to a loaded source by exact `file` and one-based `line`. |
-| `get_route_settings`, `edit_route_settings` | Read units, gauge, block length, cant and section modes and lighting. Change gauge, block length, modes or lighting. |
+| `get_route_settings`, `edit_route_settings` | Read units, gauge, block length, cant and section modes, lighting, object visibility, rail sound mappings and signal speeds. Use `edit_route_command` for visibility, sounds and signal speeds. Change gauge, block length, modes or lighting. |
 | `query_track_frame`, `teleport_camera` | Pass `track_pos` in metres. Query returns native f64 pose, radius, pitch, cant and active rails. Teleport accepts an optional `rail`. |
 | `inspect_block_entities` | Pass inclusive `start_m` and `end_m` for scene entities and source commands. |
 | `select_entity`, `clear_selection`, `pick_viewport` | Select by scene entity `id`, clear the Inspector, or pick a pixel using `x`, `y`, `width` and `height`. A miss clears the selection. |
@@ -557,7 +557,7 @@ objects is not implemented. The draw distance stays unchanged during playback.
 
 ### Verification
 
-**Main branch · 17 December 2026.** On Windows the workspace suite passed 532 tests with eight skipped by default. Separate MCP runs covered all 48 tools and six resources over stdio and the GUI bridge (228 and 227 requests respectively). On an RTX 5070 Ti, KCR East Rail v2.5 loaded all 181 assets with zero wgpu validation errors. Studio produced identical track frames and 1280 × 720 PNGs from the original RW and the exported CSV at 9.7 and 32.6 km. These checks cover Studio playback geometry only. Verify the converted route in openBVE before distributing it.
+**Main branch · 17 December 2026.** On Windows the workspace suite passed 533 tests with eight skipped by default. Separate MCP runs covered all 48 tools and six resources over stdio and the GUI bridge (228 and 227 requests respectively). On an RTX 5070 Ti, KCR East Rail v2.5 loaded all 181 assets with zero wgpu validation errors. Studio produced identical track frames and 1280 × 720 PNGs from the original RW and the exported CSV at 9.7 and 32.6 km. These checks cover Studio playback geometry only. Verify the converted route in openBVE before distributing it.
 
 **Milestone 5** was checked on Windows with an RTX 5070 Ti using Vulkan.
 The workspace suite passed 498 tests with five opt-in tests or examples skipped.

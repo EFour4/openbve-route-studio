@@ -334,7 +334,7 @@ tool_timeout_sec = 240
 | `get_editor_status`、`open_route`、`reload` | 查看選取項目、鏡頭、GPU 和載入進度。以 `path` 開啟路線。如有未儲存的變更，編輯器會拒絕開啟或重新載入路線。 |
 | `get_recent_logs`、`list_route_warnings` | 可用 `limit` 限制筆數。日誌另支援 `level` 和 `keyword`。 |
 | `get_diagnostics`、`jump_to_source` | 取得診斷報告，或用已載入的來源檔路徑 `file` 及由 1 起算的行號 `line` 定位。 |
-| `get_route_settings`、`edit_route_settings` | 查看路線單位、軌距、區塊長度、超高及閉塞區間模式、光照。可修改軌距、區塊長度、模式及光照。 |
+| `get_route_settings`、`edit_route_settings` | 查看路線單位、軌距、區塊長度、超高及閉塞區間模式、光照、物件顯示模式、路軌音效對照及信號限速。後三項請用 `edit_route_command` 修改。可修改軌距、區塊長度、模式及光照。 |
 | `query_track_frame`、`teleport_camera` | 以 `track_pos` 指定里程。查詢傳回原生左手座標系的 `f64` 位置及方向、半徑、坡度、超高和有效軌道。移動鏡頭時可指定 `rail`。 |
 | `inspect_block_entities` | 傳入 `start_m` 及 `end_m`，列出該範圍內的場景物件和來源指令，範圍包括兩端。 |
 | `select_entity`、`clear_selection`、`pick_viewport` | 用 `id` 選取場景物件、取消選取，或以 `x`、`y`、`width` 和 `height` 指定視口像素。點選空白處會取消選取。 |
@@ -476,7 +476,7 @@ Windows 可能會阻止 Cargo 取代正在執行的檔案，重新編譯前請�
 
 ## 驗證
 
-**主分支 · 2026 年 12 月 17 日**。Windows 工作區測試通過 532 項，預設略過八項。另透過標準輸入輸出及圖形介面橋接分別發出 228 及 227 個 MCP 請求，涵蓋全部 48 個工具及六項資源。使用 RTX 5070 Ti 載入九廣東鐵 v2.5 的全部 181 個物件檔，沒有 wgpu 驗證錯誤。工作室在 9.7 及 32.6 公里處分別比較 RW 原檔與匯出 CSV，兩者軌道位置、方向及 1280 × 720 PNG 截圖均完全相同。發佈路線前請另在 openBVE 實測。
+**主分支 · 2026 年 12 月 17 日**。Windows 工作區測試通過 533 項，預設略過八項。另透過標準輸入輸出及圖形介面橋接分別發出 228 及 227 個 MCP 請求，涵蓋全部 48 個工具及六項資源。使用 RTX 5070 Ti 載入九廣東鐵 v2.5 的全部 181 個物件檔，沒有 wgpu 驗證錯誤。工作室在 9.7 及 32.6 公里處分別比較 RW 原檔與匯出 CSV，兩者軌道位置、方向及 1280 × 720 PNG 截圖均完全相同。發佈路線前請另在 openBVE 實測。
 
 **里程碑 5** 在 Windows 使用 RTX 5070 Ti 及 Vulkan 驗證。工作區有 498 項測試通過，預設略過五項測試或範例。另行執行的 MCP 測試透過標準輸入輸出及圖形介面橋接分別發出 160 個請求，涵蓋全部 44 個工具及六項資源。外置 Studio 指令及兩張沙田站截圖測試亦已通過。
 

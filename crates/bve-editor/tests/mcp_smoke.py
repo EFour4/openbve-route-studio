@@ -125,7 +125,7 @@ with tempfile.TemporaryDirectory() as tmp:
         "[Object]\nStates = triangle.csv\nTranslateXFunction = leftdoors\n"
     )
     path.write_text(
-        "; preserve\nStructure.FreeObj(7) triangle.csv\nStructure.FreeObj(8) door.animated\nWith Track\n0,.RailStart 5;4;0;0,.Curve 0,.Pitch 0\n50,.Section 0;2;4\n100,.FreeObj 0;7;0;1;00.0, ; retain\n120,.FreeObj 0;8;0;1\n150,.Sta SHT;12.0000;12.0010;0;L;0;0;;20;100\n160,.Stop 0;5;5;0\n200,.RailEnd 5\n300,.Pitch 0\n"
+        "; preserve\nTrain.Run(5) 2,Train.Flange(5) 3,Route.Signal(1) 40,Options.ObjectVisibility 1\nStructure.FreeObj(7) triangle.csv\nStructure.FreeObj(8) door.animated\nWith Track\n0,.RailStart 5;4;0;0,.Curve 0,.Pitch 0\n50,.Section 0;2;4\n100,.FreeObj 0;7;0;1;00.0, ; retain\n120,.FreeObj 0;8;0;1\n150,.Sta SHT;12.0000;12.0010;0;L;0;0;;20;100\n160,.Stop 0;5;5;0\n200,.RailEnd 5\n300,.Pitch 0\n"
     )
 
     def tree():
@@ -187,7 +187,7 @@ with tempfile.TemporaryDirectory() as tmp:
             argument_index=0,
             value=400,
         )
-        call("jump_to_source", file=str(path), line=7)
+        call("jump_to_source", file=str(path), line=8)
         call("search_assets")
         assert call("list_object_declarations", kind="freeobj")["total"] == 2
         animated = next(v for v in block["entities"] if "animated" in str(v["asset"]))
@@ -280,7 +280,9 @@ with tempfile.TemporaryDirectory() as tmp:
         check("create_crossover", start_m=25, end_m=125, target_rail=5)
         check(
             "edit_route_settings",
-            lambda _: call("get_route_settings")["gauge_mm"] == 1520,
+            lambda _: (s := call("get_route_settings"))["gauge_mm"] == 1520
+            and s["run_sounds"] == {"5": 2} and s["flange_sounds"] == {"5": 3}
+            and s["signal_speeds"] == {"1": 40} and s["object_visibility"] == 1,
             gauge_mm=1520,
             signed_cant=True,
             ambient=[90, 80, 100],

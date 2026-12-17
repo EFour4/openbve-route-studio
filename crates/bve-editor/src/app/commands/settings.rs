@@ -9,6 +9,8 @@ fn snapshot(doc: &RouteDocument) -> Value {
     json!({"gauge_mm":opt.gauge.0*1000.,"block_length_m":opt.block_length.0,"units_of_length":opt.units_of_length,
         "unit_of_speed":opt.unit_of_speed,"signed_cant":opt.cant_behavior==CantBehavior::Signed,
         "simplified_sections":opt.section_behavior==SectionBehavior::Simplified,
+        "object_visibility":opt.object_visibility,"run_sounds":opt.run_sounds,
+        "flange_sounds":opt.flange_sounds,"signal_speeds":opt.signal_speeds,
         "ambient":light.ambient,"diffuse":light.diffuse,"light_direction":[light.pitch.0,light.yaw.0],
         "sources":index.settings.iter().map(|(key,src)|json!({"name":key,"node_id":src.node.0})).collect::<Vec<_>>()})
 }
