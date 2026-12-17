@@ -134,6 +134,26 @@ impl EditorApp {
     }
 
     fn configure_view(&mut self, a: &Value) -> Result<Value> {
+        use graphics::{Quality, Upscale};
+        let mut graphics = self.studio.prefs.graphics;
+        if let Some(i) = choice(a, "upscaling", &["native", "fsr", "dlss"])? {
+            graphics.upscale = [Upscale::Native, Upscale::Fsr, Upscale::Dlss][i];
+            if graphics.upscale == Upscale::Dlss {
+                ensure!(
+                    self.graphics.available(),
+                    "DLSS requires Vulkan and the RTX build"
+                );
+                graphics.generate = false;
+            }
+        }
+        if let Some(i) = choice(a, "quality", &["quality", "balanced", "performance"])? {
+            graphics.quality = [Quality::High, Quality::Balanced, Quality::Performance][i];
+        }
+        toggle(a, "frame_gen", &mut graphics.generate);
+        ensure!(
+            !graphics.generate || graphics.upscale != Upscale::Dlss,
+            "Frame Gen unavailable with DLSS"
+        );
         let r = &mut self.settings;
         let distance = bounded(
             a,
@@ -143,6 +163,7 @@ impl EditorApp {
             MAX_DRAW_DISTANCE_M,
         )?;
         r.exposure = bounded(a, "exposure", r.exposure as f64, 0.5, 2.5)? as f32;
+        self.studio.prefs.graphics = graphics;
         r.draw_distance_m = distance;
         toggle(a, "grid", &mut r.visibility.show_grid);
         toggle(
@@ -164,7 +185,7 @@ impl EditorApp {
         toggle(a, "signals_sections", &mut l.signals_sections);
         toggle(a, "stations", &mut l.stations);
         Ok(
-            json!({"draw_distance_m":distance,"exposure":r.exposure,"grid":r.visibility.show_grid,
+            json!({"graphics":graphics,"backend":format!("{:?}",self.wgpu_state.adapter.get_info().backend),"dlss_available":self.graphics.available(),"draw_distance_m":distance,"exposure":r.exposure,"grid":r.visibility.show_grid,
             "rail_overlay":r.visibility.procedural_rails_overlay,"sky":r.sky,"fullbright":r.fullbright,"gradient_only":r.gradient_only,
             "alignment":r.alignment,"smooth_straight":r.smooth_straight,"compass":self.studio.prefs.compass,
             "rails":l.rails,"free_objects":l.free_objects,"scenery":l.scenery,"beacons":l.beacons,"signals_sections":l.signals_sections,"stations":l.stations}),

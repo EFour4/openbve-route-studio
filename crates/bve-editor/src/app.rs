@@ -61,8 +61,10 @@ mod alignment;
 #[cfg(test)]
 mod captures;
 mod commands;
+mod companion;
 mod console;
 mod conversion;
+mod graphics;
 #[path = "legacy.rs"]
 mod legacy;
 mod local;
@@ -70,8 +72,10 @@ mod local;
 pub mod mcp;
 mod objects;
 mod playback;
+mod route_fields;
 mod studio;
 mod timetable;
+mod track_editor;
 mod tutorial;
 mod workbench;
 use crate::asset::AssetKey;
@@ -128,6 +132,11 @@ pub struct EditorApp {
     edit_asset: Option<PathBuf>,
     reload_notice: serde_json::Value,
     panels: PanelCache,
+    command_tab: Option<bool>,
+    track_editor: track_editor::Panel,
+    route_fields: route_fields::Panel,
+    companion: companion::Panel,
+    graphics: graphics::Viewport,
     console: console::StudioConsole,
     bridge: Option<mcp::Bridge>,
     offscreen: bool,
@@ -236,6 +245,11 @@ impl EditorApp {
             edit_asset: None,
             reload_notice: serde_json::json!({"revision":0}),
             panels: Default::default(),
+            command_tab: None,
+            track_editor: Default::default(),
+            route_fields: Default::default(),
+            companion: Default::default(),
+            graphics: Default::default(),
             console: Default::default(),
             bridge: None,
             offscreen: false,
@@ -397,6 +411,9 @@ impl EditorApp {
         self.work.no_backup = !self.studio.prefs.backup;
         self.work.gizmo.snap = self.studio.prefs.snap;
         self.studio.open_route(&document, &scene);
+        self.track_editor = Default::default();
+        self.route_fields = Default::default();
+        self.graphics.reset();
         self.route = Some(LoadedRoute {
             history: crate::edits::History::new(document),
             route_warnings,
@@ -1224,7 +1241,17 @@ impl EditorApp {
         }
         let width = (rect.width() * ppp).round().max(1.0) as u32;
         let height = (rect.height() * ppp).round().max(1.0) as u32;
-        let recreated = self.renderer.ensure_target(width, height);
+        let options = if self.local.is_some() {
+            Default::default()
+        } else {
+            self.studio.prefs.graphics
+        };
+        let recreated = self.graphics.prepare(
+            &self.wgpu_state,
+            &mut self.renderer,
+            options,
+            [width, height],
+        );
         if recreated
             || self.texture_id.is_none()
             || self.registered_generation != self.renderer.target_generation()
@@ -1232,13 +1259,7 @@ impl EditorApp {
             let generation = self.renderer.target_generation();
             if let Some(target) = self.renderer.target() {
                 // egui samples gamma bytes. A second sRGB decode here darkens the viewport.
-                let view =
-                    target
-                        .color_texture()
-                        .create_view(&eframe::wgpu::TextureViewDescriptor {
-                            format: Some(eframe::wgpu::TextureFormat::Rgba8Unorm),
-                            ..Default::default()
-                        });
+                let view = self.graphics.view(target);
                 let mut renderer = self.wgpu_state.renderer.write();
                 if let Some(id) = self.texture_id {
                     renderer.update_egui_texture_from_wgpu_texture(
@@ -1339,9 +1360,18 @@ impl EditorApp {
             settings: &self.settings,
             selected_entity: self.selected,
         };
-        if self.studio.play || self.streaming {
-            self.last_stats = self.renderer.render(&input);
-        } else if let Some(stats) = self.renderer.paused_frame(&input) {
+        let can_generate = !self.streaming
+            && !self.studio.play
+            && !captured
+            && self.work.placing.is_none()
+            && !ui.input(|i| i.pointer.primary_down());
+        if let Some(stats) = self.graphics.draw(
+            &self.wgpu_state,
+            &mut self.renderer,
+            &input,
+            self.studio.play || self.streaming,
+            can_generate,
+        ) {
             self.last_stats = stats;
         }
 
@@ -1477,6 +1507,11 @@ impl EditorApp {
             self.sync_mode(self.mode_before_ui);
         }
 
+        if self.companion.guard_close(&ctx) {
+            self.browser.open = false;
+            self.studio.settings = false;
+            return;
+        }
         self.shell(ui);
         self.tutorial_panel(ui);
         self.console_panel(ui);
@@ -2033,6 +2068,9 @@ pub fn run_gui(route: Option<PathBuf>) -> Result<()> {
             desc
         });
     }
+    let graphics = studio::prefs()
+        .graphics
+        .configure(&mut native_options.wgpu_options.wgpu_setup);
     let result = eframe::run_native(
         "openBVE 3D 路線與物件工作室",
         native_options,
@@ -2041,7 +2079,8 @@ pub fn run_gui(route: Option<PathBuf>) -> Result<()> {
                 .wgpu_render_state
                 .clone()
                 .ok_or_else(|| anyhow!("eframe did not create a wgpu render state"))?;
-            let app = EditorApp::new(cc, wgpu_state, route.clone());
+            let mut app = EditorApp::new(cc, wgpu_state, route.clone());
+            app.graphics = graphics;
             Ok(Box::new(app))
         }),
     );

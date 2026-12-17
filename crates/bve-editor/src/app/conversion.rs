@@ -125,6 +125,7 @@ impl EditorApp {
             .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("rw")));
         if let Some(source) = current.or_else(pick_source) {
             self.studio.settings = false;
+            self.companion.open = false;
             self.studio.converter = Some(Converter::preview(source));
         }
     }
@@ -137,7 +138,9 @@ impl EditorApp {
                 return;
             }
         }
-        if let Some(converter) = &mut self.studio.converter {
+        if self.companion.open {
+            self.companion.show(ui, self.locale);
+        } else if let Some(converter) = &mut self.studio.converter {
             let mut close = false;
             egui::Panel::right("legacy-converter")
                 .resizable(true)
@@ -154,6 +157,29 @@ impl EditorApp {
             if close {
                 self.studio.converter = None;
             }
+        } else if let Some(mut track) = self.command_tab.filter(|_| self.route.is_some()) {
+            let l = self.locale;
+            let mut open = true;
+            egui::Panel::right("command-editor")
+                .resizable(true)
+                .default_size(430.)
+                .size_range(330.0..=640.0)
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.selectable_value(&mut track, true, tr(l, "Track commands", "軌道指令"));
+                        ui.selectable_value(&mut track, false, tr(l, "Route commands", "路線指令"));
+                        if ui.button(tr(l, "Close", "關閉")).clicked() {
+                            open = false;
+                        }
+                    });
+                    ui.separator();
+                    if track {
+                        self.track_commands(ui);
+                    } else {
+                        self.route_fields_ui(ui);
+                    }
+                });
+            self.command_tab = open.then_some(track);
         } else if inspector {
             self.draw_inspector(ui);
         }

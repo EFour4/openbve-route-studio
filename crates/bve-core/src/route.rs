@@ -98,6 +98,28 @@ impl RouteLoadOptions {
     }
 }
 
+/// Linear fog in metres. A non-increasing range disables fog.
+#[derive(Default, Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RouteFog {
+    /// Start and end distance, independent of Options.UnitOfLength.
+    pub range: [f64; 2],
+    /// Display-space colour.
+    pub color: [u8; 3],
+}
+
+/// A single explicit lighting change, kept in source order at equal mileage.
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum AtmosphereChange {
+    /// Diffuse skylight.
+    Ambient([u8; 3]),
+    /// Direct sunlight.
+    Diffuse([u8; 3]),
+    /// Sun pitch and yaw.
+    Direction(AngleDegrees, AngleDegrees),
+    /// Fog settings.
+    Fog(RouteFog),
+}
+
 /// Daylight and cylindrical sky settings in native route coordinates.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Environment {
@@ -109,6 +131,9 @@ pub struct Environment {
     pub pitch: AngleDegrees,
     /// Clockwise light azimuth.
     pub yaw: AngleDegrees,
+    /// Ordered local changes for editor preview.
+    #[serde(default)]
+    pub changes: Vec<(TrackPos, AtmosphereChange)>,
     /// Ordered Track.Back selections.
     pub backgrounds: Vec<(TrackPos, BackgroundIndex)>,
     /// Cylinder repeats by sky index.
@@ -124,6 +149,7 @@ impl Default for Environment {
             diffuse: [160; 3],
             pitch: AngleDegrees(60.),
             yaw: AngleDegrees(-0.5_f64.atan().to_degrees()),
+            changes: Vec::new(),
             backgrounds: Vec::new(),
             repetitions: BTreeMap::new(),
             preserve_aspect: BTreeMap::new(),
@@ -134,9 +160,42 @@ impl Default for Environment {
 impl Environment {
     /// Vector towards the sun, opposite to the authored direction of light.
     pub fn sun(&self) -> glam::DVec3 {
-        let (sp, cp) = self.pitch.0.to_radians().sin_cos();
-        let (sy, cy) = self.yaw.0.to_radians().sin_cos();
+        Self::sun_at(self.pitch, self.yaw)
+    }
+    fn sun_at(pitch: AngleDegrees, yaw: AngleDegrees) -> glam::DVec3 {
+        let (sp, cp) = pitch.0.to_radians().sin_cos();
+        let (sy, cy) = yaw.0.to_radians().sin_cos();
         glam::DVec3::new(-cp * sy, sp, -cp * cy)
+    }
+
+    /// Current static light and fog values at the supplied mileage. The
+    /// preview steps between authored changes and does not play dynamic XML.
+    pub fn at(&self, pos: TrackPos) -> ([u8; 3], [u8; 3], glam::DVec3, RouteFog) {
+        let mut ambient = None;
+        let mut diffuse = None;
+        let mut sun = None;
+        let mut fog = None;
+        let end = self.changes.partition_point(|(p, _)| *p <= pos);
+        for &(_, change) in self.changes[..end].iter().rev() {
+            match change {
+                AtmosphereChange::Ambient(v) if ambient.is_none() => ambient = Some(v),
+                AtmosphereChange::Diffuse(v) if diffuse.is_none() => diffuse = Some(v),
+                AtmosphereChange::Direction(x, y) if sun.is_none() => {
+                    sun = Some(Self::sun_at(x, y))
+                }
+                AtmosphereChange::Fog(v) if fog.is_none() => fog = Some(v),
+                _ => {}
+            }
+            if ambient.is_some() && diffuse.is_some() && sun.is_some() && fog.is_some() {
+                break;
+            }
+        }
+        (
+            ambient.unwrap_or(self.ambient),
+            diffuse.unwrap_or(self.diffuse),
+            sun.unwrap_or_else(|| self.sun()),
+            fog.unwrap_or_default(),
+        )
     }
 
     fn background_option(
@@ -210,6 +269,72 @@ pub struct RouteWarning {
     pub message: String,
 }
 
+/// Additional CSV/RW Track commands accepted by the 1.14.1.4 dispatcher.
+/// Includes commands already evaluated outside the geometry index (Turn, Back,
+/// announcements). Argument order is native. "types" denotes a variable tail.
+pub const TRACK_EXTENSIONS: &[(&str, &str)] = &[
+    ("Accuracy", "accuracy"),
+    ("Turn", "ratio"),
+    ("Adhesion", "adhesion"),
+    ("Brightness", "brightness"),
+    ("Fog", "start end red green blue"),
+    ("Relay", "x y yaw pitch roll"),
+    (
+        "Destination",
+        "type structure next_destination previous_destination trigger_once x y yaw pitch roll",
+    ),
+    ("Transponder", "type section payload x y yaw pitch roll"),
+    ("Tr", "type section payload x y yaw pitch roll"),
+    ("ATSSn", ""),
+    ("ATSP", ""),
+    ("Pattern", "type speed"),
+    ("PLimit", "speed"),
+    ("StationXML", "station_xml"),
+    ("Buffer", ""),
+    ("Marker", "marker_file distance"),
+    ("TextMarker", "text distance color"),
+    ("Back", "background"),
+    ("Background", "background"),
+    ("Announce", "sound speed"),
+    ("AnnounceAll", "sound speed"),
+    ("RailAnnounce", "rail sound speed"),
+    ("RailAnnounceAll", "rail sound speed"),
+    ("Doppler", "sound x y"),
+    ("DopplerAll", "sound x y"),
+    ("MicSound", "x y backward forward"),
+    ("PreTrain", "time"),
+    ("PointOfInterest", "rail x y yaw pitch roll text"),
+    ("POI", "rail x y yaw pitch roll text"),
+    ("HornBlow", "type structure trigger_once x y yaw pitch roll"),
+    ("Rain", "intensity structure"),
+    ("Snow", "intensity structure"),
+    ("DynamicLight", "light_set"),
+    ("DirectionalLight", "red green blue"),
+    ("AmbientLight", "red green blue"),
+    ("LightDirection", "theta phi"),
+    ("PatternObj", "pattern rail spacing span x y types"),
+    ("PatternEnd", "pattern"),
+    (
+        "Switch",
+        "rail rail2 initial_setting spring_return switch_name track_name track2_name",
+    ),
+    (
+        "SwitchT",
+        "rail rail2 initial_setting spring_return switch_name track_name track2_name",
+    ),
+    ("PlayerPath", "rail rail2 switch_name"),
+    ("RailLimit", "rail speed post course"),
+    ("RailBuffer", "rail affects_ai"),
+    ("RailAccuracy", "rail accuracy"),
+    ("RailAdhesion", "rail adhesion"),
+    (
+        "PowerSupply",
+        "rail supply current voltage amps contact_height",
+    ),
+    ("PowerSupplyEnd", "rail supply"),
+    ("RailSound", "sound_index"),
+];
+
 /// Rebuilt semantic view of all active, recognized Track commands, sorted by
 /// track position with source order preserved for ties.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -225,6 +350,13 @@ pub struct RouteIndex {
     /// Active setting names and their source expressions, in evaluation order.
     #[serde(default)]
     pub settings: Vec<(String, CommandOrigin)>,
+    /// Active non-Track source candidates in expansion order, including the
+    /// inherited With namespace and one-based line for indexed declarations.
+    #[serde(default)]
+    pub header_sources: Vec<(String, CommandOrigin, usize)>,
+    /// Heading derived from Options.StartingDirection (X, Z).
+    #[serde(default)]
+    pub initial_yaw: crate::AngleRadians,
     /// Pole run changes in track order.
     pub poles: Vec<crate::PoleCommand>,
     /// Route-level interpretation options.
@@ -270,6 +402,9 @@ pub struct RouteIndex {
     /// Discrete Track.Turn heading changes at block boundaries, in radians.
     #[serde(default)]
     pub turns: Vec<(TrackPos, crate::AngleRadians)>,
+    /// Active Track expressions that are editable without a scene entity.
+    #[serde(default)]
+    pub extra_track: Vec<(TrackPos, CommandOrigin)>,
     /// Primary alignment constructed from curve/pitch/height commands.
     pub alignment: TrackAlignment,
     /// Secondary rail lifetimes and offset control points.
@@ -284,18 +419,18 @@ impl RouteIndex {
     /// or zero for an empty route.
     #[must_use]
     pub fn extent(&self) -> TrackPos {
-        self.commands
-            .iter()
-            .map(|command| command.track_pos)
-            .chain(self.turns.iter().map(|t| t.0))
-            .chain(
-                self.traffic
-                    .iter()
-                    .filter(|v| v.name == "track.pretrain" || v.is_announcement())
-                    .map(|v| v.position),
-            )
+        self.track_nodes()
+            .map(|(p, _)| p)
             .max_by(|left, right| left.0.total_cmp(&right.0))
             .unwrap_or(TrackPos::ZERO)
+    }
+
+    /// All authored Track expressions, including directives without geometry.
+    pub fn track_nodes(&self) -> impl Iterator<Item = (TrackPos, CommandOrigin)> + '_ {
+        self.commands
+            .iter()
+            .map(|c| (c.track_pos, c.origin))
+            .chain(self.extra_track.iter().copied())
     }
 
     /// Returns the recognized command at a CST node.
@@ -314,7 +449,8 @@ impl RouteIndex {
     /// optional smooth PCHIP mode.
     pub fn integrate(&self, options: IntegrationOptions) -> Result<TrackSpline> {
         let options = options.with_block_length(self.options.block_length);
-        let mut spline = TrackSpline::integrate_route(&self.alignment, options, &self.turns)?;
+        let mut spline =
+            TrackSpline::integrate_route(&self.alignment, options, &self.turns, self.initial_yaw)?;
         spline.attach_secondary_rails(self.secondary_rails.clone());
         Ok(spline)
     }
@@ -476,6 +612,12 @@ impl RouteDocument {
     #[must_use]
     pub const fn root_id(&self) -> FileId {
         self.root
+    }
+
+    /// Whether the root uses legacy section-based RW syntax.
+    #[must_use]
+    pub fn is_rw(&self) -> bool {
+        self.files.get(&self.root).is_some_and(|f| f.rw)
     }
 
     /// Current semantic index.
@@ -671,7 +813,17 @@ impl RouteDocument {
         for (line_index, expressions) in lines.into_iter().enumerate() {
             let line_number = line_index.saturating_add(1);
             for (node, span, raw) in expressions {
-                let raw = if rw { section.expression(&raw) } else { raw };
+                let raw = if rw {
+                    let unit = builder
+                        .units_of_length
+                        .last()
+                        .copied()
+                        .filter(|v| *v > 0.)
+                        .unwrap_or(1.);
+                    section.expression(&raw, unit)
+                } else {
+                    raw
+                };
                 let trimmed = raw.trim();
                 if trimmed.is_empty() || trimmed.starts_with(';') {
                     continue;
@@ -1269,9 +1421,10 @@ impl RouteDocument {
     pub fn delete_track_command(&mut self, node: CstNodeId) -> Result<()> {
         let id = self
             .index
-            .command_at(node)
+            .track_nodes()
+            .find(|(_, o)| o.node == node)
             .ok_or(CoreError::UnknownNode(node))?
-            .origin
+            .1
             .span
             .file;
         let mut next = self.clone();
@@ -1280,6 +1433,47 @@ impl RouteDocument {
             file.remove_expr(comment.id());
         }
         file.remove_expr(node).ok_or(CoreError::UnknownNode(node))?;
+        next.reindex()?;
+        *self = next;
+        Ok(())
+    }
+
+    /// Replace only the variable-length type list of a PatternObj command.
+    pub fn set_pattern_types(&mut self, node: CstNodeId, types: &[u32]) -> Result<()> {
+        if types.is_empty() || types.iter().any(|&i| i > i32::MAX as u32) {
+            return Err(self.syntax_for_node(node, "invalid types"));
+        }
+        let mut next = self.clone();
+        let f = next
+            .files
+            .values_mut()
+            .find(|f| f.expr(node).is_some())
+            .ok_or(CoreError::UnknownNode(node))?;
+        let mut raw = f
+            .expr(node)
+            .ok_or(CoreError::UnknownNode(node))?
+            .raw()
+            .to_owned();
+        let call = parse_invocation(&raw).ok_or(CoreError::UnknownNode(node))?;
+        if !call
+            .name
+            .rsplit('.')
+            .next()
+            .is_some_and(|s| s.eq_ignore_ascii_case("PatternObj"))
+        {
+            return Err(self.syntax_for_node(node, "expected Track.PatternObj"));
+        }
+        let start = call.args.get(6).ok_or(CoreError::UnknownNode(node))?.start;
+        let end = call.args.last().ok_or(CoreError::UnknownNode(node))?.end;
+        raw.replace_range(
+            start..end,
+            &types
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(if f.rw { "," } else { ";" }),
+        );
+        f.replace_expr_raw(node, raw);
         next.reindex()?;
         *self = next;
         Ok(())
@@ -1426,7 +1620,15 @@ impl RouteDocument {
         } else {
             height.0
         };
-        self.set_argument(node, 0, &format_number(native))
+        let unit = self
+            .index
+            .options
+            .units_of_length
+            .last()
+            .copied()
+            .filter(|v| *v > 0.)
+            .ok_or_else(|| self.syntax_for_node(node, "invalid length unit"))?;
+        self.set_argument(node, 0, &format_number(native / unit))
     }
 
     /// Changes the lateral and vertical offsets of a rail command as one
@@ -1744,7 +1946,11 @@ impl RouteDocument {
                 "inserted line did not contain a command expression",
             ));
         };
-        if candidate.index.command_at(command_node).is_none() {
+        if !candidate
+            .index
+            .track_nodes()
+            .any(|(_, o)| o.node == command_node)
+        {
             return Err(candidate.syntax_for_node(
                 command_node,
                 "inserted text is not a recognized Track command; insertion reverted",
@@ -1815,22 +2021,8 @@ impl RouteDocument {
             .iter()
             .map(|v| (v.track_pos, v.origin))
             .find_map(locate);
-        let mut traffic = self
-            .index
-            .traffic
-            .iter()
-            .filter(|v| {
-                (v.name == "track.pretrain" || v.is_announcement())
-                    && v.position > track_pos
-                    && v.origin.span.file == self.root
-            })
-            .collect::<Vec<_>>();
-        // A move has already removed the old expression from the CST.
-        // Skip that stale anchor while retaining the next active marker.
-        traffic.sort_by(|a, b| a.position.0.total_cmp(&b.position.0));
-        let marker = traffic
-            .into_iter()
-            .find_map(|v| locate((v.position, v.origin)));
+        // Ignore removed expressions when anchoring a batch move.
+        let marker = self.index.extra_track.iter().copied().find_map(locate);
         command.into_iter().chain(marker).min()
     }
 
@@ -1880,7 +2072,7 @@ impl RouteDocument {
             .get_mut(&root_id)
             .ok_or(CoreError::UnknownFile(root_id))?;
         let content = if root.rw {
-            crate::rw::track_line(&position, command)
+            crate::rw::track_line(&position, command, unit)
                 .ok_or_else(|| CoreError::syntax(root.path(), 1, "invalid RW track insertion"))?
         } else {
             format!("{position}, {}", command.trim())
@@ -2108,6 +2300,7 @@ struct PendingTrack {
 
 struct IndexBuilder {
     turns: Vec<(TrackPos, crate::AngleRadians)>,
+    extra_track: Vec<(TrackPos, CommandOrigin)>,
     ground_cycles: BTreeMap<StructureId, Vec<StructureId>>,
     rail_cycles: BTreeMap<StructureId, Vec<StructureId>>,
     warnings: Vec<RouteWarning>,
@@ -2128,6 +2321,8 @@ struct IndexBuilder {
     environment: Environment,
     traffic: Vec<crate::traffic::Directive>,
     settings: Vec<(String, CommandOrigin)>,
+    header_sources: Vec<(String, CommandOrigin, usize)>,
+    initial_yaw: crate::AngleRadians,
     assets: Vec<(AssetDeclaration, CommandOrigin)>,
 }
 
@@ -2151,10 +2346,13 @@ impl Default for IndexBuilder {
             warnings: Vec::new(),
             pending: Vec::new(),
             turns: Vec::new(),
+            extra_track: Vec::new(),
             asset_roots: AssetRoots::default(),
             environment: Environment::default(),
             traffic: Vec::new(),
             settings: Vec::new(),
+            header_sources: Vec::new(),
+            initial_yaw: crate::AngleRadians(0.),
             assets: Vec::new(),
         }
     }
@@ -2317,6 +2515,28 @@ impl IndexBuilder {
                 "Inferred With {namespace} for a standalone fragment"
             ));
         }
+        // Record active declarations before the per-namespace parsers consume
+        // them. A With directive can span includes and conditional branches.
+        let namespace = if expanded.starts_with('.') {
+            self.with_prefix.as_deref().unwrap_or_default()
+        } else {
+            expanded.split(['.', '(', ' ']).next().unwrap_or_default()
+        };
+        if [
+            "Options",
+            "Route",
+            "Train",
+            "Signal",
+            "Structure",
+            "Texture",
+            "Cycle",
+        ]
+        .iter()
+        .any(|s| namespace.eq_ignore_ascii_case(s))
+        {
+            self.header_sources
+                .push((namespace.to_owned(), origin, source.line));
+        }
         if let Some(declaration) =
             parse_asset_declaration(source, expanded, self.with_prefix.as_deref())
         {
@@ -2356,6 +2576,55 @@ impl IndexBuilder {
             raw_name.to_ascii_lowercase()
         };
 
+        if let Some(name) = effective.strip_prefix("track.") {
+            if TRACK_EXTENSIONS
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case(name))
+            {
+                self.extra_track
+                    .push((TrackPos(self.current_track_pos), origin));
+                if !matches!(
+                    name,
+                    "back" | "background" | "turn" | "pretrain" | "announce" | "announceall"
+                ) {
+                    // Do not reject a legacy file for optional preview fields.
+                    let number = |i, default| {
+                        invocation
+                            .arg(expanded, i)
+                            .and_then(|v| v.trim().parse::<f64>().ok())
+                            .filter(|n| n.is_finite())
+                            .unwrap_or(default)
+                    };
+                    let rgb = |offset: usize, default: f64| {
+                        std::array::from_fn(|i| number(i + offset, default).clamp(0., 255.) as u8)
+                    };
+                    let change = match name {
+                        "fog" => AtmosphereChange::Fog(RouteFog {
+                            range: [number(0, 0.), number(1, 0.)],
+                            color: rgb(2, 128.),
+                        }),
+                        "ambientlight" => AtmosphereChange::Ambient(rgb(0, 255.)),
+                        "directionallight" => AtmosphereChange::Diffuse(rgb(0, 255.)),
+                        "lightdirection" => AtmosphereChange::Direction(
+                            AngleDegrees(number(0, 60.)),
+                            AngleDegrees(number(1, -0.5_f64.atan().to_degrees())),
+                        ),
+                        _ => return Ok(()),
+                    };
+                    self.environment
+                        .changes
+                        .push((TrackPos(self.current_track_pos), change));
+                    return Ok(());
+                }
+            }
+        }
+
+        let effective = match effective.as_str() {
+            "train.gauge" => "route.gauge".to_owned(),
+            "train.file" => "train.folder".to_owned(),
+            "route.runinterval" | "train.runinterval" => "train.interval".to_owned(),
+            _ => effective,
+        };
         if matches!(
             effective.as_str(),
             "train.folder"
@@ -2458,7 +2727,7 @@ impl IndexBuilder {
                 ));
                 return Ok(());
             }
-            "track.back" => {
+            "track.back" | "track.background" => {
                 let i = optional_i32(&invocation, expanded, 0, 0, "BackgroundIndex", source)?;
                 if i < 0 {
                     return Err(source.error("BackgroundIndex must be non-negative"));
@@ -2521,6 +2790,15 @@ impl IndexBuilder {
         let (id, tail) =
             crate::assets::parse_indexed_head(source, &raw[head.len()..], "cycle index")
                 .map_err(|m| source.error(m))?;
+        let tail = tail.trim_start();
+        let tail = if tail
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case(".params"))
+        {
+            tail[7..].trim_start()
+        } else {
+            tail
+        };
         let mut entries = Vec::new();
         for value in tail
             .trim_start_matches('=')
@@ -2550,6 +2828,14 @@ impl IndexBuilder {
         source: &mut Source<'_>,
     ) -> Result<()> {
         match name {
+            "options.startingdirection" => {
+                let x = required_f64(invocation, raw, 0, "X", source)?;
+                let z = required_f64(invocation, raw, 1, "Z", source)?;
+                if x == 0. && z == 0. {
+                    return Err(source.error("Options.StartingDirection requires a nonzero vector"));
+                }
+                self.initial_yaw = crate::AngleRadians(x.atan2(z));
+            }
             "options.unitoflength" => {
                 let count = (0..invocation.args.len())
                     .rfind(|&i| arg_text(invocation, raw, i).is_some())
@@ -3051,15 +3337,22 @@ impl IndexBuilder {
         self.environment
             .backgrounds
             .sort_by(|a, b| a.0 .0.total_cmp(&b.0 .0));
+        self.environment
+            .changes
+            .sort_by(|a, b| a.0 .0.total_cmp(&b.0 .0));
+        self.extra_track.sort_by(|a, b| a.0 .0.total_cmp(&b.0 .0));
         self.turns.sort_by(|a, b| a.0 .0.total_cmp(&b.0 .0));
         let mut index = RouteIndex {
             turns: self.turns,
+            extra_track: self.extra_track,
             ground_cycles: self.ground_cycles,
             rail_cycles: self.rail_cycles,
             warnings: self.warnings,
             environment: self.environment,
             traffic: self.traffic,
             settings: self.settings,
+            header_sources: self.header_sources,
+            initial_yaw: self.initial_yaw,
             options: options.clone(),
             ..RouteIndex::default()
         };

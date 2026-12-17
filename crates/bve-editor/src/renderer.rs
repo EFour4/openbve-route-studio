@@ -68,6 +68,7 @@ struct GlobalsUniform {
     sky_right: [f32; 4],
     sky_up: [f32; 4],
     sky_forward: [f32; 4],
+    fog: [f32; 4],
     params: [f32; 4],
     extra: [f32; 4],
 }
@@ -279,7 +280,7 @@ pub struct FrameInput<'a> {
 pub struct OffscreenTarget {
     color_texture: wgpu::Texture,
     color_view: wgpu::TextureView,
-    depth_view: wgpu::TextureView,
+    pub(crate) depth_view: wgpu::TextureView,
     width: u32,
     height: u32,
     generation: u64,
@@ -608,6 +609,7 @@ pub struct RouteRenderer {
     uploaded_assets: HashSet<AssetKey>,
     uploaded_texture_keys: HashSet<TextureKey>,
     target: Option<OffscreenTarget>,
+    pub(crate) jitter: [f32; 2],
     target_generation: u64,
     instance_buffer: DynamicBuffer,
     line_always_buffer: DynamicBuffer,
@@ -830,6 +832,7 @@ impl RouteRenderer {
             uploaded_assets: HashSet::new(),
             uploaded_texture_keys: HashSet::new(),
             target: None,
+            jitter: [0.; 2],
             target_generation: 0,
             instance_buffer,
             line_always_buffer,
@@ -1071,7 +1074,7 @@ impl RouteRenderer {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: DEPTH_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
         let depth_view = depth_texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -1731,16 +1734,17 @@ impl RouteRenderer {
         // --- Write per-frame GPU buffers -------------------------------------
         let upload_started = Instant::now();
         let env = &input.scene.environment;
-        let sun = env.sun();
+        let mut position = bve_core::TrackPos(0.);
         let schedule = &env.backgrounds;
         let mut index = bve_core::BackgroundIndex(0);
-        if !schedule.is_empty() {
+        if !schedule.is_empty() || !env.changes.is_empty() {
             let nearest = input.scene.spline.samples().iter().min_by(|a, b| {
                 a.world_position
                     .distance_squared(input.pose.position)
                     .total_cmp(&b.world_position.distance_squared(input.pose.position))
             });
             if let Some(sample) = nearest {
+                position = sample.track_pos;
                 if let Some((_, i)) = schedule
                     .iter()
                     .rev()
@@ -1759,14 +1763,21 @@ impl RouteRenderer {
         let repeat = env.repetitions.get(&index).copied().unwrap_or(6);
         let scale = (input.pose.fov_y * 0.5).tan();
         let rgb = |[r, g, b]: [u8; 3]| [r, g, b, 0].map(|v| f32::from(v) / 255.);
+        let (ambient, diffuse, sun, fog) = env.at(position);
         let globals = GlobalsUniform {
-            view_proj: render_view_projection(input.pose, aspect).to_cols_array_2d(),
+            view_proj: (Mat4::from_translation(glam::vec3(
+                2. * self.jitter[0] / width as f32,
+                -2. * self.jitter[1] / height as f32,
+                0.,
+            )) * render_view_projection(input.pose, aspect))
+            .to_cols_array_2d(),
             sun_dir: DVec3::new(sun.x, sun.y, -sun.z)
                 .extend(0.)
                 .as_vec4()
                 .to_array(),
-            sun_color: rgb(env.diffuse),
-            ambient: rgb(env.ambient),
+            sun_color: rgb(diffuse),
+            ambient: rgb(ambient),
+            fog: rgb(fog.color),
             sky_right: (input.pose.right * scale * aspect)
                 .extend(0.)
                 .as_vec4()
@@ -1776,8 +1787,12 @@ impl RouteRenderer {
             params: [
                 input.settings.exposure.clamp(0.5, 2.5),
                 f32::from(input.settings.fullbright),
-                0.,
-                0.,
+                fog.range[0] as f32,
+                if input.settings.local_edit {
+                    fog.range[0] as f32
+                } else {
+                    fog.range[1] as f32
+                },
             ],
             extra: [
                 repeat as f32,
@@ -2336,7 +2351,7 @@ fn camera_relative_point(point: DVec3, camera_lh: DVec3) -> [f32; 3] {
 /// Rotation-only view matrix for camera-relative instances. The camera is at
 /// the origin; `CameraPose::view_matrix_rh` contains the world-space eye
 /// translation, which is removed here.
-fn render_view_projection(pose: &CameraPose, aspect: f64) -> Mat4 {
+pub(crate) fn render_view_projection(pose: &CameraPose, aspect: f64) -> Mat4 {
     let mut view = pose.view_matrix_rh();
     view.w_axis = Vec4::new(0.0, 0.0, 0.0, 1.0);
     // Reversed floating-point depth keeps sub-centimetre resolution at

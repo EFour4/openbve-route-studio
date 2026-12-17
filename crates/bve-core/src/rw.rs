@@ -5,7 +5,7 @@
 use crate::command::parse_invocation;
 
 /// BVE RW measures from the ballast bed, CSV from the rail head.
-pub(crate) const RAIL_HEIGHT: f64 = 0.3;
+pub const RAIL_HEIGHT: f64 = 0.3;
 
 /// Whether a decoded route has an RW track section.
 #[must_use]
@@ -49,7 +49,7 @@ pub(crate) fn split_line(line: &str) -> Vec<&str> {
 pub(crate) struct Section(Option<&'static str>);
 
 impl Section {
-    pub(crate) fn expression(&mut self, raw: &str) -> String {
+    pub(crate) fn expression(&mut self, raw: &str, unit: f64) -> String {
         let text = raw.trim();
         if text.is_empty() || text.starts_with([';', '$']) {
             return text.to_owned();
@@ -80,8 +80,14 @@ impl Section {
             let cmd = format!(".{}", command.trim_start().replace(',', ";"));
             if let Some(call) = parse_invocation(&cmd) {
                 if call.name.eq_ignore_ascii_case(".Height") {
-                    if let Ok(h) = call.arg(&cmd, 0).unwrap_or("0").trim().parse::<f64>() {
-                        return format!(".Height {}", h + RAIL_HEIGHT);
+                    // openBVE applies its 30 cm ballast offset in metres after
+                    // converting the length. Adjust the least significant unit.
+                    let value = call.arg(&cmd, 0).unwrap_or("0").trim();
+                    let (prefix, last) = value.rsplit_once(':').map_or(("", value), |(_, tail)| {
+                        (&value[..value.len() - tail.len()], tail)
+                    });
+                    if let Ok(h) = last.trim().parse::<f64>() {
+                        return format!(".Height {prefix}{}", h + RAIL_HEIGHT / unit);
                     }
                 }
                 if call.name.eq_ignore_ascii_case(".Form") {
@@ -130,6 +136,7 @@ pub fn to_csv(source: &str) -> String {
     let mut output = String::with_capacity(source.len());
     let mut section = Section::default();
     let mut track_start = None;
+    let mut unit = 1.0;
     let mut zero = true;
     let mut ground_zero = false;
     let mut initial_ground = false;
@@ -141,7 +148,21 @@ pub fn to_csv(source: &str) -> String {
         let body = line.trim_end_matches(['\r', '\n']);
         let mut join = false;
         for part in split_line(body) {
-            let token = section.expression(part);
+            let token = section.expression(part, unit);
+            if section.0 == Some("Options") {
+                if let Some((name, values)) = token.split_once(char::is_whitespace) {
+                    if name.eq_ignore_ascii_case("Options.UnitOfLength") {
+                        if let Some(scale) = values
+                            .rsplit(';')
+                            .next()
+                            .and_then(|v| v.trim().parse::<f64>().ok())
+                            .filter(|v| v.is_finite() && *v > 0.)
+                        {
+                            unit = scale;
+                        }
+                    }
+                }
+            }
             if token.is_empty() {
                 continue;
             }
@@ -175,9 +196,10 @@ pub fn to_csv(source: &str) -> String {
         output.push_str(&line[body.len()..]);
     }
     if let Some(at) = track_start {
+        let height = format!(".Height {}", RAIL_HEIGHT / unit);
         let mut defaults = Vec::new();
         if !initial_height {
-            defaults.push(".Height 0.3");
+            defaults.push(height.as_str());
         }
         if ground_zero && !initial_ground {
             defaults.push(".Ground 0");
@@ -196,7 +218,7 @@ pub fn to_csv(source: &str) -> String {
 
 /// Convert a new track placement to native RW notation. Existing raw RW
 /// commands retain their syntax on relocation.
-pub(crate) fn track_line(position: &str, command: &str) -> Option<String> {
+pub(crate) fn track_line(position: &str, command: &str, unit: f64) -> Option<String> {
     let cmd = command.trim();
     if cmd.starts_with('@') {
         return Some(format!("{position}\t{cmd}"));
@@ -211,7 +233,8 @@ pub(crate) fn track_line(position: &str, command: &str) -> Option<String> {
         .collect::<Vec<_>>();
     let native_height;
     if name.eq_ignore_ascii_case("Height") {
-        native_height = (args.first()?.trim().parse::<f64>().ok()? - RAIL_HEIGHT).to_string();
+        native_height =
+            (args.first()?.trim().parse::<f64>().ok()? - RAIL_HEIGHT / unit).to_string();
         args[0] = &native_height;
     }
     if name.eq_ignore_ascii_case("Form") && args.get(1) == Some(&"9") {

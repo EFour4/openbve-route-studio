@@ -20,6 +20,7 @@ rayon.workspace = true
 rfd = "0.17"
 serde.workspace = true
 serde_json = "1"
+roxmltree = "0.21"
 tempfile.workspace = true
 getrandom = "0.4"
 jiff = { version = "1.1.1", default-features = false, features = ["std"] }
@@ -31,6 +32,13 @@ image.workspace = true
 # The shared eframe configuration disables defaults. Restore both native
 # Linux window systems without enabling the other optional UI backends.
 eframe = { workspace = true, features = ["wayland", "x11"] }
+
+[features]
+dlss = ["dep:dlss_wgpu", "dep:uuid"]
+
+[target.'cfg(all(target_arch = "x86_64", any(target_os = "windows", target_os = "linux")))'.dependencies]
+dlss_wgpu = { version = "=4.0.0", optional = true }
+uuid = { version = "1", optional = true }
 
 [lints]
 workspace = true

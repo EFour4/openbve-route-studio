@@ -7,8 +7,8 @@ use crate::{
 };
 use anyhow::{ensure, Context, Result};
 use bve_formats::{
-    parse_function, read_animated, AnimatedBlock, AnimatedDocument, FunctionContext, FunctionError,
-    FunctionExpr, FunctionKey as Key, ObjectBlock,
+    parse_function, read_animated, AnimatedBlock, AnimatedDocument, AnimatedSectionKind as Kind,
+    FunctionContext, FunctionError, FunctionExpr, FunctionKey as Key, ObjectBlock,
 };
 use eframe::egui;
 use glam::{DMat4, DVec2, DVec3};
@@ -41,7 +41,7 @@ struct Snapshot {
 
 struct Node {
     block: AnimatedBlock,
-    // Index within sections of this kind. Sound/unknown sections are never editable.
+    // Index within sections of this kind. Unknown sections remain opaque.
     ordinal: usize,
     sources: Vec<Source>,
 }
@@ -58,13 +58,27 @@ impl Node {
     ) -> Result<Vec<Self>> {
         let root = doc.source_path().parent().unwrap_or(Path::new("."));
         let ctx = LoadContext::default();
-        let mut ordinals = [0usize; 2];
+        let mut ordinals = [0usize; 4];
         let mut nodes = Vec::new();
         for block in doc.blocks()? {
             let (kind, files, extensions) = match &block {
                 AnimatedBlock::Object(o) => (0, &o.states, MESH_EXTENSIONS),
                 AnimatedBlock::Include(i) => (1, &i.files, ANIMATED_EXTENSIONS),
-                AnimatedBlock::Preserved(_) => continue,
+                AnimatedBlock::Preserved(b) => {
+                    let slot = match b.kind {
+                        Kind::Sound => 2,
+                        Kind::StateChangeSound => 3,
+                        _ => continue,
+                    };
+                    let ordinal = ordinals[slot];
+                    ordinals[slot] += 1;
+                    nodes.push(Node {
+                        block,
+                        ordinal,
+                        sources: Vec::new(),
+                    });
+                    continue;
+                }
             };
             let ordinal = ordinals[kind];
             ordinals[kind] += 1;
@@ -135,7 +149,11 @@ impl Node {
         let mut shift = uv;
         let mut sources = &self.sources[..];
         if let Some(object) = self.block.as_object() {
-            let ctx = &sampled(ctx, override_.map_or(object.refresh_rate, |d| d.rate));
+            let mut sampled_ctx = sampled(ctx, override_.map_or(object.refresh_rate, |d| d.rate));
+            sampled_ctx
+                .to_mut()
+                .set_variable("totalstates", object.states.len() as f64);
+            let ctx = &sampled_ctx;
             let function = |key| {
                 override_
                     .and_then(|draft| draft.replacement(key))
@@ -153,7 +171,7 @@ impl Node {
                 return;
             };
             sources = std::slice::from_ref(source);
-            let value = |key| function(key).map_or(0., |f| f.evaluate(ctx));
+            let value = |key| function(key).map_or(key.neutral(), |f| f.evaluate(ctx));
             let (motion, offset) = local_motion(object, value);
             place *= motion;
             shift += offset;
@@ -187,6 +205,7 @@ struct Draft {
     states: Vec<String>,
     rate: f64,
     forced: Option<usize>,
+    fields: Vec<(&'static str, String, String)>,
 }
 impl Draft {
     fn new(o: &ObjectBlock, preferred: Option<Key>) -> Self {
@@ -258,6 +277,7 @@ pub(crate) struct AnimationEditor {
     draft: Draft,
     bench: Bench,
     message: String,
+    sound_path: String,
     parts: Vec<Part>,
     selection: std::ops::Range<usize>,
 }
@@ -281,6 +301,7 @@ impl AnimationEditor {
             draft: Default::default(),
             bench: Default::default(),
             message: String::new(),
+            sound_path: String::new(),
             parts: Vec::new(),
             selection: 0..0,
         };
@@ -303,6 +324,16 @@ impl AnimationEditor {
             .object()
             .map(|o| Draft::new(o, key))
             .unwrap_or_default();
+        if let Some(n) = self.selected() {
+            self.draft.fields = self
+                .current
+                .doc
+                .section_fields(n.block.kind(), n.ordinal)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(k, v)| (k, v.clone(), v))
+                .collect();
+        }
         self.draft.forced = forced;
         self.message.clear();
         self.revision = self.revision.wrapping_add(1);
@@ -328,16 +359,18 @@ impl AnimationEditor {
                 self.selection = start..self.parts.len();
             }
         }
+        self.bench.names.remove("totalstates");
         self.bench.names.remove("pi");
         self.bench.names.remove("time");
     }
 
     pub(crate) fn pending(&self) -> bool {
-        self.object().is_some_and(|o| {
-            self.draft.changed(o)
-                || self.draft.rate != o.refresh_rate
-                || self.draft.states != o.states
-        })
+        self.draft.fields.iter().any(|(_, old, v)| old != v)
+            || self.object().is_some_and(|o| {
+                self.draft.changed(o)
+                    || self.draft.rate != o.refresh_rate
+                    || self.draft.states != o.states
+            })
     }
     pub(crate) fn dirty(&self) -> bool {
         self.modified
@@ -424,7 +457,9 @@ impl AnimationEditor {
         }
     }
     pub(crate) fn position(&self) -> Option<DVec3> {
-        self.selected().map(Node::position)
+        self.selected()
+            .filter(|n| n.block.as_preserved().is_none())
+            .map(Node::position)
     }
     pub(crate) fn set_position(&mut self, p: DVec3) -> Result<()> {
         ensure!(p.is_finite(), "non-finite position");
@@ -444,11 +479,46 @@ impl AnimationEditor {
         }
         self.commit(doc)
     }
+    fn add_sound(&mut self, state_change: bool) -> Result<()> {
+        ensure!(
+            !self.pending(),
+            "Apply or discard the draft first / 請先套用或捨棄草稿"
+        );
+        let mut doc = self.current.doc.clone();
+        let owner = if state_change {
+            Some(
+                self.selected()
+                    .filter(|n| n.block.as_object().is_some())
+                    .context("Select [Object] / 請先選擇 [Object]")?
+                    .ordinal,
+            )
+        } else {
+            None
+        };
+        doc.add_sound(owner, &self.sound_path)?;
+        let index = if state_change {
+            self.current.selected + 1
+        } else {
+            self.nodes.len()
+        };
+        self.commit(doc)?;
+        self.current.selected = index;
+        self.sound_path.clear();
+        self.bind(None);
+        Ok(())
+    }
     fn apply(&mut self) -> Result<()> {
         let node = self.selected().context("Select an object")?;
-        let o = node.block.as_object().context("Expected [Object]")?;
         let mut doc = self.current.doc.clone();
         let d = &self.draft;
+        for (k, old, value) in &d.fields {
+            if old != value {
+                doc.set_section_field(node.block.kind(), node.ordinal, k, value)?;
+            }
+        }
+        let Some(o) = node.block.as_object() else {
+            return self.commit(doc);
+        };
         if d.changed(o) {
             doc.set_object_function(node.ordinal, d.key(), &d.text)?;
         }
@@ -477,7 +547,7 @@ impl AnimationEditor {
             if let Some(o) = node.block.as_object() {
                 info["states"] = json!(o.states);
                 info["refresh_rate"] = json!(o.refresh_rate);
-                let ctx = sampled(&ctx,o.refresh_rate);
+                let mut ctx = sampled(&ctx,o.refresh_rate);ctx.to_mut().set_variable("totalstates",o.states.len() as f64);
                 let mut functions = serde_json::Map::new();
                 for key in Key::ALL {
                     if let Some(formula) = o.function(key) {
@@ -494,7 +564,13 @@ impl AnimationEditor {
             }).collect::<Vec<_>>());
             info
         }).collect::<Vec<_>>();
-        json!({"blocks":blocks,"selected":self.current.selected,"revision":self.revision,
+        let fields: BTreeMap<_, _> = self
+            .draft
+            .fields
+            .iter()
+            .map(|(key, _, v)| (*key, v))
+            .collect();
+        json!({"blocks":blocks,"selected_fields":fields,"selected":self.current.selected,"revision":self.revision,
         "dirty":self.dirty(),"pending":self.pending(),"time":self.bench.time,
         "variables":self.bench.values,"preview_state":self.draft.forced,"visible_meshes":self.parts.len()})
     }
@@ -522,6 +598,42 @@ impl AnimationEditor {
             ui.heading(t("Assembly", "動畫組件"));
             ui.weak(format!("{} {}", self.nodes.len(), t("blocks", "個區塊")));
         });
+        ui.collapsing(t("Add sound", "新增音效"), |ui| {
+            ui.label(t(
+                "Relative sound path or state list",
+                "音效相對路徑或狀態檔案清單",
+            ));
+            ui.add(egui::TextEdit::singleline(&mut self.sound_path).hint_text("alarms/bell.wav"));
+            let enabled = !pending && !self.sound_path.trim().is_empty();
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(
+                        enabled,
+                        egui::Button::new(t("+ World sound", "＋ 環境音效")),
+                    )
+                    .clicked()
+                {
+                    if let Err(e) = self.add_sound(false) {
+                        self.message = e.to_string();
+                    }
+                }
+                if ui
+                    .add_enabled(
+                        enabled && self.object().is_some(),
+                        egui::Button::new(t("+ State sound", "＋ 狀態音效")),
+                    )
+                    .on_hover_text(t(
+                        "Attach to the selected Object. Separate state files with commas.",
+                        "附加至選取的物件。各狀態檔案以逗號分隔。",
+                    ))
+                    .clicked()
+                {
+                    if let Err(e) = self.add_sound(true) {
+                        self.message = e.to_string();
+                    }
+                }
+            });
+        });
         if self.nodes.is_empty() {
             ui.label(t(
                 "No [Object] or [Include] blocks.",
@@ -537,15 +649,21 @@ impl AnimationEditor {
                 .max_height(116.)
                 .show(ui, |ui| {
                     for (i, n) in self.nodes.iter().enumerate() {
-                        let files = match &n.block {
+                        let files: &[String] = match &n.block {
                             AnimatedBlock::Object(o) => &o.states,
                             AnimatedBlock::Include(inc) => &inc.files,
-                            _ => continue,
+                            _ => &[],
                         };
                         let name = files
                             .first()
                             .map(|s| s.rsplit(['/', '\\']).next().unwrap_or(s))
-                            .unwrap_or_else(|| t("Empty", "空白"));
+                            .unwrap_or_else(|| {
+                                if n.block.as_preserved().is_some() {
+                                    t("Audio", "聲音")
+                                } else {
+                                    t("Empty", "空白")
+                                }
+                            });
                         let title =
                             format!("[{}]  {}  ·  {name}", n.block.kind().name(), n.ordinal + 1);
                         let row = ui.add(
@@ -585,6 +703,19 @@ impl AnimationEditor {
             if let Some(o) = node.block.as_object() {
                 refresh |= self.draft.formula_panel(ui, l, o, &self.bench);
                 refresh |= self.draft.state_panel(ui, l, o, node);
+                ui.collapsing(
+                    t("Axles, damping & timetable", "輪軸、阻尼及時間表"),
+                    |ui| self.draft.extra_panel(ui, l),
+                );
+            } else if node.block.as_preserved().is_some() {
+                ui.strong(t("Sound settings", "聲音設定"));
+                ui.weak(t(
+                    "File paths are relative to this .animated file. Preview audio in openBVE.",
+                    "音效路徑以此 .animated 檔所在資料夾為準。請在 openBVE 試聽。",
+                ));
+                self.draft.extra_panel(ui, l);
+            }
+            if node.block.as_include().is_none() {
                 ui.horizontal_wrapped(|ui| {
                     let valid = self.draft.validation.as_ref().is_none_or(|v| v.is_ok());
                     if ui
@@ -652,6 +783,64 @@ fn error_location(source: &str, err: &FunctionError) -> (usize, String) {
 }
 
 impl Draft {
+    fn extra_panel(&mut self, ui: &mut egui::Ui, l: Locale) {
+        let t = |en, zh| tr(l, en, zh);
+        let single = self
+            .fields
+            .iter()
+            .any(|(key, _, v)| *key == "FileName" && !v.is_empty());
+        for (key, _, v) in &mut self.fields {
+            let (label, hint) = match *key {
+                "Axles" => (t("Front, rear (m)", "前軸、後軸 (m)"), "0.5, -0.5"),
+                "TextureOverride" => (t("Texture override", "貼圖覆蓋"), "None"),
+                "FileName" => (t("Sound file", "音效檔"), "sound.wav"),
+                "FileNames" => (t("Files by state", "各狀態音效檔"), "off.wav, on.wav"),
+                "Position" => (t("Position (m)", "位置 (m)"), "0, 0, 0"),
+                "Radius" => (t("Radius (m)", "範圍半徑 (m)"), "30"),
+                "Pitch" => (t("Pitch", "音調"), "1"),
+                "Volume" => (t("Volume", "音量"), "1"),
+                "PlayOnShow" => (t("Play on show", "顯示時播放"), "true"),
+                "PlayOnHide" => (t("Play on hide", "隱藏時播放"), "true"),
+                k if k.ends_with("Damping") => (t("Frequency, ratio", "頻率、阻尼比"), "4, 0.5"),
+                _ => (t("Formula", "函式"), "time"),
+            };
+            ui.push_id(*key, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(format!("{label} · {key}"));
+                    if matches!(*key, "TextureOverride" | "PlayOnShow" | "PlayOnHide") {
+                        let options = if *key == "TextureOverride" {
+                            ["None", "Timetable"]
+                        } else {
+                            ["true", "false"]
+                        };
+                        egui::ComboBox::from_id_salt("choice")
+                            .selected_text(if v.is_empty() { hint } else { v.as_str() })
+                            .show_ui(ui, |ui| {
+                                for option in options {
+                                    ui.selectable_value(v, option.to_owned(), option);
+                                }
+                            });
+                    } else {
+                        ui.add(
+                            egui::TextEdit::singleline(v)
+                                .desired_width(f32::INFINITY)
+                                .hint_text(hint),
+                        );
+                    }
+                });
+                if *key == "FileNames" && single && !v.is_empty() {
+                    ui.colored_label(
+                        egui::Color32::GOLD,
+                        t(
+                            "FileName takes priority over FileNames.",
+                            "FileName 會優先於 FileNames。",
+                        ),
+                    );
+                }
+            });
+        }
+    }
+
     fn formula_panel(
         &mut self,
         ui: &mut egui::Ui,
@@ -718,7 +907,12 @@ impl Draft {
                 );
                 ui.monospace(format!(
                     "= {:.5}",
-                    f.evaluate(&sampled(&bench.context(), self.rate))
+                    f.evaluate(&sampled(
+                        &bench
+                            .context()
+                            .with_variable("totalstates", o.states.len() as f64),
+                        self.rate
+                    ))
                 ));
             });
         } else {
@@ -1084,6 +1278,74 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn add_sounds_at_the_correct_object_and_restore_source() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("signal.animated");
+        let source = "[Object]\r\nStates = red.csv, green.csv\r\n[Object]\r\nStates = post.csv";
+        fs::write(&path, source)?;
+        let mut e = AnimationEditor::open(&path)?;
+        e.sound_path = "stop.wav, go.wav".into();
+        e.add_sound(true)?;
+        assert_eq!(e.current.selected, 1);
+        assert!(e
+            .current
+            .doc
+            .render()
+            .contains("[StateChangeSound]\r\nFileNames = stop.wav, go.wav\r\n[Object]"));
+        e.sound_path = "whistle.wav".into();
+        e.add_sound(false)?;
+        assert!(e
+            .current
+            .doc
+            .render()
+            .ends_with("[Sound]\r\nFileName = whistle.wav\r\n"));
+        e.undo();
+        e.undo();
+        assert_eq!(e.bytes()?, source.as_bytes());
+        Ok(())
+    }
+    #[test]
+    fn scaling_sound_and_metadata_preserve_legacy_keys_and_undo() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("test.animated");
+        fs::write(temp.path().join("panel.csv"), "")?;
+        let text="[Object]\r\nStates=panel.csv\r\nScaleXScript=custom.cs\r\n[Sound]\r\nFileName = train.wav\r\nVolume = 1 ; leave\r\n[StateChangeSound]\r\nPlayOnShow=true";
+        fs::write(&path, text)?;
+        let mut editor = AnimationEditor::open(&path)?;
+        set_formula(&mut editor, Key::ScaleZ, "totalstates + 1")?;
+        assert_eq!(editor.parts[0].1.transform_vector3(DVec3::Z), DVec3::Z * 2.);
+        let field = |e: &mut AnimationEditor, k: &str, v: &str| -> Result<()> {
+            e.draft
+                .fields
+                .iter_mut()
+                .find(|(key, _, _)| *key == k)
+                .context("field")?
+                .2 = v.into();
+            e.apply()
+        };
+        assert!(field(&mut editor, "Axles", "-1, 1").is_err());
+        field(&mut editor, "Axles", "1, -1")?;
+        field(&mut editor, "TextureOverride", "Timetable")?;
+        field(&mut editor, "RotateZDamping", "2,0.5")?;
+        editor.current.selected = 1;
+        editor.bind(None);
+        assert!(field(&mut editor, "Volume", "-3").is_err());
+        field(&mut editor, "Volume", "0.75")?;
+        editor.current.selected = 2;
+        editor.bind(None);
+        field(&mut editor, "PlayOnShow", "false")?;
+        let changed = editor.current.doc.render();
+        assert!(
+            changed.ends_with("Volume = 0.75 ; leave\r\n[StateChangeSound]\r\nPlayOnShow=false")
+        );
+        assert!(changed.contains("ScaleXScript=custom.cs"));
+        for _ in 0..6 {
+            editor.undo();
+        }
+        assert_eq!(editor.bytes()?, text.as_bytes());
+        Ok(())
+    }
     #[test]
     fn assembly_history_limits_one_gizmo_commit_to_one_step() -> Result<()> {
         let dir = tempfile::tempdir()?;

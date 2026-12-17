@@ -84,7 +84,11 @@ pub(crate) fn local_motion(object: &ObjectBlock, value: impl Fn(Key) -> f64) -> 
     {
         shift += DVec2::from(*axis) * value(key);
     }
-    (DMat4::from_translation(delta) * rotation, shift)
+    let scale = DVec3::new(value(Key::ScaleX), value(Key::ScaleY), value(Key::ScaleZ));
+    (
+        DMat4::from_translation(delta) * rotation * DMat4::from_scale(scale),
+        shift,
+    )
 }
 
 /// One mesh reference emitted by preview assembly.
@@ -274,6 +278,7 @@ fn assemble_object(
         return;
     }
     let preview = bve_formats::function::FunctionContext::new()
+        .with_variable("totalstates", object.states.len() as f64)
         .with_variable("section", f64::from(result.aspect))
         .with_variable(
             "time",
@@ -300,7 +305,9 @@ fn assemble_object(
     };
 
     let (motion, shift) = local_motion(object, |key| {
-        object.function(key).map_or(0., |f| f.evaluate(&preview))
+        object
+            .function(key)
+            .map_or(key.neutral(), |f| f.evaluate(&preview))
     });
     let local = parent * DMat4::from_translation(object.position.into()) * motion;
     if !local.is_finite() || !shift.is_finite() {

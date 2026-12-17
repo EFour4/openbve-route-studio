@@ -334,6 +334,11 @@ impl MeshEditor {
                     if let Some(i) = self.active() {
                         egui::CollapsingHeader::new(t("Builder material", "網格組材質"))
                             .show(ui, |ui| self.material_ui(ui, l, i));
+                        egui::CollapsingHeader::new(t(
+                            "CSV/B3D · lighting & signs",
+                            "CSV/B3D · 光照與標牌",
+                        ))
+                        .show(ui, |ui| self.advanced_material(ui, l, i));
                     }
                 });
                 ui.add_enabled_ui(!self.pending(), |ui| {
@@ -673,6 +678,176 @@ impl MeshEditor {
             );
         }
     }
+    fn advanced_material(&mut self, ui: &mut egui::Ui, l: Locale, i: usize) {
+        use bve_formats::mesh::WrapMode;
+        let t = |a, b| tr(l, a, b);
+        let mut mat = self.mesh.submeshes[i].material.clone();
+        ui.weak(t(
+            "Save as CSV or B3D and check the effects in openBVE.",
+            "請儲存為 CSV 或 B3D，再於 openBVE 檢查效果。",
+        ));
+        let mut typing = false;
+        for (name, path, is_text) in [
+            (
+                t("Night texture", "夜間貼圖"),
+                &mut mat.nighttime_texture,
+                false,
+            ),
+            (t("Light map", "光照貼圖"), &mut mat.csv.light_map, false),
+            (t("Sign text", "標牌文字"), &mut mat.csv.text, true),
+        ] {
+            ui.label(name);
+            let mut text = path.clone().unwrap_or_default();
+            let edit = ui.add(egui::TextEdit::singleline(&mut text).desired_width(f32::INFINITY));
+            typing |= edit.has_focus();
+            if edit.changed() {
+                if text.contains([';', '\n', '\r']) || (!is_text && text.contains(',')) {
+                    self.message = Some(
+                        t(
+                            "Remove separators in this field.",
+                            "請刪除欄位中的分隔符號。",
+                        )
+                        .into(),
+                    );
+                } else {
+                    *path = (!text.is_empty()).then_some(text);
+                }
+            }
+        }
+        let ext = &mut mat.csv;
+        let auto = t("Automatic", "自動");
+        ui.horizontal_wrapped(|ui| {
+            ui.label(t("U / V wrapping", "U / V 包覆模式"));
+            egui::ComboBox::from_id_salt(("mesh-wrap", i))
+                .selected_text(
+                    ext.wrap_mode
+                        .map_or_else(|| auto.to_owned(), |v| format!("{v:?}")),
+                )
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut ext.wrap_mode, None, auto);
+                    for mode in [
+                        WrapMode::ClampClamp,
+                        WrapMode::ClampRepeat,
+                        WrapMode::RepeatClamp,
+                        WrapMode::RepeatRepeat,
+                    ] {
+                        ui.selectable_value(&mut ext.wrap_mode, Some(mode), format!("{mode:?}"));
+                    }
+                });
+        });
+        for (name, slot) in [
+            (t("Text colour", "文字顏色"), &mut ext.text_color),
+            (t("Background", "背景顏色"), &mut ext.background_color),
+        ] {
+            ui.horizontal_wrapped(|ui| {
+                let mut enabled = slot.is_some();
+                if ui.checkbox(&mut enabled, name).changed() {
+                    *slot = enabled.then_some([255; 4]);
+                }
+                if let Some(c) = slot {
+                    let mut color = *c;
+                    if ui
+                        .color_edit_button_srgba_unmultiplied(&mut color)
+                        .changed()
+                    {
+                        *c = color;
+                    }
+                }
+            });
+        }
+        let mut padding = ext.text_padding.is_some();
+        if ui
+            .checkbox(&mut padding, t("Text padding", "文字邊距"))
+            .changed()
+        {
+            ext.text_padding = padding.then_some(DVec2::ZERO);
+        }
+        if let Some(p) = &mut ext.text_padding {
+            number(ui, t("Horizontal", "水平"), &mut p.x, "", 0., l);
+            number(ui, t("Vertical", "垂直"), &mut p.y, "", 0., l);
+        }
+        for (name, flag) in [
+            (
+                t("Disable shadows", "停用投影"),
+                &mut ext.disable_shadow_casting,
+            ),
+            (t("Crossfade", "交叉淡化"), &mut ext.cross_fading),
+        ] {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(name);
+                ui.selectable_value(flag, None, auto);
+                ui.selectable_value(flag, Some(true), t("Yes", "是"));
+                ui.selectable_value(flag, Some(false), t("No", "否"));
+            });
+        }
+        ui.weak(t(
+            "openBVE 1.14.1.4 may ignore these flags.",
+            "openBVE 1.14.1.4 可能會忽略以上設定。",
+        ));
+        self.material(i, mat, typing || ui.input(|v| v.pointer.primary_down()));
+        ui.separator();
+        ui.label(t(
+            "Light map UV · selected vertices",
+            "光照貼圖 UV · 所選頂點",
+        ));
+        ui.horizontal_wrapped(|ui| {
+            for (copy, name, help) in [
+                (
+                    true,
+                    t("Copy primary UV", "複製主要 UV"),
+                    t(
+                        "Copy each selected vertex’s UV to its light map.",
+                        "將所選頂點的 UV 複製至光照貼圖。",
+                    ),
+                ),
+                (
+                    false,
+                    t("Clear secondary UV", "清除次要 UV"),
+                    t(
+                        "Remove light map coordinates from selected vertices.",
+                        "清除所選頂點的光照貼圖座標。",
+                    ),
+                ),
+            ] {
+                if tool(ui, if copy { Icon::Grid } else { Icon::Clear }, name, help) {
+                    self.edit(
+                        |mesh, selection| {
+                            let vertices = selection.resolve_vertices(mesh)?;
+                            for v in &vertices {
+                                let vertex = &mut mesh.submeshes[v.submesh].vertices[v.vertex];
+                                vertex.light_uv = copy.then_some(vertex.uv);
+                            }
+                            Ok(vertices.len())
+                        },
+                        l,
+                    );
+                }
+            }
+        });
+        let single = self
+            .selection
+            .vertices()
+            .next()
+            .filter(|_| self.selection.vertices().nth(1).is_none());
+        if let Some(id) = single {
+            let v = &self.mesh.submeshes[id.submesh].vertices[id.vertex];
+            let mut pair = v.light_uv.unwrap_or(v.uv);
+            let old = pair;
+            number(ui, t("Light U", "光照 U"), &mut pair.x, "", v.uv.x, l);
+            number(ui, t("Light V", "光照 V"), &mut pair.y, "", v.uv.y, l);
+            if old != pair {
+                let before = self.mesh.clone();
+                self.mesh.submeshes[id.submesh].vertices[id.vertex].light_uv = Some(pair);
+                self.commit(before);
+            }
+        } else {
+            ui.weak(t(
+                "Select one vertex to edit U and V.",
+                "選擇單一頂點以修改 U 和 V。",
+            ));
+        }
+    }
+
     fn material_ui(&mut self, ui: &mut egui::Ui, l: Locale, i: usize) {
         let t = |a, b| tr(l, a, b);
         let mut mat = self.mesh.submeshes[i].material.clone();

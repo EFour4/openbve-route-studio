@@ -1,118 +1,77 @@
-# openBVE editing gaps · openBVE 編輯功能差距
+# Editing for openBVE 1.14.1.4 · 編輯功能對照
 
-Checked on 2026-12-17 against [openBVE source at 53eecb2][head]. The latest [release 1.14.1.4][release] was published on 11 November. **After release** marks changes added to the development branch since then. This is a source comparison of selected features. A command can survive a route save without appearing in the Outliner, changing the preview or having editable fields.
+This page compares the Studio **main branch** with the [1.14.1.4 release][tag]. The two command editors cover **77 active Track spellings** (including aliases) and **70 canonical declarations**. These numbers count editable source forms. They do not measure simulator fidelity. Check the saved copy in openBVE before distribution.
 
-2026 年 12 月 17 日對照 [openBVE 原始碼 53eecb2][head]，抽查以下功能。[1.14.1.4 發行版][release]於 11 月 11 日推出。**發行後**表示其後才加入開發分支的功能。儲存路線時能保留原有指令，並不代表路線大綱、預覽或屬性編輯器已支援該指令。
+本頁對照工作室 **main 分支** 及 [openBVE 1.14.1.4][tag]。兩個指令編輯器涵蓋 **77 個有效 Track 指令名稱**（包括別名）及 **70 項設定與宣告**（別名不另計）。數字代表可編輯的指令，模擬效果仍須在 openBVE 核對。以下功能尚未包含在 v5.0.0 下載版。
 
-## Track command inventory · 軌道指令清單
+## How to edit · 操作方法
 
-This inventory compares every `case TrackCommand.*` in [the CSV/RW dispatcher](https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Route.CsvRw/Namespaces/Track/Track.cs) with Studio’s [track catalogue](../crates/bve-editor/src/app/commands/route.rs), [numeric edit checks](../crates/bve-editor/src/app/commands.rs), [announcements](../crates/bve-editor/src/app/commands/announcements.rs) and [timetable edits](../crates/bve-editor/src/app/commands/timetable.rs). The **80 spellings** include aliases. **46 lack dedicated editing**, **32 have at least partial editing** in the GUI or through MCP, and [two are placeholders upstream](https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Route.CsvRw/Namespaces/Track/Track.cs#L3730-L3734). This counts command names, so it does not measure the percentage of simulator features supported. Other sections below are selected gaps outside this inventory.
+1. Open a CSV. For a legacy RW file, first convert a copy to CSV for the full declaration editor. Keep the original folder layout so relative paths resolve.
+2. Choose **Track & Traffic → Track commands** for mileage-based events or **Route commands** for declarations. Pick an existing entry or a command to add. Check the source and preview the change before applying. Undo with **Ctrl+Z**.
+3. For a referenced XML or train configuration, use **File → Train & route files**. Apply the field or source change and save a new copy. Update the referring path separately. Check the copy in the simulator.
 
-逐一對照 CSV／RW 解析器及 Studio 的介面與 MCP 編輯工具。**80 個指令名稱**包括別名，其中 **46 個未有專用編輯工具**，**32 個至少可編輯部分欄位**。其餘兩個指令原版尚未實作。數字按名稱計算，不能用來推算整個模擬器的功能支援率。下文另列其他範疇的主要差距。
+1. 開啟 CSV。舊版 RW 請先轉換成 CSV 副本，便可使用完整的宣告編輯器。保留原有資料夾結構，以便讀取相對路徑。
+2. 在「軌道與行車」選擇「軌道指令」編輯沿線事件，或選擇「路線指令」編輯設定與宣告。選取現有項目或新增指令，預覽後套用，按 **Ctrl+Z** 復原。
+3. 在「檔案 → 列車及路線設定檔」開啟相關 XML 或列車設定檔。套用欄位或原文修改後另存副本，另行更新引用路徑，再於模擬器檢查。
 
-| No dedicated editor · 未有專用編輯工具 | `Track.` names with links to source · 點選指令查看原始碼 |
+Computed expressions and repeated includes can refer to multiple locations. Studio blocks ambiguous command edits. The file editor has separate undo history, checks XML syntax and preserves encoding. It does not validate every simulator schema or overwrite an existing file.
+
+運算式及重複引用的檔案可能對應多個位置。未能確定唯一來源時，工作室會阻止修改。設定檔編輯器提供獨立復原記錄，檢查 XML 語法及保留編碼，只會另存新檔。各項模擬器設定的實際效用仍須另行核對。
+
+## Track
+
+[Tagged dispatcher][track] · [Studio forms and round-trip tests](../crates/bve-editor/src/app/track_editor.rs)
+
+| Group · 類別 | Track commands · 軌道指令 |
 | --- | --- |
-| Geometry and rail conditions · 線形及軌道狀況 | [`Accuracy`](https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Route.CsvRw/Namespaces/Track/Track.cs#L293) · [`Turn`](https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Route.CsvRw/Namespaces/Track/Track.cs#L363) · [`Adhesion`](https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Route.CsvRw/Namespaces/Track/Track.cs#L376) · [`Buffer`](https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Route.CsvRw/Namespaces/Track/Track.cs#L1695) · [`RailLimit`](https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Route.CsvRw/Namespaces/Track/Track.cs#L3454) · [`RailBuffer`](https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Route.CsvRw/Namespaces/Track/Track.cs#L3489) · [`RailAccuracy`](https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Route.CsvRw/Namespaces/Track/Track.cs#L3516) · [`RailAdhesion`](https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Route.CsvRw/Namespaces/Track/Track.cs#L3544) |
-| Junctions and power · 道岔及供電 | [`Switch`](https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Route.CsvRw/Namespaces/Track/Track.cs#L3234) · [`SwitchT`](https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Route.CsvRw/Namespaces/Track/Track.cs#L3235) · [`PlayerPath`](https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Route.CsvRw/Namespaces/Track/Track.cs#L3381) · [`PowerSupply`](https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Route.CsvRw/Namespaces/Track/Track.cs#L3571) · [`PowerSupplyEnd`](https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Route.CsvRw/Namespaces/Track/Track.cs#L3670) |
-| Stations and safety systems · 車站及行車保安系統 | [`RailStop`](https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Route.CsvRw/Namespaces/Track/Track.cs#L1040) · [`StationXML`](https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Route.CsvRw/Namespaces/Track/Track.cs#L1673) · [`Relay`](https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Route.CsvRw/Namespaces/Track/Track.cs#L695) · [`Destination`](https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Route.CsvRw/Namespaces/Track/Track.cs#L708) · [`Transponder`](https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Route.CsvRw/Namespaces/Track/Track.cs#L848) · [`Tr`](https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Route.CsvRw/Namespaces/Track/Track.cs#L849) · [`ATSSn`](https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Route.CsvRw/Namespaces/Track/Track.cs#L887) · [`ATSP`](https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Route.CsvRw/Namespaces/Track/Track.cs#L897) · [`Pattern`](https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Route.CsvRw/Namespaces/Track/Track.cs#L907) · [`PLimit`](https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Route.CsvRw/Namespaces/Track/Track.cs#L938) |
-| Route audio · 沿線音效 | [`RailAnnounce`](https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Route.CsvRw/Namespaces/Track/Track.cs#L2652) · [`RailAnnounceAll`](https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Route.CsvRw/Namespaces/Track/Track.cs#L2653) · [`Doppler`](https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Route.CsvRw/Namespaces/Track/Track.cs#L2703) · [`DopplerAll`](https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Route.CsvRw/Namespaces/Track/Track.cs#L2704) · [`MicSound`](https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Route.CsvRw/Namespaces/Track/Track.cs#L2756) · [`HornBlow`](https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Route.CsvRw/Namespaces/Track/Track.cs#L2868) · [`RailSound`](https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Route.CsvRw/Namespaces/Track/Track.cs#L3717) |
-| Signs, camera points and repeating objects · 標示、視點及重複物件 | [`Marker`](https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Route.CsvRw/Namespaces/Track/Track.cs#L2185) · [`TextMarker`](https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Route.CsvRw/Namespaces/Track/Track.cs#L2186) · [`PointOfInterest`](https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Route.CsvRw/Namespaces/Track/Track.cs#L2830) · [`POI`](https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Route.CsvRw/Namespaces/Track/Track.cs#L2831) · [`PatternObj`](https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Route.CsvRw/Namespaces/Track/Track.cs#L3120) · [`PatternEnd`](https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Route.CsvRw/Namespaces/Track/Track.cs#L3205) |
-| Lighting, weather and scenery · 光線、天氣及背景 | [`Brightness`](https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Route.CsvRw/Namespaces/Track/Track.cs#L394) · [`Fog`](https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Route.CsvRw/Namespaces/Track/Track.cs#L414) · [`Back`](https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Route.CsvRw/Namespaces/Track/Track.cs#L2544) · [`Background`](https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Route.CsvRw/Namespaces/Track/Track.cs#L2545) · [`Rain`](https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Route.CsvRw/Namespaces/Track/Track.cs#L2923) · [`Snow`](https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Route.CsvRw/Namespaces/Track/Track.cs#L2960) · [`DynamicLight`](https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Route.CsvRw/Namespaces/Track/Track.cs#L2997) · [`DirectionalLight`](https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Route.CsvRw/Namespaces/Track/Track.cs#L3018) · [`AmbientLight`](https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Route.CsvRw/Namespaces/Track/Track.cs#L3052) · [`LightDirection`](https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Route.CsvRw/Namespaces/Track/Track.cs#L3086) |
+| Rails and alignment · 軌道及線形 | `RailStart`, `Rail`, `RailEnd`, `RailType`, `Accuracy`, `Pitch`, `Curve`, `Turn`, `Adhesion` |
+| Lighting and fog · 照明及霧 | `Brightness`, `Fog` |
+| Signals and safety · 信號及安全 | `Section`, `SectionS`, `SectionP`, `SigF`, `Signal`, `Sig`, `Relay`, `Destination`, `Beacon`, `Transponder`, `Tr`, `ATSSn`, `ATSP`, `Pattern`, `PLimit`, `Limit` |
+| Stations and structures · 車站及結構 | `Stop`, `StopPos`, `Sta`, `Station`, `StationXML`, `Buffer`, `Form`, `Pole`, `PoleEnd`, `Wall`, `WallEnd`, `Dike`, `DikeEnd`, `Marker`, `TextMarker`, `Height`, `Ground`, `Crack`, `FreeObj`, `Back`, `Background` |
+| Sound, traffic and markers · 音效、行車及標記 | `Announce`, `AnnounceAll`, `RailAnnounce`, `RailAnnounceAll`, `Doppler`, `DopplerAll`, `MicSound`, `PreTrain`, `PointOfInterest`, `POI`, `HornBlow` |
+| Weather and lighting · 天氣及照明 | `Rain`, `Snow`, `DynamicLight`, `DirectionalLight`, `AmbientLight`, `LightDirection` |
+| Patterns, switches and rail systems · 重複物件、道岔及軌道系統 | `PatternObj`, `PatternEnd`, `Switch`, `SwitchT`, `PlayerPath`, `RailLimit`, `RailBuffer`, `RailAccuracy`, `RailAdhesion`, `PowerSupply`, `PowerSupplyEnd`, `RailSound` |
 
-**Exceptions worth knowing** · **容易混淆的情況**
+The other two cases in the tagged dispatcher, `CurveTransition` and `PitchTransition`, issue an unimplemented-command warning in openBVE itself. `RailStop` is outside this release. The editor’s alignment tools can generate ordinary curve and grade commands.
 
-- Studio reads `Turn` for geometry and `Back` for scenery. The crossover tool builds rail geometry. It does not configure a working switch. Route-wide lighting settings do not create track lighting events.
-- Studio 可讀取 `Turn` 計算線形，亦可讀取 `Back` 顯示背景。換軌工具只處理幾何線形。全線燈光設定與按里程觸發的燈光事件亦有分別。
-- The **32** names with some editing support are `Curve`, `Pitch`, `Height`, `RailStart`, `Rail`, `RailEnd`, `RailType`, `FreeObj`, `Beacon`, `SigF`, `Signal`, `Section`, `SectionP`, `SectionS`, `Pole`, `PoleEnd`, `Wall`, `WallEnd`, `Dike`, `DikeEnd`, `Ground`, `Crack`, `Form`, `Limit`, `Stop`, `Sta`, `Station`, `StopPos`, `Sig`, `Announce`, `AnnounceAll`, `PreTrain`. This includes MCP support for simple active commands. Formula-generated commands, repeated includes and individual fields can have additional restrictions.
-- 上列 **32** 個名稱包括可透過 MCP 修改的有效簡單指令。由公式產生的指令、重複引用的檔案和個別欄位仍可能受限。
-- openBVE currently issues a warning for `CurveTransition` and `PitchTransition`. Neither counts as an editing gap. 原版只會為這兩個指令發出警告，故不計入編輯差距。
+此版本的 `CurveTransition` 及 `PitchTransition` 會在模擬器顯示尚未實作的警告。`RailStop` 不屬於此版本。工作室的線形工具可產生一般曲線及坡度指令。
 
-## Route settings and libraries · 路線設定及物件庫
+## Declarations · 設定與宣告
 
-| Upstream source · 原版原始碼 | Missing or partial controls | 未能編輯或只支援部分功能 |
+[Tagged parsers][fields] · [Studio schemas, aliases and tests](../crates/bve-editor/src/app/commands/fields.rs)
+
+| Namespace · 類別 | Names · 名稱 |
+| --- | --- |
+| Route | `Comment`, `DeveloperID`, `Image`, `TimeTable`, `Change`, `Gauge`, `Signal`, `AccelerationDueToGravity`, `StartTime`, `LoadingScreen`, `DisplaySpeed`, `Briefing`, `Elevation`, `Temperature`, `Pressure`, `AmbientLight`, `DirectionalLight`, `LightDirection`, `DynamicLight`, `InitialViewPoint`, `TfoXML` |
+| Options | `BlockLength`, `XParser`, `ObjParser`, `UnitOfLength`, `UnitOfSpeed`, `ObjectVisibility`, `SectionBehavior`, `CantBehavior`, `FogBehavior`, `EnableBveTsHacks`, `ReverseDirection`, `CompatibleTransparencyMode`, `StartingDirection` |
+| Train | `Interval`, `Velocity`, `Folder`, `Run`, `Flange`, `Timetable.Day`, `Timetable.Night`, `Destination`, `DownloadLocation` |
+| Structure | `Rail`, `Beacon`, `Pole`, `Ground`, `WallL`, `WallR`, `DikeL`, `DikeR`, `FormL`, `FormR`, `FormCL`, `FormCR`, `RoofL`, `RoofR`, `RoofCL`, `RoofCR`, `CrackL`, `CrackR`, `FreeObj`, `Back`, `Back.X`, `Back.Aspect`, `Weather`, `DynamicLight` |
+| Signal | `Signal` |
+| Cycle | `Ground`, `Rail` |
+
+## Preview limits · 預覽限制
+
+| Area · 項目 | Studio | 仍須於 openBVE 核對 |
 | --- | --- | --- |
-| [Route](https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Route.CsvRw/Namespaces/NonTrack/Route.cs#L22-L332) · [view and lighting](https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Route.CsvRw/Namespaces/NonTrack/Route.cs#L414-L480) | Route description, image, timetable caption, startup mode, speed by signal aspect, gravity, start time, loading image, speed units on screen, briefing, elevation, temperature, pressure, dynamic lighting XML and initial camera. | 路線簡介、圖片、時間表標題、啟動模式、各燈號限速、重力、開始時間、載入畫面、速度顯示單位、行車指示、海拔、氣溫、氣壓、動態光照 XML 及初始視角。 |
-| [Options](https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Route.CsvRw/Namespaces/NonTrack/Options.cs) · [preprocessing](https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Route.CsvRw/CsvRwRouteParser.PreprocessOptions.cs#L139-L310) | Length and speed units are readable. No controls for changing units, X/OBJ parsers, object visibility policy, fog behaviour, BVE compatibility options, reverse direction or initial orientation. | 可讀取長度和速度單位。未能更改單位、X／OBJ 解析器、物件顯示規則、霧效模式、BVE 相容選項、逆向行車及起始方向。 |
-| [Structure](https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Route.CsvRw/Namespaces/NonTrack/Structure.cs#L768-L1012) · [Cycle](https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Route.CsvRw/Namespaces/NonTrack/Cycle.cs#L13-L71) | No library editor for weather or dynamic lighting. Background repeats and aspect settings, rail cycles and ground cycles can be read but lack editable sequences or fields. | 未能編輯天氣或動態光照庫。可讀取背景重複次數及比例、軌道及地面循環序列，未提供相應編輯欄位。 |
-| [Train directives](https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Route.CsvRw/Namespaces/NonTrack/Train.cs#L69-L203) · [destination](https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Route.CsvRw/Namespaces/NonTrack/Train.cs#L312-L329) | Preceding train speed limit, train download location, running and flange sound mappings by rail type, initial destination. | 前車限速、列車下載位置、各軌道類型的行車及輪緣音效、初始目的地。 |
-| [Route formats](https://github.com/leezer3/OpenBVE/tree/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2#openbve-source-code---readme) | Studio’s [route chooser](../crates/bve-editor/src/browser.rs) takes CSV and RW. BVE5 TXT scenarios and Mechanik DAT routes need separate tooling. | Studio 可開啟 CSV 及 RW。BVE5 TXT 情境及 Mechanik DAT 路線需使用其他工具。 |
+| Route · 路線 | Starting direction affects track geometry. Fog and static lighting follow nearby track samples in steps. Check interpolation, weather, dynamic XML backgrounds, sounds, safety plugins, power and switch behaviour in the simulator. | 起始方向會影響軌道線形，霧及靜態照明按鄰近軌道取樣點分段切換。漸變、天氣、動態背景、聲音、安全插件、供電及道岔行車邏輯須實測。 |
+| [AI traffic][tfo] · AI 列車 | Edit scripted, interval and preceding-train services, visibility bounds and passing speeds. Interval previews estimate player movement from the timetable. | 可編輯腳本、班距、前車、顯示範圍及通過速度。班距預覽按時間表估算本車位置，實際行車及安全系統反應須實測。 |
+| [Animation][animated] · 動畫 | Tab supports 13 formula keys including scale, plus axles, total states, damping, texture overrides and sound blocks. Check damping, audio, timetable overrides and external scripts in openBVE. | 可編輯 13 種函式（包括縮放）、車軸、狀態總數、阻尼、貼圖覆寫及音效區塊。阻尼、聲音、時間表貼圖及外部腳本須實測。 |
+| [CSV/B3D][materials] · 模型 | Edit light maps, secondary UVs, night textures, sign text, wrapping, shadows and crossfading. Keep CSV/B3D for these extensions. The viewport and OBJ/X exports omit some effects. | 可編輯光照貼圖、第二組 UV、夜間貼圖、標牌文字、重複方式、陰影及淡入淡出。請保留 CSV／B3D，部分效果未能預覽或匯出至 OBJ／X。 |
+| Companion files · 設定檔 | XML, DAT, AI, CFG, animated, CSV and B3D use field or source editing. Cab layouts, train dynamics, particle effects and sound playback still need simulator testing. | 支援欄位及原文修改。駕駛室佈局、列車物理、粒子及音效須於模擬器測試。 |
 
-## Routes and operations · 路線與行車
+BVE5 scenarios, LokSim and MSTS model import, executable plugins and animated GIF playback are outside these editors. No end-to-end simulator certification was performed.
 
-Studio sources · 編輯器原始碼　[Route parser · 路線解析](../crates/bve-core/src/route.rs) · [Track tools · 軌道工具](../crates/bve-editor/src/app/commands/route.rs) · [Settings · 設定](../crates/bve-editor/src/app/commands/settings.rs) · [Crossovers · 換軌](../crates/bve-editor/src/app/alignment.rs)
+這些編輯器未涵蓋 BVE5 情境、LokSim 及 MSTS 模型匯入、可執行插件或 GIF 動畫播放。尚未在模擬器逐項完成端對端驗證。
 
-| Upstream feature · 原版功能 | Studio editing gap | 編輯器限制 |
-| --- | --- | --- |
-| [Track.RailStop][railstop] · [12 Nov][railstop-added] | **After release.** Stop and StopPos lack RailStop’s per-rail stop assignment. | **發行後**。停車位置可用 Stop 或 StopPos，尚未能按軌道指定 RailStop。 |
-| [BVE5 variants · 9 Dec][variants] | **After release.** No BVE5 scenario editor or map variant picker. | **發行後**。未提供 BVE5 情境編輯器或多地圖版本選擇。 |
-| [Options.StartingDirection][starting] · [1.13.0.6][direction-release] | No route setting for the initial direction vector. | 未能設定路線起始方向向量。 |
-| [Switch, SwitchT, PlayerPath][switch] | The crossover tool edits rail geometry. It cannot author switch states or a player’s path through junctions. | 換軌工具可修改軌道幾何，未能編輯道岔狀態或玩家列車行車路徑。 |
-| [RailLimit, RailBuffer, RailAccuracy, RailAdhesion][rail] | General speed limits are editable. No corresponding per-rail controls for limits, buffers, accuracy or adhesion. | 可編輯一般限速，未能逐軌設定限速、止衝擋、軌道精度或黏著力。 |
-| [PowerSupply, PowerSupplyEnd][power] | No controls for supply spans, conductor type or AC/DC supply. | 未能設定供電區段、供電方式或交直流電。 |
-| [SectionP, SectionS][section] | Command names and aspects are supported. The section model does not distinguish permissive operation or SectionS value-based behaviour. | 可編輯指令及燈號，但閉塞模型未區分容許進入模式或 SectionS 按數值判斷的行為。 |
-| [Relay, Destination, Transponder, Tr, ATSSn, ATSP, Pattern, PLimit][signal] | Beacon and signal controls do not cover these specialised commands. | 應答器與信號機工具未涵蓋這些專用指令。 |
-| [RailAnnounce, RailAnnounceAll][announce] · [RailSound][railsound] | Announce and AnnounceAll are editable. No rail-specific announcement editor or Hmmsim RailSound control. | 可編輯 Announce、AnnounceAll，未能逐軌設定廣播或編輯 Hmmsim RailSound。 |
-| [Rain, Snow and lighting][light] · [Background XML][background] | No weather or lighting timeline for track events, or editor for timed background changes, transitions and fog distance. | 未能沿里程編排天氣與燈光事件，亦未能編輯背景切換時間、過渡效果或霧距。 |
+## MCP
 
-## Stations and trains · 車站與列車
+Use `list_track_tools` and `list_route_commands` to discover schemas. Preview with `edit_track_command` or `edit_route_command`. Set `dry_run` to `false` to apply to the route’s undo stack. `edit_companion_fields` accepts supplied text and returns fields or updated source, with no file access. The [smoke test](../crates/bve-editor/tests/mcp_smoke.py) saves and reopens a temporary route copy.
 
-Studio sources · 編輯器原始碼　[Timetable · 時間表](../crates/bve-editor/src/app/commands/timetable.rs) · [AI services · AI 班次](../crates/bve-core/src/traffic.rs) · [Playback · 播放](../crates/bve-editor/src/app/playback.rs)
+先以 `list_track_tools` 或 `list_route_commands` 查看欄位。用 `edit_track_command` 或 `edit_route_command` 預覽，將 `dry_run` 設為 `false` 後才會套用至路線。`edit_companion_fields` 只處理傳入的文字，傳回欄位或修改後的原文，不會讀寫檔案。
 
-| Upstream feature · 原版功能 | Studio editing gap | 編輯器限制 |
-| --- | --- | --- |
-| [Track.Sta fields 13–16][sta] | Station fields end at timetable index. Door reopening probability, retry limit, interference and maximum object rate have no controls. | 欄位只到時間表索引，未能編輯車門重開機率、重試上限、夾物干擾及最大障礙物比率。 |
-| [Track.StationXML][stationxml] · [RequestStop][request] | No station XML editor for request stops, AI behaviour, time-dependent messages or car limits. | 未提供車站 XML 編輯器以設定按需停站、AI 行為、不同時段訊息及車卡數限制。 |
-| [TFO intervals][interval] · [appearance bounds][bounds] · [PassingSpeed][passing] | Route PreTrain and Train.Interval do not edit XML PreTrain or RunInterval. No start/end position fields for appearance. Point speed uses TargetSpeed and lacks separate PassingSpeed. | 路線前車與班距設定未涵蓋 XML 的 PreTrain 或 RunInterval。未能編輯出現位置範圍，通過點只有 TargetSpeed，缺少獨立 PassingSpeed。 |
-| [Scripted TFO validation][endpoints] | Use at least two waypoints with Stop at both ends. Studio can accept a shorter list or a Point endpoint that openBVE rejects. | 請至少設定兩個行車點，首尾均須為 Stop。編輯器可能接受原版拒絕的單點班次或以 Point 為起終點的班次。 |
-| [Train XML][train] · [ParticleSource][particle] | Consist preview reads train.dat and extensions.cfg. There is no train.xml editor for DriverBody, plugin LoadForAI or particle Function and EmitsAtIdle. | 列車編組預覽讀取 train.dat 及 extensions.cfg。未提供 train.xml 編輯器以設定駕駛員位置、AI 載入插件或粒子控制公式與怠速效果。 |
-| [train.ai](https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Train.OpenBve/Plugin.cs#L264-L273) · [train.dat](https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Train.OpenBve/Train/BVE/TrainDatParser.cs#L292-L364) · [motor sounds](https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Train.OpenBve/Train/BVE/TrainDatParser.cs#L992-L1040) | The [consist reader](../crates/bve-core/src/traffic.rs) previews car data. No dedicated editors for AI overrides, acceleration curves, braking, pressure, handle notches or motor sound tables. | 可預覽編組資料，未能編輯 AI 專用列車設定、加速曲線、制動、氣壓、手柄段數或摩打音效表。 |
-| [extensions.cfg](https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Train.OpenBve/Train/BVE/ExtensionsCfgParser.cs#L163-L214) | Bogie objects, axle positions, reversal and coupler models or spacing. | 轉向架模型、輪軸位置、反轉方向、車鈎模型及間距。 |
-| [Cab panels](https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Train.OpenBve/Panel/PanelXmlParser.cs#L287-L445) · [3D touch controls](https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Train.OpenBve/Panel/PanelAnimatedXmlParser.cs#L60-L138) | No cab editor for screens, indicators, needles or interactive touch groups. | 未能編輯駕駛室畫面、指示燈、儀錶指針及觸控區域。 |
-| [sound.cfg](https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Train.OpenBve/Sound/SoundCfg.Bve4.cs#L144-L259) · [sound.xml](https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Train.OpenBve/Sound/SoundCfg.Xml.cs#L183-L224) | Route announcements are editable. Onboard door, horn and brake sound assignments, positions and radii require other tools. | 可編輯沿線廣播。列車車門、響號及制動音效的檔案、位置及半徑需使用其他工具。 |
-
-## Assets and animation · 物件與動畫
-
-**Save a copy first.** Studio rebuilds static models on export. Commands it skips on import can disappear from the exported mesh. Compare the copy with the original in openBVE before replacing a shared model.
-
-**請先另存副本。** 編輯器匯出時會重新建立靜態網格。匯入時略過的指令可能不會寫回。替換共用模型前，請在 openBVE 比較原檔及副本。
-
-| Upstream feature · 原版功能 | Studio editing gap | 編輯器限制 |
-| --- | --- | --- |
-| [CSV/B3D materials][materials] · [CrossFading fix][crossfade] | The [mesh reader and writer](../crates/bve-formats/src/csv_b3d.rs) lack light maps, secondary UVs, text, wrap mode, shadow flags and texture crossfading. | 網格讀寫未涵蓋光照貼圖、第二組 UV、文字、紋理包覆、陰影設定及貼圖交叉淡化。 |
-| [Animated objects][animated] · [sound blocks][sound] | The [patcher](../crates/bve-formats/src/animated.rs) preserves extra keys and sound blocks. No dedicated fields for scale functions, damping, axles, timetable overrides, Sound or StateChangeSound. | 可保留其他欄位和聲音區塊，但未提供縮放公式、阻尼、輪軸、時間表覆蓋、Sound 或 StateChangeSound 編輯欄位。 |
-| [TotalStates, RailNumber, TrackNumber][variables] | The [test bench](../crates/bve-editor/src/app/local/animation.rs) accepts manual inputs. It does not automatically derive these values from the consist or state list. | 測試台可手動輸入變數，未會按列車編組或狀態清單自動計算。 |
-| [Animated GIF][gif] · [LokSim][loksim] · [MSTS][msts] | [Texture preview](../crates/bve-formats/src/texture.rs) uses the first GIF frame. The [importer](../crates/bve-formats/src/interchange.rs) lacks native LokSim and MSTS object support. | GIF 貼圖只顯示首幀，未支援直接匯入 LokSim 或 MSTS 物件。 |
-
-[head]: https://github.com/leezer3/OpenBVE/tree/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2
-[release]: https://github.com/leezer3/OpenBVE/releases/tag/1.14.1.4
-[railstop-added]: https://github.com/leezer3/OpenBVE/commit/81e4ff087ffdbcf203ceaeb37316c0623706eb43
-[variants]: https://github.com/leezer3/OpenBVE/commit/5f30188e8df3edeba557e3d144b99a882323cf49
-[direction-release]: https://github.com/leezer3/OpenBVE/releases/tag/1.13.0.6
-[crossfade]: https://github.com/leezer3/OpenBVE/commit/3db42a7727b2d1a77a2346cbab71764389b61344
-[variables]: https://github.com/leezer3/OpenBVE/commit/ca665b6bbf0d31b8bc79cf0f06b21503d7aad92b
-[railstop]: https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Route.CsvRw/Namespaces/Track/Track.cs#L1040-L1095
-[switch]: https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Route.CsvRw/Namespaces/Track/Track.cs#L3234-L3453
-[rail]: https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Route.CsvRw/Namespaces/Track/Track.cs#L3454-L3570
-[power]: https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Route.CsvRw/Namespaces/Track/Track.cs#L3571-L3716
-[section]: https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Route.CsvRw/Namespaces/Track/Track.cs#L466-L550
-[signal]: https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Route.CsvRw/Namespaces/Track/Track.cs#L695-L954
-[announce]: https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Route.CsvRw/Namespaces/Track/Track.cs#L2652-L2702
-[railsound]: https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Route.CsvRw/Namespaces/Track/Track.cs#L3717-L3729
-[light]: https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Route.CsvRw/Namespaces/Track/Track.cs#L2923-L3119
-[sta]: https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Route.CsvRw/Namespaces/Track/Track.cs#L1388-L1455
-[stationxml]: https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Route.CsvRw/Namespaces/Track/Track.cs#L1673-L1694
-[starting]: https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Route.CsvRw/CsvRwRouteParser.PreprocessOptions.cs#L288-L310
-[background]: https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Route.CsvRw/XML/DynamicBackground.cs#L39-L64
-[request]: https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Route.CsvRw/XML/StationXml.cs#L169-L235
-[interval]: https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/OpenBVE/Parsers/Script/TrackFollowingObjectParser.cs#L51-L55
-[bounds]: https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/OpenBVE/Parsers/Script/TrackFollowingObjectParser.cs#L183-L186
-[passing]: https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/OpenBVE/Parsers/Script/TrackFollowingObjectParser.cs#L391-L400
-[endpoints]: https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/OpenBVE/Parsers/Script/TrackFollowingObjectParser.cs#L86-L102
-[train]: https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Train.OpenBve/Train/XML/TrainXmlParser.cs#L109-L165
-[particle]: https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Train.OpenBve/Train/XML/TrainXmlParser.CarNode.cs#L440-L470
-[materials]: https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Object.CsvB3d/Plugin.NewParser.cs#L294-L392
-[animated]: https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Object.Animated/Plugin.Parser.cs#L152-L202
-[sound]: https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Object.Animated/Plugin.Parser.cs#L302-L368
-[gif]: https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Texture.BmpGifJpegPngTiff/Plugin.Parser.cs#L46-L94
-[loksim]: https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Object.LokSim/Plugin.cs
-[msts]: https://github.com/leezer3/OpenBVE/blob/53eecb218882bf58d9c0ad2329cda4ce9b6c85a2/source/Plugins/Object.Msts/Plugin.cs
+[tag]: https://github.com/leezer3/OpenBVE/releases/tag/1.14.1.4
+[track]: https://github.com/leezer3/OpenBVE/blob/1.14.1.4/source/Plugins/Route.CsvRw/Namespaces/Track/Track.cs
+[fields]: https://github.com/leezer3/OpenBVE/tree/1.14.1.4/source/Plugins/Route.CsvRw/Namespaces/NonTrack
+[tfo]: https://github.com/leezer3/OpenBVE/blob/1.14.1.4/source/OpenBVE/Parsers/Script/TrackFollowingObjectParser.cs
+[animated]: https://github.com/leezer3/OpenBVE/blob/1.14.1.4/source/Plugins/Object.Animated/Plugin.Parser.cs
+[materials]: https://github.com/leezer3/OpenBVE/blob/1.14.1.4/source/Plugins/Object.CsvB3d/Plugin.NewParser.cs

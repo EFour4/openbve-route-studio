@@ -192,6 +192,7 @@ fn load_model(path: &Path, scale: f64, flip: bool, linked: bool) -> Result<Impor
                         normal: mirror
                             * glam::Vec3::from(p.normals.get(i).copied().unwrap_or_default())
                                 .as_dvec3(),
+                        light_uv: None,
                         uv: glam::Vec2::from(p.uvs.get(i).copied().unwrap_or_default()).as_dvec2(),
                     });
                 }
@@ -506,6 +507,7 @@ fn o3d(bytes: &[u8]) -> std::io::Result<(Mesh, Option<DMat4>)> {
                     vertices.push(Vertex {
                         position: r.vec()?,
                         normal: r.vec()?,
+                        light_uv: None,
                         uv: DVec2::new(r.float()?, r.float()?),
                     })
                 }

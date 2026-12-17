@@ -28,7 +28,7 @@ time–distance diagram. Review the changed source lines before saving.
 
 ## Milestone status
 
-**[Download v5.0.0](https://github.com/EFour4/openbve-route-studio/releases/tag/v5.0.0)** · [Local mesh and animation editing](#milestone-5--local-asset-editing) · [45 MCP tools and six resources on main](#inspect-preview-and-save)
+**[Download v5.0.0](https://github.com/EFour4/openbve-route-studio/releases/tag/v5.0.0)** · [Local mesh and animation editing](#milestone-5--local-asset-editing) · [48 MCP tools and six resources on main](#inspect-preview-and-save)
 
 | Platform | Package and launch |
 | --- | --- |
@@ -82,7 +82,7 @@ The following changes are in source builds. The v5.0.0 downloads still contain t
 
 ### In-app tutorial
 
-Press **F1** or choose **Help → Tutorial**. In the opening route chooser, **Tutorial** starts the first lesson. Follow the three numbered steps in the bottom panel, choose any of the 17 lessons from the list, or use **Current tool** to jump to a related lesson. Drag the top edge to resize the panel. **F1** hides it and preserves your place for this session.
+Press **F1** or choose **Help → Tutorial**. In the opening route chooser, **Tutorial** starts the first lesson. Follow the three numbered steps in the bottom panel, choose any of the 20 lessons from the list, or use **Current tool** to jump to a related lesson. Drag the top edge to resize the panel. **F1** hides it and preserves your place for this session.
 
 For a first exercise, open a route and choose **Move an object and undo**. Select a free object, press **F**, then **W**, and drag an axis. Press **Ctrl+Z** to restore the position. The tutorial uses the open document. Practice edits are real, so use **Save a copy…** for work you want to keep.
 
@@ -99,13 +99,45 @@ In **Route Outliner**, select **All entities** or a category such as free object
 
 ![Docked asset preview and floating Preferences](docs/workspace-docks.png)
 
+### Editing for openBVE 1.14.1.4
+
+These tools are on **main**. The v5.0.0 download predates them. See the [command list and preview limits](docs/openbve-compatibility.md).
+
+- **Track & Traffic → Track commands** edits 77 active command names including aliases. Try `Fog`, enter its range and colour, then preview and apply. Move along the track to check the fog. Use **Ctrl+Z** to undo.
+- **Track & Traffic → Route commands** edits 70 declarations including units, starting direction, train settings, structure references and cycles. Convert legacy RW to a CSV copy first.
+- **File → Train & route files** edits XML, CFG, DAT, AI, animated, CSV and B3D text. Select a field or edit the source, apply it and save a new copy. Update references separately.
+- The timetable supports TFO intervals, appearance limits and passing speeds. **Tab** adds animation scaling, damping and sound fields, plus CSV/B3D lighting, second UVs and signs. Test the saved copy in openBVE for runtime effects.
+
+### Graphics settings
+
+In **Edit → Preferences → Graphics**, check the active GPU and API. Save and restart after changing the API. Windows offers DirectX 12 and Vulkan, Linux offers Vulkan, and macOS uses Metal. **Auto** is the default. Scene detail sets a 1.5, 3 or 6 km draw distance. Use **Overlays** for finer control.
+
+![Graphics preferences on Windows with the optional DLSS build](docs/graphics-en.png)
+
+**Native** is the default. Try **Quality**, **Balanced** or **Performance** with [AMD FSR 1.0](https://github.com/GPUOpen-Effects/FidelityFX-FSR) or optional **NVIDIA DLSS Super Resolution**. The FSR shader uses spatial upscaling and sharpening. DLSS uses camera motion vectors and can ghost on moving objects. The driver selects the model. Local mesh editing and PNG exports use native resolution.
+
+**Frame Gen** is Studio’s experimental depth-based camera reprojection. During small camera movements it alternates full renders with reprojected frames. Edges can smear. It turns off during playback, streaming and DLSS. Studio does not implement FSR 3 or NVIDIA Multi Frame Generation.
+
+<details>
+<summary>Build with DLSS Super Resolution on x86-64 Windows or Linux</summary>
+
+Use a supported RTX GPU and Vulkan. Install [NVIDIA SDK 310.5.3](https://github.com/NVIDIA/DLSS/tree/v310.5.3), the Vulkan SDK and libclang. Set `DLSS_SDK` and `VULKAN_SDK` to their SDK roots. Follow the [binding build and distribution instructions](https://docs.rs/crate/dlss_wgpu/4.0.0) and NVIDIA licence.
+
+```sh
+cargo build --locked --release -p bve-editor --features dlss
+```
+
+Place `lib/Windows_x86_64/rel/nvngx_dlss.dll` or `lib/Linux_x86_64/rel/libnvidia-ngx-dlss.so.310.5.3` from the SDK beside the executable. The repository contains no NVIDIA binaries. Only the Windows build was tested locally.
+
+</details>
+
 ### Convert a legacy BVE route
 
 1. Open an old `.rw` file with `[Object]` and `[Railway]` or `[Track]` sections. Choose **File → Convert legacy BVE route…**. You can also choose a file directly from this command.
 2. Check the on-disk preview, station count, missing assets and warnings. Unsaved changes in the editor are excluded.
 3. Choose **Save new CSV…** for a UTF-8 copy. Use a writable `Railway/Route` folder outside protected UserData, with the corresponding `Object` and `Sound` folders beside `Route`. The converter leaves the original untouched and does not copy assets or overwrite files. Reopen the CSV to check the scene before using it.
 
-MCP `convert_legacy_route` previews a `path`. Supply `output_path` only to create a new CSV. This converts legacy RW notation. BVE5 scenarios are unsupported. The RW introduction becomes CSV comments and will not appear as a description in the simulator. In the KCR East Rail v2.5 test, Studio loaded 33.15 km and 12 stations. `Tr`, `Marker` and `Pattern` are preserved without simulation. The [openBVE editing inventory](docs/openbve-compatibility.md) lists all 46 Track command names without dedicated editing tools and covers partial support, train files, cab controls, sounds and models.
+MCP `convert_legacy_route` previews a `path`. Supply `output_path` only to create a new CSV. This converts legacy RW notation. BVE5 scenarios are unsupported. The RW introduction becomes CSV comments and will not appear as a description in the simulator. In the KCR East Rail v2.5 test, Studio loaded 33.15 km and 12 stations. `Tr`, `Marker` and `Pattern` are preserved without simulation. The [openBVE editing inventory](docs/openbve-compatibility.md) lists supported commands and remaining preview limits.
 
 ![KCR East Rail and the RW conversion preview](docs/legacy-route.png)
 
@@ -355,7 +387,7 @@ Change the executable path for another checkout. For direct mode use
 
 #### Inspect, preview and save
 
-The current workspace exposes **45 tools and six resources**.
+The current workspace exposes **48 tools and six resources**.
 The URIs are `bve://logs/latest`, `bve://route/summary`, `bve://route/warnings`,
 `bve://route/stations`, `bve://editor/selection` and `bve://asset/reload`.
 
@@ -376,7 +408,7 @@ the GUI. MCP clients can inspect them with `inspect_asset_mesh`.
 | `select_entity`, `clear_selection`, `pick_viewport` | Select by scene entity `id`, clear the Inspector, or pick a pixel using `x`, `y`, `width` and `height`. A miss clears the selection. |
 | `set_camera` | Choose `mode` from `free`, `orbit`, `cab`, `chase`, `focus` (selection) or `station` (name). Free and orbit positions use native left-handed metres and angles in degrees. |
 | `convert_legacy_route` | Preview an RW file with `path` or write a new openBVE CSV with `output_path`. |
-| `configure_view`, `configure_workspace` | Adjust draw distance, exposure, overlays or layers. Switch workspace, timetable tab, console, snapping or Outliner settings. Changes apply to this session. |
+| `configure_view`, `configure_workspace` | Adjust `upscaling` (native, fsr, dlss), `quality` (quality, balanced, performance), `frame_gen`, draw distance, exposure, overlays or layers. Switch workspace, timetable tab, console, snapping or Outliner settings. Changes apply to this session. |
 | `set_playback`, `animation_bench`, `preview_signal` | Set time, play state, speed or doors. Override a selected animation's inputs. Preview an `aspect` on a zero-based `section`, using 0 to reset the aspect. |
 | `get_timetable`, `edit_timetable` | Inspect schedules, stop points, train directives and services. Apply an array of `edits` as one transaction. |
 | `edit_train_service` | Insert, update or duplicate a TrackFollowingObject (TFO) service. `remove_reference` removes the route's entire XML reference, including all services using that reference. |
@@ -387,6 +419,8 @@ the GUI. MCP clients can inspect them with `inspect_asset_mesh`.
 | `list_object_declarations`, `register_object` | Filter Structure entries by `kind` and `keyword`, page with `offset` and `limit`, or register an existing Object library `path` as a new FreeObj. |
 | `preview_object_import` | Inspect a static model, open the temporary turntable in live mode and optionally return CSV or B3D text. |
 | `convert_object_pack` | Convert and re-parse a model. Supplying `output_dir` immediately creates a new pack with `model.b3d` or `model.csv` and sidecar textures. |
+| `list_route_commands`, `edit_route_command` | Inspect declarations and schemas. Insert by `kind`, or update or delete by `node_id`. Supply `indices` and `arguments` separately. |
+| `edit_companion_fields` | Supply `format` and `source` to list fields. Add `index` and `value` to get the patched text. No file access. |
 | `list_track_tools`, `edit_track_command` | Discover supported commands and fields. Insert by `kind` and `track_pos` or update, duplicate or delete by `node_id`. |
 | `edit_alignment`, `create_crossover` | Edit an alignment range or fit a crossover to `target_rail` over whole blocks. |
 | `edit_spline_run` | Preview or commit a FreeObj, Wall, Dike, Pole or Rail run. Loft returns a preview of the local mesh slices. |
@@ -523,7 +557,7 @@ objects is not implemented. The draw distance stays unchanged during playback.
 
 ### Verification
 
-**Main branch · 17 December 2026.** On Windows the workspace suite passed 506 tests with seven skipped by default. Separate MCP runs covered all 45 tools and six resources over stdio and the GUI bridge (176 requests each). On an RTX 5070 Ti, KCR East Rail v2.5 loaded all 181 assets with zero wgpu validation errors. Studio produced identical track frames and 1280 × 720 PNGs from the original RW and the exported CSV at 9.7 and 32.6 km. These checks cover Studio playback geometry only. Verify the converted route in openBVE before distributing it.
+**Main branch · 17 December 2026.** On Windows the workspace suite passed 532 tests with eight skipped by default. Separate MCP runs covered all 48 tools and six resources over stdio and the GUI bridge (228 and 227 requests respectively). On an RTX 5070 Ti, KCR East Rail v2.5 loaded all 181 assets with zero wgpu validation errors. Studio produced identical track frames and 1280 × 720 PNGs from the original RW and the exported CSV at 9.7 and 32.6 km. These checks cover Studio playback geometry only. Verify the converted route in openBVE before distributing it.
 
 **Milestone 5** was checked on Windows with an RTX 5070 Ti using Vulkan.
 The workspace suite passed 498 tests with five opt-in tests or examples skipped.
@@ -861,9 +895,9 @@ It measures UI compositing speed while the viewport image stays unchanged.
 ### `.animated` documents and formulas
 
 - `AnimatedDocument` is a lossless line document with structured views:
-  `[Include]` (`Position`, file list), `[Object]` (`Position`, `States`, all ten required
+  `[Include]` (`Position`, file list), `[Object]` (`Position`, `States`, all 13 supported
   `*Function` formulas with parsed `FunctionExpr` + source text, `RefreshRate`), and
-  verbatim `PreservedBlock`s for `[Sound]`, `[StateChangeSound]`, unknown sections and
+  source-preserving blocks for `[Sound]`, `[StateChangeSound]`, unknown sections and
   leading comments. `FunctionKey` addresses each formula.
 - Patchers rewrite only the selected value bytes (`set_object_position`,
   `set_object_states`, `set_object_refresh_rate`, `set_object_function`, generic

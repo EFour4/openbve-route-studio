@@ -2,7 +2,7 @@
 use super::*;
 mod announcements;
 use bve_core::{
-    traffic::{preceding, Service, Waypoint},
+    traffic::{preceding, Service, ServiceMode, Waypoint},
     CstNodeId, RouteIndex, Seconds,
 };
 use eframe::egui::Color32;
@@ -160,7 +160,10 @@ impl Table {
             .and_then(|i| self.services.get(i))
             .map_or(&default, |s| &s.2);
         let d = &self.draft;
-        d.directory != original.directory
+        d.mode != original.mode
+            || d.interval != original.interval
+            || d.appearance != original.appearance
+            || d.directory != original.directory
             || d.stops != original.stops
             || d.start != original.start
             || d.leave != original.leave
@@ -353,8 +356,12 @@ impl Table {
         if focus {
             self.page = 2;
             self.graph.selected = Some(2 + self.interval.len() + i);
-            self.graph.visible
-                [2 + usize::from(service.stops.first().is_some_and(|p| p.direction < 0))] = true;
+            let category = if service.mode == ServiceMode::Scripted {
+                2 + usize::from(service.stops.first().is_some_and(|p| p.direction < 0))
+            } else {
+                1
+            };
+            self.graph.visible[category] = true;
         }
     }
 
@@ -381,6 +388,15 @@ impl Table {
             .rsplit_once('.')
             .filter(|(_, ext)| ext.eq_ignore_ascii_case("xml"))
             .map_or(file, |(stem, _)| stem);
+        if s.mode != ServiceMode::Scripted {
+            return format!(
+                "{name} · #{} [{} {:+} s] ({})",
+                i + 1,
+                s.mode.key(),
+                s.interval.0,
+                s.directory
+            );
+        }
         let stop = s.stops.first();
         let rail = stop.map_or(0, |p| p.rail.0);
         let dir = if stop.is_some_and(|w| w.direction < 0) {
@@ -408,6 +424,53 @@ impl Table {
             hm(end)
         )
     }
+    // The position window only gates introduction. Compute the first
+    // crossing from the timetable so scrubbing works in both directions.
+    fn spawn_delay(&self, service: &Service) -> Option<f64> {
+        let start = f64::from(service.start.0);
+        if self.player.is_empty() || service.appearance == [TrackPos::ZERO; 2] {
+            return Some(0.);
+        }
+        let (first, x) = self.player[0];
+        if start <= f64::from(first.0) && service.can_appear(x) {
+            return Some(0.);
+        }
+        for pair in self.player.windows(2) {
+            let [(a, x), (b, y)] = [pair[0], pair[1]];
+            let (a, b) = (f64::from(a.0), f64::from(b.0));
+            if b < start || b <= a {
+                continue;
+            }
+            let earliest = start.max(a);
+            let pos = x.0 + (y.0 - x.0) * (earliest - a) / (b - a);
+            if service.can_appear(TrackPos(pos)) {
+                return Some(earliest - start);
+            }
+            let [low, high] = service.appearance;
+            let entry = if pos < low.0 && y >= low {
+                low
+            } else if high > low && pos > high.0 && y <= high {
+                high
+            } else {
+                continue;
+            };
+            return Some((a + (entry.0 - x.0) * (b - a) / (y.0 - x.0) - start).max(0.));
+        }
+        let (last, y) = *self.player.last()?;
+        service
+            .can_appear(y)
+            .then_some((f64::from(last.0) - start).max(0.))
+    }
+    pub(super) fn sample_service(
+        &self,
+        service: &Service,
+        time: Seconds,
+    ) -> Option<(TrackPos, RailIndex, bool)> {
+        if service.mode != ServiceMode::Scripted {
+            return None;
+        }
+        service.sample(Seconds(time.0 - self.spawn_delay(service)?))
+    }
     pub fn trains(&self, time: Seconds) -> Vec<Train> {
         let mut result = vec![];
         let mut add = |pos| {
@@ -429,7 +492,18 @@ impl Table {
             }
         }
         for (_, _, service) in &self.services {
-            if let Some((pos, rail, back)) = service.sample(time) {
+            if service.mode != ServiceMode::Scripted {
+                if let Some(pos) = preceding(&self.player, Seconds(time.0 + service.interval.0)) {
+                    result.push(Train {
+                        name: service.directory.clone(),
+                        pos,
+                        rail: RailIndex(0),
+                        back: false,
+                        reverse: service.reversed,
+                        pre: true,
+                    });
+                }
+            } else if let Some((pos, rail, back)) = self.sample_service(service, time) {
                 result.push(Train {
                     name: service.directory.clone(),
                     pos,
@@ -457,23 +531,32 @@ impl Table {
             Color32::from_rgb(192, 138, 255),
         ];
         let names: Vec<_> = (0..self.services.len()).map(|i| self.label(i, l)).collect();
-        let d = &mut self.graph;
         let mut picked = None;
         let extent = idx.extent().0.max(2000.);
+        let empty = Vec::new();
         let mut lines = vec![
-            (0, cats[0].to_owned(), &self.player, 0),
-            (1, cats[1].to_owned(), &self.pre, 0),
+            (0, cats[0].to_owned(), &self.player, 0.),
+            (1, cats[1].to_owned(), &self.pre, 0.),
         ];
         for dt in &self.interval {
-            lines.push((1, format!("{} −{dt} s", cats[1]), &self.player, *dt))
+            lines.push((1, format!("{} −{dt} s", cats[1]), &self.player, *dt as f64))
         }
         let first_service = lines.len();
         for ((_, _, s), (points, name)) in
             self.services.iter().zip(self.graph_cache.iter().zip(names))
         {
             let dir = usize::from(s.stops.first().is_some_and(|w| w.direction < 0));
-            lines.push((2 + dir, name, points, 0));
+            if s.mode == ServiceMode::Scripted {
+                if let Some(delay) = self.spawn_delay(s) {
+                    lines.push((2 + dir, name, points, -delay));
+                } else {
+                    lines.push((2 + dir, name, &empty, 0.));
+                }
+            } else {
+                lines.push((1, name, &self.player, s.interval.0));
+            }
         }
+        let d = &mut self.graph;
         if d.span[0] == 0. {
             let first = self.player.first().map_or(*time, |v| v.0 .0 as f64);
             let last = self.player.last().map_or(first + 3600., |v| v.0 .0 as f64);
@@ -639,13 +722,13 @@ impl Table {
             let color = colors[*cat].gamma_multiply(alpha);
             let mut path = Vec::<egui::Pos2>::new();
             for &(a, x) in *points {
-                let clock = a.0 as i64 - offset;
-                let pt = map(clock as f64, x.0);
+                let clock = a.0 as f64 - offset;
+                let pt = map(clock, x.0);
                 if *cat == 1
                     && self
                         .player
                         .iter()
-                        .any(|(b, y)| (x.0 - y.0).abs() < 25. && (clock - b.0 as i64).abs() < 60)
+                        .any(|(b, y)| (x.0 - y.0).abs() < 25. && (clock - b.0 as f64).abs() < 60.)
                 {
                     conflict = true;
                 }
@@ -1239,10 +1322,26 @@ impl EditorApp {
                 });
                 let draft = &mut tab.draft;
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(t("Appearance", "出現時間"));
-                    clock(ui, &mut draft.start);
-                    ui.label(t("Duration", "顯示時長"));
-                    clock(ui, &mut draft.leave);
+                    ui.label(t("Control", "行車模式"));
+                    let editable = draft.detached() && draft.stops.is_empty();
+                    ui.add_enabled_ui(editable, |ui| {
+                        egui::ComboBox::from_id_salt("tfo-mode")
+                            .selected_text(draft.mode.key())
+                            .show_ui(ui, |ui| {
+                                for mode in [
+                                    ServiceMode::Scripted,
+                                    ServiceMode::RunInterval,
+                                    ServiceMode::PreTrain,
+                                ] {
+                                    ui.selectable_value(&mut draft.mode, mode, mode.key());
+                                }
+                            });
+                    })
+                    .response
+                    .on_disabled_hover_text(t(
+                        "Choose New to select the XML mode before adding waypoints.",
+                        "請按「新增」，先選擇 XML 行車模式，再加入行車點。",
+                    ));
                     ui.checkbox(&mut draft.reversed, t("Reverse consist", "反向編組"));
                     ui.label(t("Train folder", "列車資料夾"));
                     ui.text_edit_singleline(&mut draft.directory);
@@ -1268,72 +1367,121 @@ impl EditorApp {
                             }
                         });
                 });
-                egui::ScrollArea::both()
-                    .auto_shrink([false, false])
-                    .id_salt("tfo-points")
-                    .max_height((ui.available_height() - 42.).max(70.))
-                    .show(ui, |ui| {
-                        egui::Grid::new("points").striped(true).show(ui, |ui| {
-                            for name in [
-                                t("Position (m)", "里程 (m)"),
-                                t("Rail", "軌道"),
-                                t("Dwell", "停站時間"),
-                                t("Doors", "車門"),
-                                t("Direction", "方向"),
-                                "km/h",
-                                t("Accel.", "加速"),
-                                t("Brake", "減速"),
-                                t("Point", "通過點"),
-                            ] {
-                                ui.strong(name);
-                            }
-                            ui.end_row();
-                            let mut remove = None;
-                            for (i, w) in draft.stops.iter_mut().enumerate() {
-                                num(ui, &mut w.pos.0);
-                                ui.add(egui::DragValue::new(&mut w.rail.0));
-                                clock(ui, &mut w.dwell);
-                                entry(ui, &mut w.doors, 42.);
-                                if ui.button(w.direction.to_string()).clicked() {
-                                    w.direction *= -1
-                                }
-                                num(ui, &mut w.speed.0);
-                                num(ui, &mut w.rates[0]);
-                                num(ui, &mut w.rates[1]);
-                                ui.checkbox(&mut w.point, "");
-                                if ui.button("×").clicked() {
-                                    remove = Some(i)
+                let scripted = draft.mode == ServiceMode::Scripted;
+                if scripted {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(t("Appearance", "出現時間"));
+                        clock(ui, &mut draft.start);
+                        ui.label(t("Duration", "顯示時長"));
+                        clock(ui, &mut draft.leave);
+                        ui.label(t("Player from", "本車起點"));
+                        ui.add(egui::DragValue::new(&mut draft.appearance[0].0).suffix(" m"));
+                        ui.label(t("to", "終點"));
+                        ui.add(egui::DragValue::new(&mut draft.appearance[1].0).suffix(" m"));
+                        ui.label(t(
+                            "End ≤ start disables the upper bound",
+                            "終點 ≤ 起點時不限終點",
+                        ));
+                    });
+                } else {
+                    self.studio.pick_stop = false;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(t("Timetable offset", "與本車時間差"));
+                        ui.add(
+                            egui::DragValue::new(&mut draft.interval.0)
+                                .speed(0.1)
+                                .suffix(" s"),
+                        );
+                        ui.label(t(
+                            "Positive values run earlier. This train follows the player timetable.",
+                            "正數表示提早開出，列車按本車時間表行駛。",
+                        ));
+                    });
+                }
+                if scripted {
+                    egui::ScrollArea::both()
+                        .auto_shrink([false, false])
+                        .id_salt("tfo-points")
+                        .max_height((ui.available_height() - 42.).max(70.))
+                        .show(ui, |ui| {
+                            egui::Grid::new("points").striped(true).show(ui, |ui| {
+                                for name in [
+                                    t("Position (m)", "里程 (m)"),
+                                    t("Rail", "軌道"),
+                                    t("Dwell", "停站時間"),
+                                    t("Doors", "車門"),
+                                    t("Direction", "方向"),
+                                    t("Target km/h", "目標 km/h"),
+                                    t("Pass km/h", "通過 km/h"),
+                                    t("Accel.", "加速"),
+                                    t("Brake", "減速"),
+                                    t("Point", "通過點"),
+                                ] {
+                                    ui.strong(name);
                                 }
                                 ui.end_row();
-                            }
-                            if let Some(i) = remove {
-                                draft.stops.remove(i);
-                            }
+                                let mut remove = None;
+                                for (i, w) in draft.stops.iter_mut().enumerate() {
+                                    num(ui, &mut w.pos.0);
+                                    ui.add(egui::DragValue::new(&mut w.rail.0));
+                                    if w.point {
+                                        for _ in 0..3 {
+                                            ui.label("—");
+                                        }
+                                    } else {
+                                        clock(ui, &mut w.dwell);
+                                        entry(ui, &mut w.doors, 42.);
+                                        if ui.button(w.direction.to_string()).clicked() {
+                                            w.direction *= -1
+                                        }
+                                    }
+                                    num(ui, &mut w.speed.0);
+                                    if w.point {
+                                        num(ui, &mut w.passing_speed.0);
+                                    } else {
+                                        ui.label("—");
+                                    }
+                                    num(ui, &mut w.rates[0]);
+                                    num(ui, &mut w.rates[1]);
+                                    ui.checkbox(&mut w.point, "");
+                                    if ui.button("×").clicked() {
+                                        remove = Some(i)
+                                    }
+                                    ui.end_row();
+                                }
+                                if let Some(i) = remove {
+                                    draft.stops.remove(i);
+                                }
+                            });
                         });
-                    });
+                }
                 ui.horizontal_wrapped(|ui| {
-                    if ui.button(t("+ Waypoint", "＋行車點")).clicked() {
-                        draft.stops.push(Waypoint {
-                            pos: TrackPos(self.track_pos),
-                            rail: RailIndex(self.track_rail),
-                            ..Default::default()
-                        })
+                    if scripted {
+                        if ui.button(t("+ Waypoint", "＋行車點")).clicked() {
+                            draft.stops.push(Waypoint {
+                                pos: TrackPos(self.track_pos),
+                                rail: RailIndex(self.track_rail),
+                                ..Default::default()
+                            })
+                        }
+                        if ui
+                            .toggle_value(
+                                &mut self.studio.pick_stop,
+                                t("Pick rail in viewport", "於視口選取軌道"),
+                            )
+                            .changed()
+                            && self.studio.pick_stop
+                        {
+                            tab.floating = true;
+                        }
                     }
-                    if ui
-                        .toggle_value(
-                            &mut self.studio.pick_stop,
-                            t("Pick rail in viewport", "於視口選取軌道"),
-                        )
-                        .changed()
-                        && self.studio.pick_stop
-                    {
-                        tab.floating = true;
-                    }
+                    let valid = draft.validate();
                     if ui
                         .add_enabled(
-                            !draft.stops.is_empty() && !draft.directory.is_empty(),
+                            valid.is_ok(),
                             egui::Button::new(t("Apply XML & reference", "套用 XML 及路線引用")),
                         )
+                        .on_disabled_hover_text(valid.err().unwrap_or_default())
                         .clicked()
                     {
                         let name = next_xml_name(&r.history.doc, &r.history.companions);
@@ -1355,6 +1503,10 @@ impl EditorApp {
                         } else {
                             Patch::Insert(None, format!("Route.TfoXML {name}"))
                         });
+                    }
+                    if let Err(reason) = valid {
+                        let (en, zh) = reason.split_once(" / ").unwrap_or((reason, reason));
+                        ui.colored_label(Color32::GOLD, t(en, zh));
                     }
                     if let Some(n) = tab.editing {
                         if ui
@@ -1474,6 +1626,42 @@ fn clock(ui: &mut egui::Ui, c: &mut Clock) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn tfo_crossing_starts_late_and_outlives_player_window() {
+        let table = Table {
+            player: vec![(Clock(0), TrackPos(0.)), (Clock(100), TrackPos(500.))],
+            ..Default::default()
+        };
+        let mut s = Service::default();
+        s.stops = vec![
+            Waypoint {
+                dwell: Clock(5),
+                ..Default::default()
+            },
+            Waypoint {
+                pos: TrackPos(1000.),
+                ..Default::default()
+            },
+        ];
+        s.appearance = [TrackPos(100.), TrackPos(120.)];
+        assert_eq!(table.spawn_delay(&s), Some(20.));
+        assert!(table.sample_service(&s, Seconds(19.)).is_none());
+        assert_eq!(
+            table.sample_service(&s, Seconds(22.)).map(|t| t.0),
+            Some(TrackPos(0.))
+        );
+        assert!(table.sample_service(&s, Seconds(35.)).is_some());
+        s.start = Clock(25);
+        assert_eq!(table.spawn_delay(&s), None);
+        s.mode = ServiceMode::RunInterval;
+        s.interval = Seconds(-10.5);
+        s.stops.clear();
+        let mut table = table;
+        table.services.push((None, "ai.xml".into(), s));
+        let trains = table.trains(Seconds(20.5));
+        assert_eq!(trains.len(), 1);
+        assert_eq!(trains[0].pos, TrackPos(50.));
+    }
     #[test]
     fn service_draft_and_copy_preserve_route_references() -> Result<()> {
         let temp = tempfile::tempdir()?;

@@ -15,6 +15,8 @@ pub(super) fn tr<'a>(l: Locale, en: &'a str, zh: &'a str) -> &'a str {
 pub(super) struct Prefs {
     pub ui_scale: f32,
     pub icon_only: bool,
+    pub graphics: graphics::Options,
+    pub distance_m: f64,
     pub dock_preferences: bool,
     pub protect: bool,
     switch_copy: bool,
@@ -36,6 +38,8 @@ impl Default for Prefs {
         Self {
             ui_scale: 1.,
             icon_only: false,
+            graphics: Default::default(),
+            distance_m: DEFAULT_DRAW_DISTANCE_M,
             dock_preferences: false,
             protect: true,
             switch_copy: true,
@@ -53,6 +57,12 @@ impl Default for Prefs {
             snap: false,
         }
     }
+}
+pub(super) fn prefs() -> Prefs {
+    fs::read(config())
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
 }
 fn config() -> PathBuf {
     let home = ["APPDATA", "XDG_CONFIG_HOME", "HOME"]
@@ -72,7 +82,7 @@ pub(super) struct Studio {
     pub cursor: Option<(f64, u32)>,
     pub page: usize,
     filter: String,
-    category: usize,
+    pub(super) category: usize,
     pub(super) shelf: bool,
     pub copy_root: Option<(PathBuf, PathBuf)>,
     pub switch_copy: bool,
@@ -140,21 +150,23 @@ impl EditorApp {
         self.settings = RenderSettings {
             sky: prefs.sky,
             exposure: prefs.exposure,
+            draw_distance_m: prefs
+                .distance_m
+                .clamp(MIN_DRAW_DISTANCE_M, MAX_DRAW_DISTANCE_M),
             ..Default::default()
         };
         self.fly_speed = prefs.fly;
     }
     pub(super) fn restore_prefs(&mut self, ctx: &egui::Context) {
-        let p: Prefs = fs::read(config())
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
+        let p = prefs();
         self.locale = if p.english {
             Locale::En
         } else {
             Locale::ZhHantHk
         };
         self.locale.select(ctx);
+        self.settings.draw_distance_m =
+            p.distance_m.clamp(MIN_DRAW_DISTANCE_M, MAX_DRAW_DISTANCE_M);
         self.settings.exposure = p.exposure;
         self.settings.sky = p.sky;
         self.fly_speed = p.fly;
@@ -195,9 +207,9 @@ impl EditorApp {
                 .id(egui::Id::new("floating-preferences"))
                 .fade_in(false)
                 .open(&mut open)
-                .default_size([644., 380.])
+                .default_size([644., 468.])
                 .min_size([310., 200.])
-                .default_pos(ui.ctx().content_rect().center() - egui::vec2(322., 190.))
+                .default_pos(ui.ctx().content_rect().center() - egui::vec2(322., 234.))
                 .resizable(true)
                 .collapsible(false)
                 .show(ui.ctx(), |ui| self.preference_fields(ui));
@@ -218,6 +230,7 @@ impl EditorApp {
             t("Save & Load", "儲存與載入"),
             t("File Paths", "檔案路徑"),
             t("System & MCP", "系統與 MCP"),
+            t("Graphics", "圖形設定"),
         ];
         let st = &mut self.studio;
         let p = &mut st.prefs;
@@ -287,6 +300,13 @@ impl EditorApp {
                 ui.set_min_width(ui.available_width());
                 ui.spacing_mut().text_edit_width = (ui.available_width() - 104.).max(100.);
                 match st.category {
+                    8 => p.graphics.panel(
+                        ui,
+                        locale,
+                        &mut self.settings.draw_distance_m,
+                        &self.graphics,
+                        &self.wgpu_state,
+                    ),
                     0 => {
                         ui.horizontal(|ui| {
                             ui.label(t("Language", "介面語言"));
@@ -445,6 +465,7 @@ impl EditorApp {
                     .clicked()
                 {
                     p.switch_copy = st.switch_copy;
+                    p.distance_m = self.settings.draw_distance_m;
                     let result = (|| -> Result<()> {
                         let path = config();
                         fs::create_dir_all(path.parent().context("preferences")?)?;
@@ -487,6 +508,7 @@ impl EditorApp {
         self.studio.align.phase = alignment::Step::Off;
         self.studio.select = i == 0;
         self.studio.page = i;
+        self.command_tab = None;
         self.work.gizmo.handles = i == 1;
         self.work.colors = i == 2;
         self.work.palette = i == 5;
@@ -529,6 +551,7 @@ impl EditorApp {
                                 vec![
                                     (0, t("Open route…", "開啟路線…")),
                                     (14, l.tr("Reload")),
+                                    (24, t("Train & route files…", "列車及路線設定檔…")),
                                     (20, t("Convert legacy BVE route…", "轉換舊版 BVE 路線…")),
                                     (1, t("Review and save…", "檢視變更並儲存…")),
                                     (2, t("Import / Convert 3D Object…", "匯入／轉換 3D 物件…")),
@@ -558,6 +581,8 @@ impl EditorApp {
                             (
                                 t("Track & Traffic", "軌道與行車"),
                                 vec![
+                                    (22, t("Track commands…", "軌道指令…")),
+                                    (23, t("Route commands…", "路線指令…")),
                                     (15, t("Track crossover", "道岔換軌")),
                                     (10, t("Alignment", "線形與換軌")),
                                     (11, t("Timetable", "時間表與列車運行圖")),
@@ -597,6 +622,19 @@ impl EditorApp {
                                             0 => self.browser.show(),
                                             20 => self.open_converter(),
                                             21 => self.studio.tutorial.open = true,
+                                            24 => {
+                                                self.studio.settings = false;
+                                                self.companion.open = true;
+                                            }
+                                            22 | 23 => {
+                                                self.studio.settings = false;
+                                                self.companion.open = false;
+                                                if self.route.is_none() {
+                                                    self.browser.show();
+                                                }
+                                                self.studio.converter = None;
+                                                self.command_tab = Some(id == 22);
+                                            }
                                             18 => self.open_terminal(),
                                             19 => self.console.open ^= true,
                                             14 => {

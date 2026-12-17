@@ -103,10 +103,11 @@
 //! never re-run) and explicit positions, normals and UVs. Material attributes
 //! are written back exactly: colour (including alpha), emissive colour, blend
 //! mode, glow half-distance and attenuation, daytime/nighttime texture paths
-//! and the decal colour key. Non-default material commands precede the
+//! and the decal colour key. Secondary UVs, light maps, text attributes, wrap mode,
+//! crossfade and shadow settings are retained. Material commands precede the
 //! geometry except for `SetColor` and `SetEmissiveColor`, which must follow the
-//! faces to take effect under the semantics above. UVs equal to `(0, 0)` are
-//! the default and are omitted. Empty meshes serialise to an empty string.
+//! faces to take effect under the semantics above. Zero primary UVs are omitted
+//! unless a secondary UV pair is present. Empty meshes serialise to an empty string.
 //!
 //! Re-parsing writer output yields sequential `builder_index` values starting
 //! at zero and `material_index == 0` for every emitted builder. `source_path` is set from the path passed to the reader or to
@@ -405,6 +406,10 @@ fn tokenize_line(line: &str, format: MeshSourceFormat) -> Option<(&str, Vec<&str
     if command.is_empty() {
         return None;
     }
+    // Text consumes the raw value, including commas and internal spaces.
+    if command.eq_ignore_ascii_case("Text") || command.eq_ignore_ascii_case("SetText") {
+        return Some((command, vec![rest]));
+    }
     let mut args: Vec<&str> = if rest.is_empty() {
         Vec::new()
     } else {
@@ -441,6 +446,14 @@ enum CommandKind {
     EmissiveColorAll,
     BlendMode,
     LoadTexture,
+    LightMap,
+    WrapMode,
+    Text,
+    TextColor,
+    BackgroundColor,
+    TextPadding,
+    DisableShadowCasting,
+    CrossFading,
     Transparent,
     Coordinates,
     GenerateNormals,
@@ -475,7 +488,15 @@ fn classify_command(command: &str) -> CommandKind {
         "setcolorall" | "colorall" => CommandKind::ColorAll,
         "setemissivecolor" | "emissivecolor" | "emissive" => CommandKind::EmissiveColor,
         "setemissivecolorall" | "emissivecolorall" | "emissiveall" => CommandKind::EmissiveColorAll,
-        "setblendmode" | "blendmode" => CommandKind::BlendMode,
+        "setblendmode" | "blendmode" | "setblendingmode" | "blendingmode" => CommandKind::BlendMode,
+        "loadlightmap" | "lightmap" => CommandKind::LightMap,
+        "setwrapmode" | "wrapmode" => CommandKind::WrapMode,
+        "settext" | "text" => CommandKind::Text,
+        "settextcolor" | "textcolor" => CommandKind::TextColor,
+        "setbackgroundcolor" | "backgroundcolor" => CommandKind::BackgroundColor,
+        "settextpadding" | "textpadding" => CommandKind::TextPadding,
+        "disableshadowcasting" => CommandKind::DisableShadowCasting,
+        "enablecrossfading" | "crossfading" => CommandKind::CrossFading,
         "loadtexture" | "load" => CommandKind::LoadTexture,
         "setdecaltransparentcolor" | "transparent" => CommandKind::Transparent,
         "settexturecoordinates" | "coordinates" => CommandKind::Coordinates,
@@ -939,6 +960,7 @@ impl Parser<'_> {
                 self.builder_mut(context)?.vertices.push(Vertex {
                     position,
                     normal,
+                    light_uv: None,
                     uv: DVec2::ZERO,
                 });
             }
@@ -1160,6 +1182,70 @@ impl Parser<'_> {
                     }
                 }
             }
+            CommandKind::LightMap => {
+                self.builder_mut(context)?.material.csv.light_map = args
+                    .first()
+                    .map(|s| crate::text::trim_reference(s))
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+            }
+            CommandKind::WrapMode => {
+                use crate::mesh::WrapMode;
+                let mode = match args.first().unwrap_or(&"").to_ascii_lowercase().as_str() {
+                    "0" | "clampclamp" => WrapMode::ClampClamp,
+                    "1" | "clamprepeat" => WrapMode::ClampRepeat,
+                    "2" | "repeatclamp" => WrapMode::RepeatClamp,
+                    "3" | "repeatrepeat" => WrapMode::RepeatRepeat,
+                    _ if context.mode == ParseMode::Compatible => return Ok(()),
+                    _ => return Err(context.error("invalid U/V texture wrap mode")),
+                };
+                self.builder_mut(context)?.material.csv.wrap_mode = Some(mode);
+            }
+            CommandKind::Text => {
+                self.builder_mut(context)?.material.csv.text =
+                    args.first().map(|s| (*s).to_owned());
+            }
+            CommandKind::TextColor | CommandKind::BackgroundColor => {
+                let color = [
+                    context.byte_or(args, 0, "red", 0)?,
+                    context.byte_or(args, 1, "green", 0)?,
+                    context.byte_or(args, 2, "blue", 0)?,
+                    if args.len() > 3 {
+                        context.byte_or(args, 3, "alpha", 255)?
+                    } else {
+                        255
+                    },
+                ];
+                let ext = &mut self.builder_mut(context)?.material.csv;
+                if kind == CommandKind::TextColor {
+                    ext.text_color = Some(color);
+                } else {
+                    ext.background_color = Some(color);
+                }
+            }
+            CommandKind::TextPadding => {
+                self.builder_mut(context)?.material.csv.text_padding = Some(DVec2::new(
+                    context.number(args, 0, "padding X")?,
+                    context.number(args, 1, "padding Y")?,
+                ));
+            }
+            CommandKind::DisableShadowCasting | CommandKind::CrossFading => {
+                let value = match args.first().unwrap_or(&"").to_ascii_lowercase().as_str() {
+                    "true" => true,
+                    "false" => false,
+                    s => match s.parse::<i32>() {
+                        Ok(n) => n != 0,
+                        Err(_) if context.mode == ParseMode::Compatible => return Ok(()),
+                        Err(_) => return Err(context.error("expected 0 or 1")),
+                    },
+                };
+                let ext = &mut self.builder_mut(context)?.material.csv;
+                if kind == CommandKind::DisableShadowCasting {
+                    ext.disable_shadow_casting = Some(value);
+                } else {
+                    ext.cross_fading = Some(value);
+                }
+            }
             CommandKind::LoadTexture => {
                 let daytime = args
                     .first()
@@ -1197,37 +1283,39 @@ impl Parser<'_> {
             }
             CommandKind::Coordinates => {
                 require_args(args, 3, context)?;
-                if context.mode == ParseMode::Compatible {
+                let index = if context.mode == ParseMode::Compatible {
                     let Some(index) = args
                         .first()
                         .and_then(|token| parse_lenient_index(token.trim()))
                     else {
                         return Ok(());
                     };
-                    let u = context.number(args, 1, "u coordinate")?;
-                    let v = context.number(args, 2, "v coordinate")?;
-                    let builder = self.builder_mut(context)?;
-                    if let Some(vertex) = builder.vertices.get_mut(index) {
-                        vertex.uv = DVec2::new(u, v);
-                    }
-                    return Ok(());
-                }
-                let index = context.index_at(args, 0, "vertex index")?;
-                let u = context.number(args, 1, "u coordinate")?;
-                let v = context.number(args, 2, "v coordinate")?;
+                    index
+                } else {
+                    context.index_at(args, 0, "vertex index")?
+                };
+                let uv = DVec2::new(
+                    context.number(args, 1, "u coordinate")?,
+                    context.number(args, 2, "v coordinate")?,
+                );
+                let light_uv = if args.len() >= 4 {
+                    Some(DVec2::new(
+                        context.number(args, 3, "light map u")?,
+                        context.number(args, 4, "light map v")?,
+                    ))
+                } else {
+                    None
+                };
                 let builder = self.builder_mut(context)?;
                 let vertex_count = builder.vertices.len();
-                if index >= vertex_count {
-                    return Err(context.error(format!(
-                        "references vertex {index}, but the current mesh builder only has {vertex_count} vertices"
-                    )));
+                if let Some(vertex) = builder.vertices.get_mut(index) {
+                    vertex.uv = uv;
+                    if light_uv.is_some() {
+                        vertex.light_uv = light_uv;
+                    }
+                } else if context.mode == ParseMode::Strict {
+                    return Err(context.error(format!("references vertex {index}, but the current mesh builder only has {vertex_count} vertices")));
                 }
-                let Some(vertex) = builder.vertices.get_mut(index) else {
-                    return Err(context.error(format!(
-                        "references vertex {index}, but the current mesh builder only has {vertex_count} vertices"
-                    )));
-                };
-                vertex.uv = DVec2::new(u, v);
             }
             CommandKind::GenerateNormals => {
                 let builder = self.builder_mut(context)?;
@@ -1474,11 +1562,13 @@ fn append_cylinder(
         builder.vertices.push(Vertex {
             position: upper,
             normal,
+            light_uv: None,
             uv: DVec2::ZERO,
         });
         builder.vertices.push(Vertex {
             position: lower,
             normal,
+            light_uv: None,
             uv: DVec2::ZERO,
         });
         angle += step;
@@ -1626,6 +1716,47 @@ fn write_submesh(writer: &mut MeshWriter, submesh: &SubMesh) {
         writer.push_command("LoadTexture", "Load", &arguments);
     }
 
+    let ext = &material.csv;
+    if let Some(path) = &ext.light_map {
+        writer.push_command("LoadLightMap", "LightMap", std::slice::from_ref(path));
+    }
+    if let Some(wrap) = ext.wrap_mode {
+        writer.push_command("SetWrapMode", "WrapMode", &[format!("{wrap:?}")]);
+    }
+    if let Some(text) = &ext.text {
+        writer.push_command("SetText", "Text", std::slice::from_ref(text));
+    }
+    for (csv, b3d, color) in [
+        ("SetTextColor", "TextColor", ext.text_color),
+        (
+            "SetBackgroundColor",
+            "BackgroundColor",
+            ext.background_color,
+        ),
+    ] {
+        if let Some(c) = color {
+            writer.push_command(csv, b3d, &c.map(|v| v.to_string()));
+        }
+    }
+    if let Some(pad) = ext.text_padding {
+        writer.push_command(
+            "SetTextPadding",
+            "TextPadding",
+            &[format_f64(pad.x), format_f64(pad.y)],
+        );
+    }
+    for (csv, b3d, flag) in [
+        ("EnableCrossFading", "CrossFading", ext.cross_fading),
+        (
+            "DisableShadowCasting",
+            "DisableShadowCasting",
+            ext.disable_shadow_casting,
+        ),
+    ] {
+        if let Some(value) = flag {
+            writer.push_command(csv, b3d, &[u8::from(value).to_string()]);
+        }
+    }
     let default_blend = material.blend_mode == BlendMode::Normal
         && material.glow_half_distance == 0
         && material.glow_attenuation == GlowAttenuationMode::DivideExponent4;
@@ -1670,12 +1801,15 @@ fn write_submesh(writer: &mut MeshWriter, submesh: &SubMesh) {
     }
 
     for (index, vertex) in submesh.vertices.iter().enumerate() {
-        if vertex.uv != DVec2::ZERO {
-            let arguments = vec![
+        if vertex.uv != DVec2::ZERO || vertex.light_uv.is_some() {
+            let mut arguments = vec![
                 index.to_string(),
                 format_f64(vertex.uv.x),
                 format_f64(vertex.uv.y),
             ];
+            if let Some(light) = vertex.light_uv {
+                arguments.extend([format_f64(light.x), format_f64(light.y)]);
+            }
             writer.push_command("SetTextureCoordinates", "Coordinates", &arguments);
         }
     }

@@ -23,7 +23,7 @@
 | 記憶體及儲存 | 請為路線、貼圖、備份及轉換副本預留空間。用量視路線而定，尚未量度最低記憶體及顯示記憶體需求。 |
 | 內容 | 須自備路線、物件、音效及列車。繁體中文介面需要中文字型。只有自行編譯才需要 Rust。 |
 
-**[下載 v5.0.0](https://github.com/EFour4/openbve-route-studio/releases/tag/v5.0.0)** · [里程碑 5 網格及動畫編輯](#里程碑-5--編輯物件來源檔) · [主分支的 45 個 MCP 工具及六項資源](#工具及資源)
+**[下載 v5.0.0](https://github.com/EFour4/openbve-route-studio/releases/tag/v5.0.0)** · [里程碑 5 網格及動畫編輯](#里程碑-5--編輯物件來源檔) · [主分支的 48 個 MCP 工具及六項資源](#工具及資源)
 
 | 平台 | 選擇版本及啟動方式 |
 | --- | --- |
@@ -39,7 +39,7 @@
 
 ### 使用教學
 
-按 **F1** 或選擇「**說明 → 使用教學**」。在啟動時的路線選擇視窗按「使用教學」，即可由第一課開始。每課有三個步驟，可從底部清單選擇 17 課中的任何一課，或按「目前工具」跳到相關教學。拖曳面板上緣可調整高度。按 **F1** 收起教學，再次開啟時會回到本次使用期間上次閱讀的一課。
+按 **F1** 或選擇「**說明 → 使用教學**」。在啟動時的路線選擇視窗按「使用教學」，即可由第一課開始。每課有三個步驟，可從底部清單選擇 20 課中的任何一課，或按「目前工具」跳到相關教學。拖曳面板上緣可調整高度。按 **F1** 收起教學，再次開啟時會回到本次使用期間上次閱讀的一課。
 
 初次練習可先開啟路線，選擇「移動物件及復原」。點選一個自由物件，按 **F** 聚焦，再按 **W** 並拖曳座標軸。按 **Ctrl+Z** 復原位置。練習會實際修改目前的文件。如要保留修改，請用「另存副本…」。
 
@@ -55,13 +55,45 @@
 
 ![物件預覽與偏好設定](docs/workspace-docks.png)
 
+### 編輯 openBVE 1.14.1.4 路線
+
+以下功能已加入 **main 分支**，v5.0.0 下載版尚未包含。詳見[指令清單及預覽限制](docs/openbve-compatibility.md)。
+
+- **軌道與行車 → 軌道指令** 支援 77 個有效指令名稱（包括別名）。可試選 `Fog`，輸入範圍及顏色，預覽及套用後沿軌道移動檢查霧效。按 **Ctrl+Z** 復原。
+- **軌道與行車 → 路線指令** 可編輯 70 項設定及宣告，包括單位、起始方向、列車設定、結構物件及循環。舊版 RW 請先轉換成 CSV 副本。
+- **檔案 → 列車及路線設定檔** 支援 XML、CFG、DAT、AI、animated、CSV 及 B3D。可選取欄位或直接編輯原文，套用後另存副本，再另行修改引用路徑。
+- 時間表新增 TFO 班距、顯示範圍及通過速度設定。按 **Tab** 可編輯動畫縮放、阻尼、音效，以及 CSV／B3D 的光照、第二組 UV 和標牌。請於 openBVE 測試副本的實際效果。
+
+### 圖形設定
+
+在「**編輯 → 偏好設定 → 圖形設定**」查看目前的顯示卡及圖形 API。預設為「自動」。Windows 可選 DirectX 12 或 Vulkan，Linux 可選 Vulkan，macOS 使用 Metal。切換後請儲存設定並重新啟動。「場景細節」提供 1.5、3 及 6 公里三種繪製距離，可在「疊加層」微調。
+
+![Windows 支援 DLSS 版本的圖形設定](docs/graphics-zh.png)
+
+預設使用原生解像度。選用 [AMD FSR 1.0](https://github.com/GPUOpen-Effects/FidelityFX-FSR) 或 **NVIDIA DLSS 超解像度** 後，可選「高畫質」、「平衡」或「高效能」。FSR 使用空間放大及銳化。DLSS 由驅動程式選擇模型，只採用鏡頭移動向量，移動物件或會出現拖影。網格編輯及 PNG 匯出維持原生解像度。
+
+「**畫格生成**」是工作室的實驗功能。鏡頭小幅移動時，每隔一幀會利用深度資料重投影，邊緣或有拖影。播放、載入物件或使用 DLSS 時會停用。現時未提供 FSR 3 或 NVIDIA 多畫格生成。
+
+<details>
+<summary>於 x86-64 Windows 或 Linux 編譯支援 DLSS 的版本</summary>
+
+需要相容的 RTX 顯示卡及 Vulkan。安裝 [NVIDIA SDK 310.5.3](https://github.com/NVIDIA/DLSS/tree/v310.5.3)、Vulkan SDK 及 libclang，設定 `DLSS_SDK` 與 `VULKAN_SDK` 至各自的根目錄。請參閱[編譯及發佈說明](https://docs.rs/crate/dlss_wgpu/4.0.0)及 NVIDIA 授權條款。
+
+```sh
+cargo build --locked --release -p bve-editor --features dlss
+```
+
+將 SDK 內的 `lib/Windows_x86_64/rel/nvngx_dlss.dll` 或 `lib/Linux_x86_64/rel/libnvidia-ngx-dlss.so.310.5.3` 放在執行檔旁。程式庫沒有附帶 NVIDIA 二進制檔案。這次只在 Windows 實測。
+
+</details>
+
 ### 轉換舊版 BVE 路線
 
 1. 開啟使用 `[Object]` 及 `[Railway]` 或 `[Track]` 的 `.rw` 路線，再選「檔案 → 轉換舊版 BVE 路線…」。亦可直接透過這項指令選取檔案。
 2. 核對磁碟原檔的預覽、車站數目、缺少的物件檔及警告。未儲存的修改不會包括在內。
 3. 按「另存新 CSV…」，選擇受保護的 UserData 以外可寫入的 `Railway/Route` 資料夾。請在 `Route` 同層保留對應的 `Object` 及 `Sound` 資料夾。轉換器只建立 UTF-8 路線副本，不會複製物件或音效或覆寫檔案。完成後重新開啟 CSV 核對場景。
 
-MCP `convert_legacy_route` 使用 `path` 預覽，另加 `output_path` 才會建立新 CSV。這項功能適用於舊版 RW，不支援 BVE5 情境。原檔開首的路線簡介會轉成 CSV 註解，模擬器的路線選單不會顯示這段簡介。九廣東鐵 v2.5 測試載入 33.15 公里及 12 個車站。`Tr`、`Marker` 及 `Pattern` 保留原有指令，未有模擬。[openBVE 編輯功能差距](docs/openbve-compatibility.md) 列出全部 46 個未有專用編輯工具的 Track 指令名稱，以及只支援部分欄位的指令、列車檔案、駕駛室、音效及模型的編輯限制。
+MCP `convert_legacy_route` 使用 `path` 預覽，另加 `output_path` 才會建立新 CSV。這項功能適用於舊版 RW，不支援 BVE5 情境。原檔開首的路線簡介會轉成 CSV 註解，模擬器的路線選單不會顯示這段簡介。九廣東鐵 v2.5 測試載入 33.15 公里及 12 個車站。`Tr`、`Marker` 及 `Pattern` 保留原有指令，未有模擬。[openBVE 編輯功能差距](docs/openbve-compatibility.md) 列出可編輯的指令及預覽限制。
 
 ![九廣東鐵與 RW 轉換預覽](docs/legacy-route.png)
 
@@ -293,7 +325,7 @@ tool_timeout_sec = 240
 
 ### 工具及資源
 
-目前工作區提供 **45 個工具及六項資源**。資源 URI 包括 `bve://logs/latest`、`bve://route/summary`、`bve://route/warnings`、`bve://route/stations`、`bve://editor/selection` 和 `bve://asset/reload`。
+目前工作區提供 **48 個工具及六項資源**。資源 URI 包括 `bve://logs/latest`、`bve://route/summary`、`bve://route/warnings`、`bve://route/stations`、`bve://editor/selection` 和 `bve://asset/reload`。
 
 要接收物件變更通知，請連接圖形介面橋接，以 `{"uri":"bve://asset/reload"}` 為參數發送 `resources/subscribe`。收到 `notifications/resources/updated` 後，以相同 URI 呼叫 `resources/read`，取得最新修訂編號、儲存路徑和受影響的物件數目。請在圖形介面編輯網格和動畫組件。MCP 用戶端可透過 `inspect_asset_mesh` 檢視內容。
 
@@ -307,7 +339,7 @@ tool_timeout_sec = 240
 | `inspect_block_entities` | 傳入 `start_m` 及 `end_m`，列出該範圍內的場景物件和來源指令，範圍包括兩端。 |
 | `select_entity`、`clear_selection`、`pick_viewport` | 用 `id` 選取場景物件、取消選取，或以 `x`、`y`、`width` 和 `height` 指定視口像素。點選空白處會取消選取。 |
 | `set_camera` | `mode` 支援 `free`、`orbit`、`cab`、`chase`、`focus`（聚焦選取項目）或 `station`（按站名定位）。自由飛行及環繞模式採用原生左手座標系，位置以米計，角度以度計。 |
-| `configure_view`、`configure_workspace` | 調整繪製距離、曝光、疊加層及圖層，或切換工作區、時間表頁籤、主控台、吸附及路線大綱設定。變更只套用至本次工作階段。 |
+| `configure_view`、`configure_workspace` | 調整 `upscaling`（native、fsr、dlss）、`quality`（quality、balanced、performance）、`frame_gen`、繪製距離、曝光、疊加層及圖層，或切換工作區、時間表頁籤、主控台、吸附及路線大綱設定。變更只套用至本次工作階段。 |
 | `set_playback`、`animation_bench`、`preview_signal` | 設定時間、播放狀態、速度或車門，調整所選動畫的輸入值，或在指定 `section` 預覽信號燈號 `aspect`。閉塞區間編號由零起算，燈號設為零可重設預覽。 |
 | `get_timetable`、`edit_timetable` | 查看時間表、停車位置、列車指令及班次。`edits` 陣列內的修改可一次套用和復原。 |
 | `edit_train_service` | 新增、更新或複製 TFO 班次。`remove_reference` 會移除整項 XML 引用，連同該引用下的所有班次。 |
@@ -316,6 +348,8 @@ tool_timeout_sec = 240
 | `list_object_declarations`、`register_object` | 以 `kind` 及 `keyword` 篩選結構宣告，用 `offset` 和 `limit` 分頁，或以現有物件庫的相對路徑 `path` 登記新 FreeObj。 |
 | `preview_object_import` | 查看靜態模型資料。即時橋接另開臨時轉台預覽，亦可要求傳回 CSV 或 B3D 文字。 |
 | `convert_object_pack` | 轉換模型後重新解析以作核對。指定 `output_dir` 即會建立新套件，內含 `model.b3d` 或 `model.csv` 及相關貼圖。 |
+| `list_route_commands`、`edit_route_command` | 列出宣告及欄位，以 `kind` 新增或以 `node_id` 更新及刪除。分別提供 `indices` 及 `arguments`。 |
+| `edit_companion_fields` | 提供 `format` 及 `source` 列出欄位，加入 `index` 及 `value` 取得修改後的文字。工具不會讀寫檔案。 |
 | `list_track_tools`、`edit_track_command` | 列出可用指令和欄位。用 `kind` 和 `track_pos` 插入指令，或用 `node_id` 更新、複製或刪除指令。 |
 | `edit_alignment`、`create_crossover` | 按完整區塊調整線形，或建立連往 `target_rail` 的渡線。 |
 | `edit_spline_run` | 預覽或套用整段 FreeObj、Wall、Dike、Pole 或 Rail。放樣模式會傳回各段的局部網格預覽。 |
@@ -442,7 +476,7 @@ Windows 可能會阻止 Cargo 取代正在執行的檔案，重新編譯前請�
 
 ## 驗證
 
-**主分支 · 2026 年 12 月 17 日**。Windows 工作區測試通過 506 項，預設略過七項。另透過標準輸入輸出及圖形介面橋接各發出 176 個 MCP 請求，涵蓋全部 45 個工具及六項資源。使用 RTX 5070 Ti 載入九廣東鐵 v2.5 的全部 181 個物件檔，沒有 wgpu 驗證錯誤。工作室在 9.7 及 32.6 公里處分別比較 RW 原檔與匯出 CSV，兩者軌道位置、方向及 1280 × 720 PNG 截圖均完全相同。發佈路線前請另在 openBVE 實測。
+**主分支 · 2026 年 12 月 17 日**。Windows 工作區測試通過 532 項，預設略過八項。另透過標準輸入輸出及圖形介面橋接分別發出 228 及 227 個 MCP 請求，涵蓋全部 48 個工具及六項資源。使用 RTX 5070 Ti 載入九廣東鐵 v2.5 的全部 181 個物件檔，沒有 wgpu 驗證錯誤。工作室在 9.7 及 32.6 公里處分別比較 RW 原檔與匯出 CSV，兩者軌道位置、方向及 1280 × 720 PNG 截圖均完全相同。發佈路線前請另在 openBVE 實測。
 
 **里程碑 5** 在 Windows 使用 RTX 5070 Ti 及 Vulkan 驗證。工作區有 498 項測試通過，預設略過五項測試或範例。另行執行的 MCP 測試透過標準輸入輸出及圖形介面橋接分別發出 160 個請求，涵蓋全部 44 個工具及六項資源。外置 Studio 指令及兩張沙田站截圖測試亦已通過。
 

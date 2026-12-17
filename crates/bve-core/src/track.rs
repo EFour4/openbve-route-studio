@@ -152,24 +152,30 @@ impl TrackSpline {
     /// so no step crosses a curvature jump. At equal event positions, the last
     /// authored event wins in both modes.
     pub fn integrate(alignment: &TrackAlignment, options: IntegrationOptions) -> Result<Self> {
-        Self::integrate_route(alignment, options, &[])
+        Self::integrate_route(alignment, options, &[], AngleRadians(0.))
     }
 
     pub(crate) fn integrate_route(
         alignment: &TrackAlignment,
         options: IntegrationOptions,
         turns: &[(TrackPos, AngleRadians)],
+        initial_yaw: AngleRadians,
     ) -> Result<Self> {
         validate_options(alignment, options)?;
         match options.mode {
-            IntegrationMode::OpenBveBlock => Self::integrate_block(alignment, options, turns),
-            IntegrationMode::SmoothPchip => Self::integrate_smooth_pchip(alignment, options),
+            IntegrationMode::OpenBveBlock => {
+                Self::integrate_block(alignment, options, turns, initial_yaw)
+            }
+            IntegrationMode::SmoothPchip => {
+                Self::integrate_smooth_pchip(alignment, options, initial_yaw)
+            }
         }
     }
 
     fn integrate_smooth_pchip(
         alignment: &TrackAlignment,
         options: IntegrationOptions,
+        initial_yaw: AngleRadians,
     ) -> Result<Self> {
         // Curves: sort by position and let the last authored event at a
         // duplicate position win. A synthetic zero event anchors non-negative
@@ -280,9 +286,8 @@ impl TrackSpline {
 
         let mut s = start;
         let mut world = DVec3::ZERO;
-        let mut yaw = 0.0;
-        let mut sin_yaw = 0.0;
-        let mut cos_yaw = 1.0;
+        let mut yaw = initial_yaw.0;
+        let (mut sin_yaw, mut cos_yaw) = yaw.sin_cos();
         samples.push(SplineSample {
             track_pos: TrackPos(s),
             world_position: world,
@@ -391,6 +396,7 @@ impl TrackSpline {
         alignment: &TrackAlignment,
         options: IntegrationOptions,
         turns: &[(TrackPos, AngleRadians)],
+        initial_yaw: AngleRadians,
     ) -> Result<Self> {
         validate_block_events(alignment)?;
 
@@ -408,7 +414,7 @@ impl TrackSpline {
         normalize_pairs(&mut height_pairs);
         let height = LinearProfile::from_pairs(&height_pairs)?;
 
-        let grid = BlockGrid::build(alignment, start, end, block_length, turns)?;
+        let grid = BlockGrid::build(alignment, start, end, block_length, turns, initial_yaw)?;
 
         // Sample breakpoints: block boundaries (so no step crosses a block
         // transition) plus `Track.Height` knots (which are piecewise linear).
@@ -905,6 +911,7 @@ impl BlockGrid {
         end: f64,
         block_length: f64,
         turns: &[(TrackPos, AngleRadians)],
+        initial_yaw: AngleRadians,
     ) -> Result<Self> {
         let end_ratio = (end / block_length).floor();
         if !end_ratio.is_finite() || end_ratio < 0.0 || end_ratio > 2_000_000.0 {
@@ -987,9 +994,8 @@ impl BlockGrid {
         // on the official arc endpoints.
         let mut blocks = Vec::with_capacity(block_count);
         let mut position = DVec3::ZERO;
-        let mut sin_yaw = 0.0_f64;
-        let mut cos_yaw = 1.0_f64;
-        let mut yaw = 0.0_f64;
+        let mut yaw = initial_yaw.0;
+        let (mut sin_yaw, mut cos_yaw) = yaw.sin_cos();
         for (index, state) in states.iter().enumerate() {
             if state.turn != 0.0 {
                 yaw += state.turn;
@@ -1032,11 +1038,15 @@ impl BlockGrid {
         // Ranges starting mid-block anchor local world/yaw at the range start,
         // just like the Milestone 1 integrator, while keeping the official
         // block state/cant at that position.
-        let anchor = grid.raw_at(start);
-        grid.anchor_position = anchor.position;
-        grid.anchor_sin_yaw = anchor.sin_yaw;
-        grid.anchor_cos_yaw = anchor.cos_yaw;
-        grid.anchor_yaw = anchor.yaw;
+        // Keep the authored heading (and a first-block Track.Turn) when
+        // integrating the whole route. Anchoring yaw at zero would cancel it.
+        if start > 0.0 {
+            let anchor = grid.raw_at(start);
+            grid.anchor_position = anchor.position;
+            grid.anchor_sin_yaw = anchor.sin_yaw;
+            grid.anchor_cos_yaw = anchor.cos_yaw;
+            grid.anchor_yaw = anchor.yaw;
+        }
         Ok(grid)
     }
 

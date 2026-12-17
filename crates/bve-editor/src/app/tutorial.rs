@@ -21,6 +21,9 @@ pub(super) enum Topic {
     Legacy,
     Settings,
     Console,
+    Commands,
+    Companion,
+    Graphics,
 }
 use Topic::*;
 
@@ -33,11 +36,26 @@ struct Lesson {
 impl Topic {
     const ALL: &[Self] = &[
         Start, Camera, Move, Save, Place, Import, Alignment, Crossover, Spline, Signals, Traffic,
-        Announce, Mesh, Animation, Legacy, Settings, Console,
+        Announce, Mesh, Animation, Legacy, Settings, Console, Commands, Companion, Graphics,
     ];
 
     fn lesson(self) -> Lesson {
         let (title, steps) = match self {
+            Commands => (("Edit openBVE commands", "編輯 openBVE 指令"), [
+                ("Open Track & Traffic → Track commands. Choose Fog and enter its start and end distances.", "開啟「軌道與行車 → 軌道指令」，選擇 Fog，輸入起點和終點距離。"),
+                ("Set the mileage, preview changes and add the command. Ctrl+Z undoes it.", "設定里程，預覽變更後新增指令。按 Ctrl+Z 復原。"),
+                ("Switch to Route commands for declarations. Test simulator effects in openBVE.", "切換至「路線指令」編輯宣告。請在 openBVE 檢查模擬效果。"),
+            ]),
+            Companion => (("Edit a companion file", "編輯列車及路線設定檔"), [
+                ("Use File → Train & route files. Open a station XML or train.dat.", "選擇「檔案 → 列車及路線設定檔」，開啟車站 XML 或 train.dat。"),
+                ("Find a field, change its value and apply. Use Edit source to add entries.", "搜尋欄位，改值後套用。要新增項目，請用「編輯原文」。"),
+                ("Save a new copy outside UserData. Route saves do not include this draft.", "另存新副本到 UserData 以外的資料夾。儲存路線時不會一併儲存此草稿。"),
+            ]),
+            Graphics => (("Tune the 3D view", "調整 3D 畫面"), [
+                ("Open Edit → Preferences → Graphics. Save and restart to switch graphics API.", "選擇「編輯 → 偏好設定 → 圖形設定」。切換圖形 API 後請儲存設定並重新啟動。"),
+                ("Choose FSR or supported DLSS and try Balanced. Compare fine rails with Native.", "選擇 FSR 或支援的 DLSS，試用「平衡」並與原生畫面比較路軌細節。"),
+                ("Test Frame Gen during gentle camera moves. Disable it if edges smear.", "慢慢移動鏡頭測試畫格生成。如邊緣有拖影，請停用此功能。"),
+            ]),
             Start => (("Open your first route", "開啟第一條路線"), [
                 ("Choose File → Open route, or drop a .csv or .rw route into the viewport.", "選擇「檔案 → 開啟路線」，或將 .csv 或 .rw 路線檔拖進視口。"),
                 ("Pick a file in Railway/Route. Keep the Object and Sound folders alongside Route so Studio can find the scenery and audio.", "在 Railway/Route 選取路線檔。讓 Object 和 Sound 資料夾與 Route 並列，方便載入物件和音效。"),
@@ -242,10 +260,16 @@ impl Tutorial {
 impl EditorApp {
     pub(super) fn tutorial_panel(&mut self, ui: &mut egui::Ui) {
         let s = &mut self.studio;
-        let current = if s.settings {
+        let current = if s.settings && s.category == 8 {
+            Graphics
+        } else if s.settings {
             Settings
+        } else if self.companion.open {
+            Companion
         } else if s.converter.is_some() {
             Legacy
+        } else if self.command_tab.is_some() {
+            Commands
         } else if self.console.open {
             Console
         } else if s.objects.import {

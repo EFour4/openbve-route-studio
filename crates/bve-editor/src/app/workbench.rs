@@ -94,6 +94,8 @@ impl EditorApp {
         });
     }
     pub(super) fn present(&mut self, scene: RouteScene, node: Option<CstNodeId>) {
+        self.graphics.reset();
+        self.route_fields.loaded = false;
         let Some(r) = &mut self.route else { return };
         let keys = scene
             .asset_keys

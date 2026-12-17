@@ -291,6 +291,7 @@ impl Plan {
                 for value in [
                     &mut m.daytime_texture,
                     &mut m.nighttime_texture,
+                    &mut m.csv.light_map,
                     &mut m.emissive_texture,
                     &mut m.opacity_texture,
                 ]

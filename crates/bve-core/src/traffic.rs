@@ -384,6 +384,8 @@ pub struct Waypoint {
     pub direction: i8,
     /// Outgoing km/h.
     pub speed: SpeedKph,
+    /// Speed when passing a Point, distinct from its outgoing target speed.
+    pub passing_speed: SpeedKph,
     /// Acceleration and braking in km/h/s.
     pub rates: [f64; 2],
     /// Authored door side.
@@ -399,15 +401,45 @@ impl Default for Waypoint {
             dwell: Clock(0),
             direction: 1,
             speed: SpeedKph(60.),
+            passing_speed: SpeedKph(0.),
             rates: [3., 3.],
             doors: "N".into(),
             point: false,
         }
     }
 }
+/// XML train control. RunInterval and PreTrain are equivalent keys.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceMode {
+    /// Definition with a list of Stops or Points.
+    #[default]
+    Scripted,
+    /// AI train following the player's timetable with a signed offset.
+    RunInterval,
+    /// Alternate spelling of RunInterval.
+    PreTrain,
+}
+impl ServiceMode {
+    /// XML name of the controlling element.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Scripted => "Definition",
+            Self::RunInterval => "RunInterval",
+            Self::PreTrain => "PreTrain",
+        }
+    }
+}
+
 /// Authored train definition with original XML retained for patching.
 #[derive(Clone, Debug, Default)]
 pub struct Service {
+    /// Scripted or relative to the player's timetable.
+    pub mode: ServiceMode,
+    /// Delta to the player's timetable in interval mode.
+    pub interval: Seconds,
+    /// Player position window for spawning this service. End <= start disables the upper bound.
+    pub appearance: [TrackPos; 2],
     /// Start time.
     pub start: Clock,
     /// Visibility duration.
@@ -422,15 +454,70 @@ pub struct Service {
     ordinal: usize,
 }
 impl Service {
+    /// Whether the player's location allows this scripted service to appear.
+    pub fn can_appear(&self, player: TrackPos) -> bool {
+        let [start, end] = self.appearance;
+        self.mode != ServiceMode::Scripted || (player >= start && (end <= start || player <= end))
+    }
+
+    /// Check a draft before publishing a new companion. Keep legacy input
+    /// readable even if a scripted service still needs endpoint repairs.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.directory.trim().is_empty() {
+            return Err("Choose a train folder / 請選擇列車資料夾");
+        }
+        if self.mode != ServiceMode::Scripted {
+            if !self.interval.is_finite() || !self.stops.is_empty() {
+                return Err("Interval trains use seconds without waypoints / 班距列車只需設定秒數，請移除行車點");
+            }
+            return Ok(());
+        }
+        if self.stops.len() < 2 || self.stops[0].point || self.stops[self.stops.len() - 1].point {
+            return Err("Add at least two waypoints with Stop at both ends / 至少需要兩個行車點，首尾必須停站");
+        }
+        if !self.appearance.iter().all(|x| x.is_finite())
+            || self.stops.iter().any(|w| {
+                !w.pos.is_finite()
+                    || w.rail.0 > i32::MAX as u32
+                    || [w.speed.0, w.rates[0], w.rates[1]]
+                        .iter()
+                        .any(|v| !v.is_finite() || *v < 0.)
+                    || (w.point && !w.passing_speed.is_finite())
+                    || (!w.point
+                        && (!matches!(w.direction, -1 | 1)
+                            || !(matches!(
+                                w.doors.trim().to_ascii_lowercase().as_str(),
+                                "l" | "left"
+                                    | "r"
+                                    | "right"
+                                    | "n"
+                                    | "none"
+                                    | "neither"
+                                    | "b"
+                                    | "both"
+                            ) || w.doors.trim().parse::<i32>().is_ok())))
+            })
+        {
+            return Err("Check rail, doors (L/R/B/N), direction and speeds / 請檢查軌道、車門 (L/R/B/N)、方向及速度");
+        }
+        Ok(())
+    }
     /// Evaluate the trapezoidal (or short triangular) velocity profile.
     pub fn sample(&self, time: Seconds) -> Option<(TrackPos, RailIndex, bool)> {
         let mut t = time.0 - self.start.0 as f64;
-        if t < 0. || self.leave.0 > 0 && t > self.leave.0 as f64 {
+        if self.mode != ServiceMode::Scripted
+            || t < 0.
+            || self.leave.0 > 0 && t >= self.leave.0 as f64
+        {
             return None;
         }
+        let mut reverse = false;
         for (i, a) in self.stops.iter().enumerate() {
-            let here = |pos| Some((pos, a.rail, a.direction < 0));
-            t -= a.dwell.0 as f64;
+            if !a.point {
+                reverse = a.direction < 0;
+                t -= a.dwell.0 as f64;
+            }
+            let here = |pos| Some((pos, a.rail, reverse));
             if t <= 0. {
                 return here(a.pos);
             }
@@ -441,30 +528,41 @@ impl Service {
             }
             let acc = a.rates[0].max(0.01) / 3.6;
             let brake = b.rates[1].max(0.01) / 3.6;
-            let ia = if a.point || a.rates[0] <= 0. {
-                0.
-            } else {
-                1. / acc
-            };
-            let ib = if b.point || b.rates[1] <= 0. {
-                0.
-            } else {
-                1. / brake
-            };
-            let v = (a.speed.0 / 3.6).min((2. * d / (ia + ib)).sqrt());
-            if v <= 0. {
+            // Accelerate from the current Point's passing speed to the
+            // outgoing target, then brake to the next Point's passing speed.
+            let target = (a.speed.0 / 3.6).max(0.);
+            if target <= 0. {
                 return here(a.pos);
             }
-            let rise = v * ia;
-            let fall = v * ib;
-            let total = d / v + (rise + fall) * 0.5;
+            let pass = |w: &Waypoint| {
+                if w.point {
+                    (w.passing_speed.0 / 3.6).clamp(0., target)
+                } else {
+                    0.
+                }
+            };
+            let (u, end) = (pass(a), pass(b));
+            let ia = if a.rates[0] <= 0. { 0. } else { 1. / acc };
+            let ib = if b.rates[1] <= 0. { 0. } else { 1. / brake };
+            let v = target.min(((2. * d + ia * u * u + ib * end * end) / (ia + ib)).sqrt());
+            // Infeasible short legs get a lower peak and clipped endpoints.
+            let (u, end) = (u.min(v), end.min(v));
+            let rise = (v - u) * ia;
+            let fall = (v - end) * ib;
+            let mut up = (u + v) * rise * 0.5;
+            let down = (end + v) * fall * 0.5;
+            let scale = (d / (up + down)).min(1.);
+            let (rise, fall) = (rise * scale, fall * scale);
+            up *= scale;
+            let total = (d - up - down * scale).max(0.) / v + rise + fall;
             if t < total {
                 let x = if t < rise {
-                    acc * t * t * 0.5
+                    t * (u + (v - u) * t / (2. * rise))
                 } else if t > total - fall {
-                    d - brake * (total - t).powi(2) * 0.5
+                    let remain = total - t;
+                    d - remain * (end + (v - end) * remain / (2. * fall))
                 } else {
-                    v * (t - rise * 0.5)
+                    up + v * (t - rise)
                 };
                 return here(TrackPos(a.pos.0 + (b.pos.0 - a.pos.0).signum() * x));
             }
@@ -493,19 +591,26 @@ fn tags(values: &[(&str, String)]) -> String {
         .collect()
 }
 fn stop_fields(w: &Waypoint) -> Vec<(&'static str, String)> {
-    vec![
+    let mut fields = vec![
         ("Decelerate", w.rates[1].to_string()),
         (
             if w.point { "Position" } else { "StopPosition" },
             w.pos.0.to_string(),
         ),
-        ("Doors", w.doors.clone()),
-        ("StopTime", w.dwell.csv()),
         ("Accelerate", w.rates[0].to_string()),
         ("TargetSpeed", w.speed.0.to_string()),
-        ("Direction", w.direction.to_string()),
         ("Rail", w.rail.0.to_string()),
-    ]
+    ];
+    if w.point {
+        fields.push(("PassingSpeed", w.passing_speed.0.to_string()));
+    } else {
+        fields.extend([
+            ("Doors", w.doors.clone()),
+            ("StopTime", w.dwell.csv()),
+            ("Direction", w.direction.to_string()),
+        ]);
+    }
+    fields
 }
 fn stop_xml(w: &Waypoint) -> String {
     let k = if w.point { "Point" } else { "Stop" };
@@ -538,13 +643,11 @@ fn update(
         if old == v {
             continue;
         }
-        let target = child(node, k).or_else(|| {
-            if *k == "StopPosition" {
-                child(node, "Position")
-            } else {
-                None
-            }
-        });
+        let target = if matches!(*k, "Position" | "StopPosition") {
+            child(node, "StopPosition").or_else(|| child(node, "Position"))
+        } else {
+            child(node, k)
+        };
         if let Some(target) = target {
             let name = target.tag_name().name();
             if let Some(t) = target.children().find(|n| n.is_text()) {
@@ -586,7 +689,29 @@ impl Service {
         let train = child(node, "Train")
             .or_else(|| child(def, "Train"))
             .unwrap_or(node);
+        // A Definition takes precedence over an interval in openBVE.
+        let mode = if child(node, "Definition").is_some() {
+            ServiceMode::Scripted
+        } else if child(node, "RunInterval").is_some() {
+            ServiceMode::RunInterval
+        } else if child(node, "PreTrain").is_some() {
+            ServiceMode::PreTrain
+        } else {
+            ServiceMode::Scripted
+        };
+        let number = |n, key| {
+            field(n, key)
+                .and_then(|s| s.parse::<f64>().ok())
+                .filter(|x| x.is_finite())
+                .unwrap_or(0.)
+        };
         let mut s = Self {
+            mode,
+            interval: Seconds(number(node, mode.key())),
+            appearance: [
+                TrackPos(number(def, "AppearanceStartPosition")),
+                TrackPos(number(def, "AppearanceEndPosition")),
+            ],
             start: field(def, "AppearanceTime")
                 .and_then(Clock::parse)
                 .unwrap_or_default(),
@@ -600,8 +725,13 @@ impl Service {
             ordinal,
             ..Default::default()
         };
+        if mode != ServiceMode::Scripted {
+            return s;
+        }
         for n in node
-            .descendants()
+            .children()
+            .filter(|n| n.has_tag_name("Stops") || n.has_tag_name("Points"))
+            .flat_map(|n| n.children())
             .filter(|n| n.has_tag_name("Stop") || n.has_tag_name("Point"))
         {
             let num = |k, default| {
@@ -616,7 +746,14 @@ impl Service {
                 dwell: field(n, "StopTime")
                     .and_then(Clock::parse)
                     .unwrap_or_default(),
-                direction: if num("Direction", 1.) < 0. { -1 } else { 1 },
+                direction: if field(n, "Direction").is_some_and(|v| v.eq_ignore_ascii_case("R"))
+                    || num("Direction", 1.) < 0.
+                {
+                    -1
+                } else {
+                    1
+                },
+                passing_speed: SpeedKph(num("PassingSpeed", 0.)),
                 speed: SpeedKph(num("TargetSpeed", 0.)),
                 rates: [num("Accelerate", 0.), num("Decelerate", 0.)],
                 doors: field(n, "Doors").unwrap_or("N").into(),
@@ -625,8 +762,10 @@ impl Service {
         }
         s
     }
-    fn definition(&self) -> [(&'static str, String); 2] {
+    fn definition(&self) -> [(&'static str, String); 4] {
         [
+            ("AppearanceStartPosition", self.appearance[0].0.to_string()),
+            ("AppearanceEndPosition", self.appearance[1].0.to_string()),
             ("AppearanceTime", self.start.csv()),
             ("LeaveTime", self.leave.csv()),
         ]
@@ -637,6 +776,12 @@ impl Service {
             ("Reversed", self.reversed.to_string()),
         ]
     }
+    /// A detached copy may use a different XML schema without destroying
+    /// unrecognised fields in the original service.
+    pub fn detached(&self) -> bool {
+        self.source.is_empty()
+    }
+
     /// Make this a new standalone service without duplicating its XML siblings.
     pub fn detach(&mut self) {
         self.source.clear();
@@ -658,10 +803,25 @@ impl Service {
             let old = Self::from_node(xml, self.ordinal, root);
             let def = child(root, "Definition");
             let train = child(root, "Train").or_else(|| def.and_then(|d| child(d, "Train")));
-            let stops = child(root, "Stops");
+            let groups: Vec<_> = root
+                .children()
+                .filter(|n| n.has_tag_name("Stops") || n.has_tag_name("Points"))
+                .collect();
+            if self.mode != ServiceMode::Scripted && self.mode == old.mode {
+                update(
+                    xml,
+                    root,
+                    &[(old.mode.key(), old.interval.to_string())],
+                    &[(self.mode.key(), self.interval.to_string())],
+                    &mut edits,
+                );
+            }
             if let Some(i) = xml[root.range()].rfind("</") {
                 let p = root.range().start + i;
-                if def.is_none() && old.definition() != self.definition() {
+                if def.is_none()
+                    && self.mode == ServiceMode::Scripted
+                    && (old.definition() != self.definition() || old.stops != self.stops)
+                {
                     edits.push((
                         p..p,
                         format!("<Definition>{}</Definition>", tags(&self.definition())),
@@ -670,7 +830,7 @@ impl Service {
                 if train.is_none() && old.train() != self.train() {
                     edits.push((p..p, format!("<Train>{}</Train>", tags(&self.train()))));
                 }
-                if stops.is_none() && old.stops != self.stops {
+                if groups.is_empty() && old.stops != self.stops {
                     edits.push((
                         p..p,
                         format!(
@@ -680,18 +840,24 @@ impl Service {
                     ));
                 }
             }
-            for n in [def, train, stops].into_iter().flatten() {
+            let mut cursor = 0usize;
+            for n in [def, train]
+                .into_iter()
+                .flatten()
+                .chain(groups.iter().copied())
+            {
                 match n.tag_name().name() {
                     "Definition" => {
                         update(xml, n, &old.definition(), &self.definition(), &mut edits)
                     }
                     "Train" => update(xml, n, &old.train(), &self.train(), &mut edits),
-                    "Stops" => {
-                        for (i, node) in n
+                    "Stops" | "Points" => {
+                        for node in n
                             .children()
                             .filter(|x| x.has_tag_name("Stop") || x.has_tag_name("Point"))
-                            .enumerate()
                         {
+                            let i = cursor;
+                            cursor += 1;
                             match (old.stops.get(i), self.stops.get(i)) {
                                 (Some(a), Some(b)) if a.point == b.point => {
                                     update(xml, node, &stop_fields(a), &stop_fields(b), &mut edits)
@@ -700,7 +866,7 @@ impl Service {
                                 _ => edits.push((node.range(), String::new())),
                             }
                         }
-                        if self.stops.len() > old.stops.len() {
+                        if groups.last() == Some(&n) && self.stops.len() > old.stops.len() {
                             let tail = self
                                 .stops
                                 .iter()
@@ -711,7 +877,8 @@ impl Service {
                                 let p = n.range().start + i;
                                 edits.push((p..p, tail))
                             } else {
-                                edits.push((n.range(), format!("<Stops>{tail}</Stops>")))
+                                let key = n.tag_name().name();
+                                edits.push((n.range(), format!("<{key}>{tail}</{key}>")))
                             }
                         }
                     }
@@ -725,6 +892,9 @@ impl Service {
             }
             return out;
         }
+        if self.mode != ServiceMode::Scripted {
+            return format!("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<openBVE><TrackFollowingObject>{}<Train>{}</Train></TrackFollowingObject></openBVE>\n",tags(&[(self.mode.key(),self.interval.to_string())]),tags(&self.train()));
+        }
         format!("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<openBVE><TrackFollowingObject><Definition>{}</Definition><Train>{}</Train><Stops>{}</Stops></TrackFollowingObject></openBVE>\n",tags(&self.definition()),tags(&self.train()),self.stops.iter().map(stop_xml).collect::<String>())
     }
 }
@@ -732,6 +902,31 @@ impl Service {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn scripted_points_and_intervals_patch_only_selected_values() -> Result<(), String> {
+        let xml = "<openBVE><TrackFollowingObject><PreTrain>+30</PreTrain><Train><Directory>EMU</Directory></Train></TrackFollowingObject><!--retain--><TrackFollowingObject><Definition><AppearanceStartPosition>12</AppearanceStartPosition><AppearanceEndPosition>80</AppearanceEndPosition></Definition><Train><Directory>A</Directory></Train><Stops><Stop><Direction>R</Direction></Stop></Stops><Points><Point><StopPosition>8</StopPosition><PassingSpeed>30</PassingSpeed><TargetSpeed>45</TargetSpeed><!--keep--></Point><Stop/></Points></TrackFollowingObject></openBVE>";
+        let mut services = Service::parse_all(xml)?;
+        let s = &mut services[0];
+        assert_eq!(s.mode, ServiceMode::PreTrain);
+        assert_eq!(s.xml(), xml);
+        s.interval = Seconds(45.5);
+        assert_eq!(s.xml(), xml.replace("+30", "45.5"));
+        let s = &mut services[1];
+        assert_eq!(s.stops[0].direction, -1);
+        assert!(!s.can_appear(TrackPos(81.)));
+        assert!(!s.can_appear(TrackPos(11.)));
+        assert!(s.can_appear(TrackPos(80.)));
+        s.appearance[1] = TrackPos(90.);
+        s.stops[1].pos = TrackPos(9.);
+        s.stops[1].passing_speed = SpeedKph(22.);
+        assert_eq!(
+            s.xml(),
+            xml.replace(">8<", ">9<")
+                .replace(">30<", ">22<")
+                .replace(">80<", ">90<")
+        );
+        Ok(())
+    }
     #[test]
     fn clock_traffic_and_xml() -> Result<(), String> {
         assert_eq!(

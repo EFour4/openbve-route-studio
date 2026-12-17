@@ -45,7 +45,7 @@ def start(folder, bridge=None):
     proc.stdin.write(json.dumps(rpc(None, "notifications/initialized")) + "\n")
     assert send("ping") == {}
     advertised = {t["name"] for t in send("tools/list")["tools"]}
-    assert len(advertised) == 45
+    assert len(advertised) == 48
     used = set()
     print("MCP", version, "tools", len(advertised), flush=True)
 
@@ -167,6 +167,14 @@ with tempfile.TemporaryDirectory() as tmp:
         call("list_route_warnings")
         call("get_recent_logs")
         call("list_track_tools")
+        sample = "<openBVE><Station><Name>A</Name></Station></openBVE>"
+        assert call("edit_companion_fields", format="xml", source=sample)["count"] == 1
+        assert "A &amp; B" in call("edit_companion_fields", format="xml", source=sample, index=0, value="A & B")["source"]
+        call("list_route_commands")
+        check("edit_route_command", action="insert", kind="Route.Comment", arguments=["Studio test"])
+        check("edit_track_command", action="insert", track_pos=10, kind="Fog",
+              fields=dict(start=100, end=400, red=30, green=50, blue=80),
+              verify=lambda _: bool(call("list_track_tools", kind="Fog")["nodes"]))
         assert call("teleport_camera", track_pos=55, rail=5)["rail"] == 5
         assert call("query_track_frame", track_pos=10)["radius"] == 0
         call("teleport_camera", track_pos=55, rail=0)
@@ -195,6 +203,8 @@ with tempfile.TemporaryDirectory() as tmp:
         call("clear_selection")
         for m in ["free", "orbit"]:
             call("set_camera", mode=m, x=1, y=3, z=12, pitch_deg=5, yaw_deg=43)
+        assert call("configure_view", upscaling="fsr", quality="balanced", frame_gen=True)["graphics"]["generate"]
+        assert not call("configure_view", upscaling="native", frame_gen=False)["graphics"]["generate"]
         for m in ["cab", "chase"]:
             call("set_camera", mode=m)
         assert call("set_camera", mode="station", station="SHT")["track_pos"] == 150
@@ -325,6 +335,26 @@ with tempfile.TemporaryDirectory() as tmp:
         )
         assert "new directory" in call("save_route_copy", reject=True, path=str(root))
         assert not call("get_editor_status")["route"]["dirty"]
+        assert tree() == src
+        for mode in ["run_interval", "pre_train"]:
+            check("edit_train_service",
+                  lambda _: call("get_timetable")["services"][0]["service"]["mode"] == mode,
+                  action="insert", service=dict(mode=mode, interval_seconds=60, directory="Demo"))
+        # Keep the Studio workspace intact. The temporary test owns its output.
+        call("edit_route_command", action="insert", kind="Route.Comment",
+             arguments=["Studio test"], dry_run=False)
+        call("edit_track_command", action="insert", track_pos=10, kind="Fog",
+             fields=dict(start=100, end=400, red=30, green=50, blue=80), dry_run=False)
+        dest = root / "verified"
+        call("save_route_copy", path=str(dest))
+        saved = next(dest.rglob(path.name)).read_text(encoding="utf-8-sig")
+        assert "Studio test" in saved and "Fog 100;400;30;50;80" in saved and "; retain" in saved
+        assert tree() == src
+        assert call("undo")["route"]["dirty"]
+        assert not call("undo")["route"]["dirty"]
+        call("open_route", path=str(next(dest.rglob(path.name))))
+        wait_ready()
+        assert call("list_track_tools", kind="Fog")["nodes"]
         assert tree() == src
         assert used == advertised, (advertised - used, used - advertised)
         print(

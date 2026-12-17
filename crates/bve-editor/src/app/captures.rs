@@ -765,3 +765,186 @@ fn capture_legacy_workspace() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+#[ignore = "Set BVE_KCR_RW. With dlss, requires the NGX runtime and RTX Vulkan."]
+fn capture_graphics() -> Result<()> {
+    use bve_core::traffic::Waypoint;
+    use graphics::Upscale;
+    let path = PathBuf::from(std::env::var_os("BVE_KCR_RW").context("KCR RW")?);
+    let original = std::fs::read(&path)?;
+    #[cfg(all(
+        feature = "dlss",
+        target_arch = "x86_64",
+        any(target_os = "windows", target_os = "linux")
+    ))]
+    let (gpu, sdk) = {
+        let egui_wgpu::WgpuSetup::CreateNew(create) =
+            egui_wgpu::WgpuSetup::without_display_handle()
+        else {
+            anyhow::bail!("Expected device setup");
+        };
+        let (g, sdk) = graphics::ngx::setup(&create)?;
+        (
+            headless::GpuContext {
+                instance: g.instance,
+                adapter: g.adapter,
+                device: g.device,
+                queue: g.queue,
+                adapter_summary: String::new(),
+                is_fallback: false,
+            },
+            sdk,
+        )
+    };
+    #[cfg(not(all(
+        feature = "dlss",
+        target_arch = "x86_64",
+        any(target_os = "windows", target_os = "linux")
+    )))]
+    let gpu = headless::create_gpu_context()?;
+    eprintln!("Adapter {:?}", gpu.adapter.get_info());
+    let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let (output, mut app, ctx) = setup_ui(&gpu);
+    #[cfg(all(
+        feature = "dlss",
+        target_arch = "x86_64",
+        any(target_os = "windows", target_os = "linux")
+    ))]
+    {
+        app.graphics.sdk = Some(sdk);
+    }
+    app.load_route(&path, false)?;
+    app.workspace(0);
+    app.studio.shelf = true;
+    app.track_pos = 9700.;
+    let start = Instant::now();
+    while app.streaming {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        app.poll_stream();
+        app.upload_pending();
+        ensure!(start.elapsed().as_secs() < 90);
+    }
+    let route = app.route.as_ref().context("route")?;
+    app.renderer.upload_all(&route.library);
+    let draw = |app: &mut EditorApp| draw_ui(&output, app, &ctx, vec![]);
+    let paint = |app: &mut EditorApp, name: &str| -> Result<()> {
+        for _ in 0..4 {
+            draw(app)?;
+        }
+        capture_named(&output, &format!("../target/{name}"))
+    };
+    // Compare the central route area only. Exclude sidebars and the changing FPS label.
+    let luminance = || -> Result<f64> {
+        let pixels = output.read_target_rgba().map_err(anyhow::Error::msg)?;
+        let mut sum = 0_u64;
+        let mut count = 0_u64;
+        for row in pixels
+            .chunks_exact(SIZE[0] as usize * 4)
+            .skip(200)
+            .take(540)
+        {
+            for pixel in row[500 * 4..1100 * 4].chunks_exact(4) {
+                sum += u64::from(pixel[0]) + 2 * u64::from(pixel[1]) + u64::from(pixel[2]);
+                count += 4;
+            }
+        }
+        Ok(sum as f64 / count as f64)
+    };
+    paint(&mut app, "native14")?;
+    let reference = luminance()?;
+    ensure!(reference > 20., "empty viewport");
+    let check_gamma = || -> Result<()> {
+        let level = luminance()?;
+        ensure!(
+            (level - reference).abs() < 25.,
+            "viewport brightness changed from {reference} to {level}"
+        );
+        Ok(())
+    };
+    let native = app.last_stats.width;
+    app.studio.prefs.graphics.upscale = Upscale::Fsr;
+    app.studio.prefs.graphics.generate = true;
+    paint(&mut app, "fsr14")?;
+    check_gamma()?;
+    ensure!(app.graphics.active() && app.last_stats.width < native);
+    app.track_pos += 0.2;
+    draw(&mut app)?;
+    ensure!(app.graphics.generated(), "camera reprojection");
+    capture_named(&output, "../target/generated14")?;
+    check_gamma()?;
+    draw(&mut app)?;
+    ensure!(!app.graphics.generated());
+    app.track_pos += 20.;
+    draw(&mut app)?;
+    ensure!(!app.graphics.generated());
+    for (l, lang) in [(Locale::ZhHantHk, "zh"), (Locale::En, "en")] {
+        app.locale = l;
+        app.locale.select(&ctx);
+        app.studio.prefs.english = l == Locale::En;
+        app.studio.settings = true;
+        app.studio.category = 8;
+        paint(&mut app, &format!("graphics-{lang}"))?;
+        app.studio.settings = false;
+        for (tab, what) in [(true, "track"), (false, "route")] {
+            app.command_tab = Some(tab);
+            paint(&mut app, &format!("{what}-{lang}"))?;
+        }
+        let sample = tempfile::tempdir()?;
+        let file = sample.path().join("station.xml");
+        std::fs::write(&file,"<openBVE><Station><Name>Sha Tin</Name><ArrivalTime>10:01:00</ArrivalTime><Doors>Left</Doors><RequestStop><Probability>50</Probability></RequestStop></Station></openBVE>")?;
+        app.companion.load_test(file)?;
+        paint(&mut app, &format!("companion-{lang}"))?;
+        app.companion.open = false;
+        app.workspace(3);
+        let t = &mut app.studio.table;
+        t.page = 2;
+        t.draft.directory = "EMU".into();
+        t.draft.stops = vec![
+            Waypoint::default(),
+            Waypoint {
+                point: true,
+                pos: TrackPos(100.),
+                ..Default::default()
+            },
+            Waypoint {
+                pos: TrackPos(200.),
+                ..Default::default()
+            },
+        ];
+        paint(&mut app, &format!("tfo-{lang}"))?;
+        app.workspace(0);
+    }
+    #[cfg(all(
+        feature = "dlss",
+        target_arch = "x86_64",
+        any(target_os = "windows", target_os = "linux")
+    ))]
+    {
+        app.studio.prefs.graphics.upscale = Upscale::Dlss;
+        app.studio.prefs.graphics.generate = false;
+        for _ in 0..12 {
+            app.track_pos += 0.05;
+            draw(&mut app)?;
+        }
+        paint(&mut app, "dlss14")?;
+        check_gamma()?;
+        ensure!(
+            app.graphics.active() && app.last_stats.width < native,
+            "DLSS inactive"
+        );
+    }
+    app.studio.prefs.graphics = Default::default();
+    paint(&mut app, "restore14")?;
+    check_gamma()?;
+    ensure!(
+        !app.graphics.active()
+            && app.last_stats.width == app.renderer.target().context("target")?.width()
+            && app.last_stats.width > native * 9 / 10
+    );
+    ensure!(original == std::fs::read(path)?);
+    if let Some(e) = pollster::block_on(scope.pop()) {
+        anyhow::bail!("GPU validation: {e}");
+    }
+    Ok(())
+}

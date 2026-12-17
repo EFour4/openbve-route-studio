@@ -139,8 +139,8 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "configure_view",
-        description: "Read or change render distance (500–15000 m), exposure (0.5–2.5), overlays and layers for this session.",
-        args: &[("draw_distance_m","number?"),("exposure","number?"),("grid","boolean?"),("rail_overlay","boolean?"),("fullbright","boolean?"),("sky","boolean?"),("gradient_only","boolean?"),("alignment","boolean?"),("smooth_straight","boolean?"),("rails","boolean?"),("free_objects","boolean?"),("scenery","boolean?"),("beacons","boolean?"),("signals_sections","boolean?"),("stations","boolean?"),("compass","boolean?")],
+        description: "Read or change render distance (500–15000 m), exposure (0.5–2.5), overlays and layers, GUI upscaling (native/fsr/dlss), quality (quality/balanced/performance) and frame_gen. PNG capture stays native.",
+        args: &[("draw_distance_m","number?"),("exposure","number?"),("grid","boolean?"),("rail_overlay","boolean?"),("fullbright","boolean?"),("sky","boolean?"),("gradient_only","boolean?"),("alignment","boolean?"),("smooth_straight","boolean?"),("rails","boolean?"),("free_objects","boolean?"),("scenery","boolean?"),("beacons","boolean?"),("signals_sections","boolean?"),("stations","boolean?"),("compass","boolean?"),("upscaling","string?"),("quality","string?"),("frame_gen","boolean?")],
     },
     Tool {
         name: "configure_workspace",
@@ -178,9 +178,24 @@ const TOOLS: &[Tool] = &[
         args: &[],
     },
     Tool {
+        name: "edit_companion_fields",
+        description: "List fields in supplied openBVE source (format xml/cfg/dat/ai/animated/b3d/csv). Supply zero-based index and value to return patched source. No filesystem access.",
+        args: &[("format","string"),("source","string"),("index","integer?"),("value","string?")],
+    },
+    Tool {
+        name: "list_route_commands",
+        description: "List non-Track CSV route commands, index names, argument names and existing nodes. Filter by kind, page via offset and limit.",
+        args: &[("kind","string?"),("offset","integer?"),("limit","integer?")],
+    },
+    Tool {
+        name: "edit_route_command",
+        description: "Non-Track command insert by kind or update/delete by node_id. Supply native indices and complete arguments arrays. Defaults to dry_run=true.",
+        args: &[("action","string"),("kind","string?"),("node_id","integer?"),("indices","array?"),("arguments","array?"),("dry_run","boolean?")],
+    },
+    Tool {
         name: "list_track_tools",
-        description: "Describe supported track command kinds and fields.",
-        args: &[],
+        description: "Describe openBVE 1.14.1.4 Track commands and fields. Pass kind to page existing nodes by offset and limit.",
+        args: &[("kind","string?"),("offset","integer?"),("limit","integer?")],
     },
     Tool {
         name: "edit_track_command",
@@ -209,7 +224,7 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "edit_train_service",
-        description: "Insert, update, duplicate or remove_reference for TFO services. Use zero-based indices and service shape from get_timetable. Removal affects the entire XML reference. Default dry_run=true.",
+        description: "Insert, update, duplicate or remove_reference for TFO services. Use zero-based indices and service shape from get_timetable. Removal affects the entire XML reference. Default dry_run=true. service.mode=scripted (2+ stops, Stop endpoints, appearance_start_m, appearance_end_m and passing_speed_kph on Points), run_interval or pre_train (interval_seconds, no waypoints).",
         args: &[("action","string"),("service_index","integer?"),("service","object?"),("dry_run","boolean?")],
     },
     Tool {

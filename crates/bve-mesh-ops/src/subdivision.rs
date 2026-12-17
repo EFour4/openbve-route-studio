@@ -67,11 +67,12 @@ pub fn subdivide_z(mesh: &mut Mesh, selection: &mut Selection, spacing: Meters) 
                     let t = k as f64 / count as f64;
                     let va = batch.vertices[lo as usize];
                     let vb = batch.vertices[hi as usize];
-                    vertices.push(Vertex::with_attributes(
-                        va.position.lerp(vb.position, t),
-                        va.normal.lerp(vb.normal, t).normalize_or_zero(),
-                        va.uv.lerp(vb.uv, t),
-                    ));
+                    vertices.push(Vertex {
+                        position: va.position.lerp(vb.position, t),
+                        normal: va.normal.lerp(vb.normal, t).normalize_or_zero(),
+                        uv: va.uv.lerp(vb.uv, t),
+                        light_uv: va.light_uv.zip(vb.light_uv).map(|(a, b)| a.lerp(b, t)),
+                    });
                     edges.insert((lo, hi, k), index);
                     Ok(index)
                 };
@@ -158,6 +159,9 @@ mod tests {
     #[test]
     fn adjacent_quads_share_rings_and_keep_provenance() -> Result<()> {
         let mut mesh = wall();
+        for v in &mut mesh.submeshes[0].vertices {
+            v.light_uv = Some(v.uv * 0.5);
+        }
         let old = mesh.submeshes[0].clone();
         let mut sel = Selection::new();
         sel.select_face(0, 0).select_face(0, 1);
@@ -173,6 +177,7 @@ mod tests {
                 let v = &s.vertices[v as usize];
                 assert!((v.uv.x - v.position.z / 5.).abs() < 1e-12);
                 assert_eq!(v.normal, DVec3::X);
+                assert_eq!(v.light_uv, Some(v.uv * 0.5));
             }
         }
         assert_eq!(s.faces[20], old.faces[2]);

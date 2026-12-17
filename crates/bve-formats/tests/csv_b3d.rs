@@ -2075,6 +2075,7 @@ fn manual_mesh() -> Mesh {
         Face::double_sided_triangle([0, 2, 3]),
     ];
     textured.material = Material {
+        csv: Default::default(),
         color: [10, 20, 30, 128],
         emissive_color: [1, 2, 3],
         blend_mode: BlendMode::Additive,
@@ -2450,7 +2451,7 @@ fn empty_comments_bom_unknown_commands_and_crlf() -> TestResult {
     // Unknown commands and section headers are skipped without failing; inline
     // comments and CRLF line endings are understood, and line numbers remain
     // physical-line based.
-    let text = "\u{feff}CreateMeshBuilder ; header comment\r\nAddVertex,0,0,0 ; point\r\nAddVertex,1,0,0\r\nAddVertex,0,1,0\r\nAddFace,0,1,2\r\nMystery,1,2,3\r\n[Texture]\r\nLoadLightMap,ignored.png\r\n";
+    let text = "\u{feff}CreateMeshBuilder ; header comment\r\nAddVertex,0,0,0 ; point\r\nAddVertex,1,0,0\r\nAddVertex,0,1,0\r\nAddFace,0,1,2\r\nMystery,1,2,3\r\n[Texture]\r\nUnrecognizedMap,ignored.png\r\n";
     let mesh = parse_csv(text, path)?;
     let submesh = only_submesh(&mesh);
     assert_eq!(submesh.vertices.len(), 3);
@@ -2745,5 +2746,34 @@ Color 300, 0, 0
     assert_eq!(submesh.provenance.source_format, MeshSourceFormat::B3d);
     assert_mesh_equiv(&mesh, &read_mesh_file(&path)?, 1e-12);
     assert_mesh_equiv(&mesh, &read_b3d_with_encoding(&path, None)?, 1e-12);
+    Ok(())
+}
+
+#[test]
+fn native_lightmap_text_and_flags_survive_both_writers() -> TestResult {
+    let data="CreateMeshBuilder\nAddVertex,0,0,0\nAddVertex,1,0,0\nAddVertex,0,1,0\nAddFace,0,1,2\nLoadTexture,day.png,night.png\nLoadLightMap,lit.png\nSetTextureCoordinates,0,0,0,0.25,0.75\nSetTextureCoordinates,1,1,0,0,0\nSetWrapMode,2\nSetText,沙田, Sha Tin\nSetTextColor,1,2,3,4\nSetBackgroundColor,1,2,3\nSetTextPadding,1,2\nDisableShadowCasting,1\nEnableCrossFading,0\n";
+    let mesh = parse_csv(data, Path::new("sign.csv"))?;
+    let sub = only_submesh(&mesh);
+    assert_eq!(sub.material.csv.light_map.as_deref(), Some("lit.png"));
+    assert_eq!(sub.material.csv.disable_shadow_casting, Some(true));
+    assert_eq!(sub.material.csv.cross_fading, Some(false));
+    assert_eq!(sub.material.csv.text.as_deref(), Some("沙田, Sha Tin"));
+    assert_eq!(sub.material.csv.text_color, Some([1, 2, 3, 4]));
+    assert_eq!(sub.material.csv.text_padding, Some(DVec2::new(1., 2.)));
+    assert_eq!(
+        sub.material.csv.wrap_mode,
+        Some(bve_formats::mesh::WrapMode::RepeatClamp)
+    );
+    assert_eq!(sub.vertices[0].light_uv, Some(DVec2::new(0.25, 0.75)));
+    assert_eq!(sub.vertices[1].light_uv, Some(DVec2::ZERO));
+    assert_eq!(sub.vertices[2].light_uv, None);
+    for copy in [
+        parse_csv(&try_serialize_csv(&mesh)?, Path::new("a.csv"))?,
+        parse_b3d(&try_serialize_b3d(&mesh)?, Path::new("b.b3d"))?,
+    ] {
+        let batch = only_submesh(&copy);
+        assert_eq!(batch.material, sub.material);
+        assert_eq!(batch.vertices, sub.vertices);
+    }
     Ok(())
 }

@@ -9,14 +9,15 @@ const KINDS: &[(&str, &str)] = &[
     ("Curve", "radius cant"),
     ("Pitch", "pitch"),
     ("Height", "height"),
-    ("RailStart", "rail x y rail_type"),
-    ("Rail", "rail x y rail_type"),
+    ("RailStart", "rail x y rail_type cant"),
+    ("Rail", "rail x y rail_type cant"),
     ("RailEnd", "rail x y"),
     ("RailType", "rail rail_type"),
     ("FreeObj", "rail structure x y yaw pitch roll"),
     ("Beacon", "beacon_type structure section payload x y yaw pitch roll"),
     ("SigF", "signal section x y yaw pitch roll"),
     ("Signal", "aspect_code unused x y yaw pitch roll"),
+    ("Sig", "aspect_code unused x y yaw pitch roll"),
     ("Section", "aspects"),
     ("SectionP", "aspects"),
     ("SectionS", "aspects"),
@@ -31,19 +32,73 @@ const KINDS: &[(&str, &str)] = &[
     ("Form", "rail rail2 roof structure"),
     ("Limit", "speed post course"),
     ("Stop", "direction backward forward cars"),
-    ("Sta", "name arrival departure pass_alarm doors forced_red system arrival_sound duration passengers departure_sound timetable"),
+    ("StopPos", "direction backward forward cars"),
+    ("Sta", "name arrival departure pass_alarm doors forced_red system arrival_sound duration passengers departure_sound timetable reopen_door reopen_limit interference max_interference"),
     ("Station", "name arrival departure forced_red system departure_sound"),
 ];
 const POSE: [&str; 5] = ["x", "y", "yaw", "pitch", "roll"];
 
+pub(in crate::app) fn specs() -> impl Iterator<Item = (&'static str, &'static str)> {
+    KINDS
+        .iter()
+        .chain(bve_core::route::TRACK_EXTENSIONS)
+        .copied()
+}
+
+pub(in crate::app) struct Row<'a> {
+    pub node: CstNodeId,
+    pub pos: TrackPos,
+    pub raw: &'a str,
+    pub file: &'a Path,
+    pub line: usize,
+}
+
+/// One linear pass over the source even for large routes. Do not call
+/// CstFile::expr (itself a linear search) for every Track node.
+pub(in crate::app) fn rows<'a>(doc: &'a RouteDocument, kind: &str) -> Vec<Row<'a>> {
+    let mut by_id = std::collections::HashMap::new();
+    for file in doc.files() {
+        for (line, _, e) in file.iter_exprs() {
+            let raw = e.raw();
+            let name = raw
+                .trim_start()
+                .trim_start_matches('@')
+                .trim_start()
+                .split([' ', '\t', '(', '='])
+                .next()
+                .unwrap_or_default();
+            if name
+                .rsplit('.')
+                .next()
+                .is_some_and(|s| s.eq_ignore_ascii_case(kind))
+            {
+                by_id.insert(e.id(), (file.path(), line + 1, raw));
+            }
+        }
+    }
+    doc.index()
+        .track_nodes()
+        .filter_map(|(pos, o)| {
+            let (file, line, raw) = *by_id.get(&o.node)?;
+            Some(Row {
+                node: o.node,
+                pos,
+                raw,
+                file,
+                line,
+            })
+        })
+        .collect()
+}
+
 fn catalogue() -> Value {
     let mut kinds = json!({});
-    for &(kind, fields) in KINDS {
+    for (kind, fields) in specs() {
         kinds[kind] = json!(fields.split_whitespace().collect::<Vec<_>>());
     }
     json!({
         "kinds": kinds, "marker_pose": POSE,
-        "usage":"insert requires kind and track_pos. update, duplicate or delete require node_id. Optional track_pos relocates. fields accepts field names or zero-based string keys in native route units. Named lengths are metres. Rotations in degrees, curve cant in mm, Track.Pitch in per mille. Section aspects is a nonempty integer array. Limit/Sta/Station/Stop support named marker_pose fields as editor metadata. Defaults to dry_run.",
+        "usage":"insert requires kind and track_pos. update, duplicate or delete require node_id. Optional track_pos relocates. fields accepts field names or zero-based string keys in native route units. Named lengths are metres. Rotations in degrees, curve cant in mm, Track.Pitch in per mille. Section aspects and PatternObj types are nonempty integer arrays. For an explicit default supply null. Clock time uses H.MMSS or HH:MM:SS. Pass kind to list_track_tools for active source nodes. Limit/Sta/Station/Stop support named marker_pose fields as editor metadata. Defaults to dry_run.",
         "example":{"action":"insert","kind":"FreeObj","track_pos":25,"fields":{"rail":0,"structure":1,"x":2,"yaw":20}}
     })
 }
@@ -53,16 +108,7 @@ fn kind_spec(name: &str) -> Result<(&'static str, &'static str)> {
         .rsplit_once('.')
         .filter(|(prefix, _)| prefix.is_empty() || prefix.eq_ignore_ascii_case("track"))
         .map_or(name, |(_, tail)| tail);
-    let name = if name.eq_ignore_ascii_case("sig") {
-        "Signal"
-    } else if name.eq_ignore_ascii_case("stoppos") {
-        "Stop"
-    } else {
-        name
-    };
-    KINDS
-        .iter()
-        .copied()
+    specs()
         .find(|(k, _)| k.eq_ignore_ascii_case(name))
         .context("unsupported Track kind, see list_track_tools")
 }
@@ -77,6 +123,20 @@ fn scalar(value: &Value) -> Result<f64> {
 }
 
 fn argument(kind: &str, field: &str, value: &Value, named: bool, unit: f64) -> Result<String> {
+    if value.is_null() {
+        ensure!(
+            !matches!(field, "station_xml" | "sound" | "marker_file" | "time")
+                && !(kind == "TextMarker" && field == "text"),
+            "required {field}"
+        );
+        return Ok(String::new());
+    }
+    if field == "spring_return" {
+        return Ok(value
+            .as_bool()
+            .context("expected true or false")?
+            .to_string());
+    }
     if let Some(s) = value.as_str() {
         ensure!(
             s.len() <= 1024
@@ -86,6 +146,45 @@ fn argument(kind: &str, field: &str, value: &Value, named: bool, unit: f64) -> R
             "invalid text field"
         );
         match field {
+            "sound" | "station_xml" | "marker_file" => {
+                check_sound_path(s)
+                    .map_err(|_| anyhow!("expected a safe relative path for {field}"))?;
+                ensure!(
+                    field != "station_xml" || s.to_ascii_lowercase().ends_with(".xml"),
+                    "expected station XML file"
+                );
+            }
+            "switch_name" | "track_name" | "track2_name" | "text" => {
+                ensure!(
+                    !s.contains(['(', ')'])
+                        && !s.starts_with('=')
+                        && !(s.is_empty() && kind == "TextMarker"),
+                    "invalid {field}"
+                );
+            }
+            "time" => {
+                return Ok(Clock::parse(s)
+                    .context("expected H.MMSS or HH:MM:SS")?
+                    .csv())
+            }
+            "supply" => ensure!(
+                matches!(
+                    s.to_ascii_uppercase().as_str(),
+                    "OHLE" | "THIRDRAIL" | "FOURTHRAIL"
+                ),
+                "expected OHLE, THIRDRAIL or FOURTHRAIL"
+            ),
+            "current" => ensure!(
+                matches!(s.to_ascii_uppercase().as_str(), "AC" | "DC"),
+                "expected AC or DC"
+            ),
+            "color" => ensure!(
+                matches!(
+                    s.to_ascii_lowercase().as_str(),
+                    "black" | "gray" | "white" | "red" | "orange" | "green" | "blue" | "magenta"
+                ),
+                "invalid marker color"
+            ),
             "arrival_sound" | "departure_sound" => {
                 if !s.is_empty() {
                     check_sound_path(s).map_err(anyhow::Error::msg)?;
@@ -95,6 +194,7 @@ fn argument(kind: &str, field: &str, value: &Value, named: bool, unit: f64) -> R
                 !s.is_empty() && !s.contains(['(', ')']),
                 "invalid station name"
             ),
+            "departure" if s == "=" => {}
             "arrival" | "departure" => ensure!(
                 s.bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b".:-".contains(&b)),
@@ -104,15 +204,18 @@ fn argument(kind: &str, field: &str, value: &Value, named: bool, unit: f64) -> R
                 s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'),
                 "invalid station option"
             ),
-            "rail2" if kind == "Form" && matches!(s, "L" | "R") => {}
+            "rail2" if kind == "Form" && matches!(s, "L" | "R" | "l" | "r") => {}
+            "direction"
+                if matches!(kind, "Wall" | "Dike")
+                    && matches!(s.to_ascii_uppercase().as_str(), "L" | "R" | "B") => {}
             _ => bail!("expected numeric {field}"),
         }
         return Ok(s.to_owned());
     }
     let mut n = scalar(value)?;
     match field {
-        "x" | "y" | "height" | "radius" | "interval" | "forward" | "backward" => {
-            if named {
+        "x" | "y" | "height" | "radius" | "interval" | "forward" | "backward" | "distance" => {
+            if named && kind != "PatternObj" {
                 n /= unit;
             }
             ensure!(n.is_finite() && (n * unit).abs() <= 1e12, "invalid length");
@@ -120,7 +223,59 @@ fn argument(kind: &str, field: &str, value: &Value, named: bool, unit: f64) -> R
                 ensure!(n * unit >= 0.01, "pole interval below 1 cm");
             }
         }
-        "name" | "arrival_sound" | "departure_sound" => bail!("expected text for {field}"),
+        "name" | "arrival_sound" | "departure_sound" | "time" | "sound" | "station_xml"
+        | "marker_file" | "text" | "switch_name" | "track_name" | "track2_name" => {
+            bail!("expected text for {field}")
+        }
+        "start" | "end" | "ratio" | "theta" | "phi" | "contact_height" | "span" => {}
+        "interference" => ensure!(n >= 0., "expected non-negative delay"),
+        "reopen_limit" => ensure!(
+            n.fract() == 0. && (0.0..=i32::MAX as f64).contains(&n),
+            "expected non-negative count"
+        ),
+        "max_interference" => ensure!(
+            n.fract() == 0. && (1.0..=99.).contains(&n),
+            "expected 1..99"
+        ),
+        "type" if kind == "Destination" => ensure!(
+            n.fract() == 0. && (-1.0..=1.).contains(&n),
+            "expected -1, 0 or 1"
+        ),
+        "type" if kind == "HornBlow" => ensure!(
+            n.fract() == 0. && (0.0..=2.).contains(&n),
+            "expected 0, 1 or 2"
+        ),
+        "section" if matches!(kind, "Tr" | "Transponder") => ensure!(
+            n.fract() == 0. && (0.0..=i32::MAX as f64).contains(&n),
+            "expected non-negative section offset"
+        ),
+        "reopen_door" => ensure!(
+            (0.0..=100.0).contains(&n),
+            "invalid door reopening probability"
+        ),
+        "accuracy" => ensure!((0.0..=4.0).contains(&n), "accuracy outside 0..4"),
+        "brightness" => ensure!((0.0..=255.0).contains(&n), "brightness outside 0..255"),
+        "red" | "green" | "blue" => ensure!(
+            n.fract() == 0. && (0.0..=255.0).contains(&n),
+            "expected integer 0..255"
+        ),
+        "adhesion" | "voltage" | "amps" => ensure!(n >= 0., "expected nonnegative {field}"),
+        "spacing" => ensure!(n > 0., "expected positive pattern spacing"),
+        "supply" => ensure!(
+            n.fract() == 0. && (1.0..=3.0).contains(&n),
+            "invalid supply"
+        ),
+        "current" | "trigger_once" | "affects_ai" => ensure!(n == 0. || n == 1., "expected 0 or 1"),
+        "color" => ensure!(n.fract() == 0. && (1.0..=8.0).contains(&n), "invalid color"),
+        "sound_index" | "light_set" | "background" | "pattern" | "initial_setting" | "rail"
+        | "rail2"
+            if kind != "FreeObj" =>
+        {
+            ensure!(
+                n.fract() == 0. && (0.0..=i32::MAX as f64).contains(&n),
+                "invalid {field}"
+            )
+        }
         "cant" | "location" | "pitch" | "yaw" | "roll" | "duration" | "passengers" | "speed"
         | "arrival" | "departure" => {}
         _ => ensure!(
@@ -144,6 +299,7 @@ impl Fields {
         kind: &str,
         names: &str,
         a: &Value,
+        rw: bool,
     ) -> Result<Self> {
         let mut out = Fields::default();
         let Some(fields) = a.get("fields") else {
@@ -158,7 +314,8 @@ impl Fields {
             .unwrap_or(1.);
         ensure!(unit.is_finite() && unit > 0., "invalid route length unit");
         for (key, value) in fields.as_object().context("expected fields object")? {
-            if matches!(kind, "Stop" | "Limit" | "Sta" | "Station") && POSE.contains(&key.as_str())
+            if matches!(kind, "Stop" | "StopPos" | "Limit" | "Sta" | "Station")
+                && POSE.contains(&key.as_str())
             {
                 let p = out.marker.get_or_insert_with(|| {
                     node.and_then(|n| doc.marker_pose(n)).unwrap_or_default()
@@ -200,21 +357,86 @@ impl Fields {
                 .enumerate()
                 .find(|(i, f)| *f == key || index == Some(*i))
                 .with_context(|| format!("unknown {kind} field {key}"))?;
-            let arg = argument(kind, field, value, index.is_none(), unit)?;
+            if field == "types" {
+                let types = value.as_array().context("expected types array")?;
+                ensure!(
+                    (1..=256).contains(&types.len()),
+                    "expected 1..256 structure IDs"
+                );
+                for (j, v) in types.iter().enumerate() {
+                    let id = v
+                        .as_u64()
+                        .filter(|&id| id <= i32::MAX as u64)
+                        .context("invalid structure ID")?;
+                    ensure!(
+                        out.args.insert(i + j, id.to_string()).is_none(),
+                        "duplicate type list"
+                    );
+                }
+                continue;
+            }
+            // Numeric keys (also used by the UI) refer to raw file units.
+            // Named fields use the CSV convention irrespective of dialect.
+            let arg = match (rw, kind, field, index.is_none()) {
+                (true, "Form", "rail2", true) if value.as_f64() == Some(9.) => "9X".to_owned(),
+                (true, "Form", "rail2", false)
+                    if value.as_str().is_some_and(|v| v.eq_ignore_ascii_case("9X")) =>
+                {
+                    "9X".to_owned()
+                }
+                (true, "Form", "rail2", false) if value.as_f64() == Some(-9.) => "-9".to_owned(),
+                (true, "Height", "height", true) if !value.is_null() => {
+                    ((scalar(value)? - bve_core::rw::RAIL_HEIGHT) / unit).to_string()
+                }
+                _ => argument(kind, field, value, index.is_none(), unit)?,
+            };
             ensure!(out.args.insert(i, arg).is_none(), "duplicate field {field}");
         }
         Ok(out)
     }
-    fn insertion(&self, kind: &str) -> Result<String> {
+    fn insertion(&self, kind: &str, rw: bool) -> Result<String> {
+        if matches!(kind, "Buffer" | "ATSP" | "ATSSn") {
+            return Ok(format!("Track.{kind}"));
+        }
+        if let Some(i) = match kind {
+            "StationXML" | "Marker" | "TextMarker" | "Announce" | "AnnounceAll" | "Doppler"
+            | "DopplerAll" | "PreTrain" => Some(0),
+            "RailAnnounce" | "RailAnnounceAll" => Some(1),
+            "PatternObj" => Some(6),
+            _ => None,
+        } {
+            ensure!(
+                self.args.get(&i).is_some_and(|s| !s.is_empty()),
+                "missing {kind} argument {}",
+                i + 1
+            );
+        }
+        if kind == "PatternObj" {
+            ensure!(
+                [0, 2]
+                    .iter()
+                    .all(|i| self.args.get(i).is_some_and(|s| !s.is_empty())),
+                "provide pattern and spacing"
+            );
+        }
         let args = if let Some(aspects) = &self.aspects {
             aspects.iter().map(|a| a.0.to_string()).collect::<Vec<_>>()
         } else {
-            ensure!(!self.args.is_empty(), "supply insertion fields");
+            ensure!(
+                self.args.values().any(|v| !v.is_empty()),
+                "supply insertion fields"
+            );
             if kind == "FreeObj" {
-                ensure!(self.args.contains_key(&1), "expected structure");
+                ensure!(
+                    self.args.get(&1).is_some_and(|s| !s.is_empty()),
+                    "expected structure"
+                );
             }
             if matches!(kind, "Sta" | "Station") {
-                ensure!(self.args.contains_key(&0), "expected station name");
+                ensure!(
+                    self.args.get(&0).is_some_and(|s| !s.is_empty()),
+                    "expected station name"
+                );
             }
             let last = self
                 .args
@@ -226,17 +448,25 @@ impl Fields {
                 .map(|i| self.args.get(&i).cloned().unwrap_or_default())
                 .collect()
         };
+        if rw && matches!(kind, "Height" | "Form") {
+            // Already in RW form, including the 9X escape and ballast datum.
+            return Ok(format!("@{kind}({})", args.join(",")));
+        }
         Ok(format!("Track.{kind} {}", args.join(";")))
     }
 }
 
 #[derive(Default)]
-struct Change {
+pub(in crate::app) struct Change {
     selection: Option<CstNodeId>,
     moved: Vec<CstNodeId>,
 }
 
-fn track_change(doc: &mut RouteDocument, a: &Value, extent: f64) -> Result<Change> {
+pub(in crate::app) fn track_change(
+    doc: &mut RouteDocument,
+    a: &Value,
+    extent: f64,
+) -> Result<Change> {
     let action = text(a, "action")?;
     let mut change = Change::default();
     let at = a
@@ -253,11 +483,11 @@ fn track_change(doc: &mut RouteDocument, a: &Value, extent: f64) -> Result<Chang
             "insert requires kind, not node_id"
         );
         let (kind, names) = kind_spec(text(a, "kind")?)?;
-        let fields = Fields::parse(doc, None, kind, names, a)?;
+        let fields = Fields::parse(doc, None, kind, names, a, doc.is_rw())?;
         let node = crate::edits::insert(
             doc,
             at.context("expected track_pos")?,
-            &fields.insertion(kind)?,
+            &fields.insertion(kind, doc.is_rw())?,
         )?;
         (node, fields.marker)
     } else {
@@ -267,19 +497,29 @@ fn track_change(doc: &mut RouteDocument, a: &Value, extent: f64) -> Result<Chang
         );
         ensure!(a.get("kind").is_none(), "kind only applies to insert");
         let id = CstNodeId(a["node_id"].as_u64().context("expected node_id")?);
-        let mut matching = doc.index().commands.iter().filter(|c| c.origin.node == id);
-        let current = matching.next().context("unknown Track node")?;
+        let mut matching = doc.index().track_nodes().filter(|(_, o)| o.node == id);
+        let (current, origin) = matching.next().context("unknown Track node")?;
         ensure!(
-            matching.next().is_none(),
+            matching.next().is_none()
+                && !doc
+                    .index()
+                    .header_sources
+                    .iter()
+                    .any(|(_, o, _)| o.node == id),
             "ambiguous node in repeated include"
         );
         let raw = doc
-            .file(current.origin.span.file)
+            .file(origin.span.file)
             .and_then(|f| f.expr(id))
             .context("source")?
             .raw();
+        ensure!(
+            !raw.contains('$'),
+            "cannot edit a computed Track command / 無法修改包含運算式的軌道指令"
+        );
         let call = parse_invocation(raw).context("not a simple Track command")?;
         let (kind, names) = kind_spec(&call.name)?;
+        drop(matching);
         if action == "delete" {
             ensure!(
                 at.is_none() && a.get("fields").is_none(),
@@ -289,16 +529,31 @@ fn track_change(doc: &mut RouteDocument, a: &Value, extent: f64) -> Result<Chang
             change.moved.push(id);
             return Ok(change);
         }
-        let mut fields = Fields::parse(doc, Some(id), kind, names, a)?;
-        let position = at.unwrap_or(current.track_pos);
+        let mut fields = Fields::parse(
+            doc,
+            Some(id),
+            kind,
+            names,
+            a,
+            raw.trim_start().starts_with('@'),
+        )?;
+        let position = at.unwrap_or(current);
         let mut node = id;
-        if action == "duplicate" || position != current.track_pos {
+        if action == "duplicate" || position != current {
             // A fully qualified name preserves short-form Station and SectionP/S.
             ensure!(
-                !raw.contains('$'),
-                "cannot relocate a computed Track command"
+                raw.trim_start().starts_with('@') == doc.is_rw(),
+                "cannot move across route dialects"
             );
-            let command = format!("Track.{kind}{}", &raw[call.name_end..]);
+            let command = if raw.trim_start().starts_with('@') {
+                ensure!(
+                    origin.span.file == doc.root_id(),
+                    "move RW commands in the root only"
+                );
+                raw.trim().to_string()
+            } else {
+                format!("Track.{kind}{}", &raw[call.name_end..])
+            };
             fields.marker = fields.marker.or_else(|| doc.marker_pose(id));
             if action == "update" {
                 doc.delete_track_command(id)?;
@@ -309,6 +564,15 @@ fn track_change(doc: &mut RouteDocument, a: &Value, extent: f64) -> Result<Chang
         if let Some(aspects) = &fields.aspects {
             doc.set_aspects(node, aspects)?;
         }
+        if kind == "PatternObj" && fields.args.contains_key(&6) {
+            let types = fields
+                .args
+                .split_off(&6)
+                .into_values()
+                .map(|s| s.parse::<u32>())
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            doc.set_pattern_types(node, &types)?;
+        }
         if !fields.args.is_empty() {
             doc.set_arguments(node, &fields.args.into_iter().collect::<Vec<_>>())?;
         }
@@ -317,12 +581,13 @@ fn track_change(doc: &mut RouteDocument, a: &Value, extent: f64) -> Result<Chang
     if let Some(marker) = marker {
         doc.set_entity_pose(node, marker)?;
     }
-    let command = doc
+    let (position, _) = doc
         .index()
-        .command_at(node)
+        .track_nodes()
+        .find(|(_, origin)| origin.node == node)
         .context("edited Track command missing")?;
     ensure!(
-        at.is_none_or(|p| (p.0 - command.track_pos.0).abs() < 1e-7),
+        at.is_none_or(|p| (p.0 - position.0).abs() < 1e-7),
         "command misplaced"
     );
     change.selection = Some(node);
@@ -395,9 +660,20 @@ fn alignment_change(
 }
 
 impl EditorApp {
-    pub(super) fn route_operation(&mut self, name: &str, a: &Value) -> Result<Value> {
+    pub(in crate::app) fn route_operation(&mut self, name: &str, a: &Value) -> Result<Value> {
         if name == "list_track_tools" {
-            return Ok(catalogue());
+            let mut result = catalogue();
+            if a.get("kind").is_some() {
+                let (kind, _) = kind_spec(text(a, "kind")?)?;
+                let doc = &self.loaded()?.history.doc;
+                let list = rows(doc, kind);
+                let offset = usize::try_from(a["offset"].as_u64().unwrap_or(0))?;
+                result["total"] = json!(list.len());
+                result["nodes"]=Value::Array(list.iter().skip(offset).take(limit(a)).map(|r|
+                    json!({"node_id":r.node.0,"file":r.file,"line":r.line,"track_pos":r.pos.0,"raw":r.raw})
+                ).collect());
+            }
+            return Ok(result);
         }
         self.require_idle()?;
         let route = self.loaded()?;
@@ -555,6 +831,15 @@ mod tests {
         let before = doc.render_root();
         for (kind, fields) in [
             ("$Include", json!({"file":"a.csv"})),
+            ("CurveTransition", json!({"radius":500})),
+            ("Fog", json!({"red":256})),
+            ("StationXML", json!({"station_xml":"../outside.xml"})),
+            ("AnnounceAll", json!({"sound":"a.wav,$Include(x.csv)"})),
+            ("RailAnnounce", json!({"rail":0})),
+            ("TextMarker", json!({"text":"stop;Track.Buffer"})),
+            ("SwitchT", json!({"spring_return":"false"})),
+            ("PowerSupply", json!({"supply":"Unknown"})),
+            ("PatternObj", json!({"spacing":0,"types":[0]})),
             ("Rail", json!({"rail":0})),
             ("Sta", json!({"name":"SHT,.Beacon 99"})),
             ("Sta", json!({"name":"$Include(x.csv)"})),
@@ -576,6 +861,30 @@ mod tests {
             );
             assert_eq!(doc.render_root(), before);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn pattern_tail_replacement_preserves_source_and_anchor() -> Result<()> {
+        let mut d=RouteDocument::from_text("r.csv","With Track\n0, .Pitch 0\n25, .PatternObj(2; 0; 3.5; 25; 0; 0; 12;14;16), ; keep\n50, .Buffer\n")?;
+        let id = rows(&d, "PatternObj")[0].node;
+        track_change(
+            &mut d,
+            &json!({"action":"update","node_id":id.0,"fields":{"types":[7,8]}}),
+            50.,
+        )?;
+        assert!(d
+            .render_root()
+            .contains(".PatternObj(2; 0; 3.5; 25; 0; 0; 7;8), ; keep"));
+        track_change(
+            &mut d,
+            &json!({"action":"insert","kind":"ATSP","track_pos":40}),
+            50.,
+        )?;
+        assert!(d.render_root().contains("40, Track.ATSP\n50, .Buffer"));
+        track_change(&mut d, &json!({"action":"delete","node_id":id.0}), 50.)?;
+        assert!(!d.render_root().contains("PatternObj"));
+        assert!(d.render_root().contains("; keep"));
         Ok(())
     }
 
@@ -609,6 +918,80 @@ mod tests {
         assert_eq!(change.moved.len(), 1);
         RouteScene::build(&d)?;
         assert!(!h.preview(d, &change.moved)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn rw_native_and_named_updates_agree() -> Result<()> {
+        let raw =
+            "[Options]\nUnitOfLength=2\n[Railway]\n0 @Height(2)@Form(0,9,0,1)\n100 @Pitch(0)\n";
+        let mut d = RouteDocument::from_text("scaled.rw", raw)?;
+        assert!((d.index().alignment.heights[0].height.0 - 4.3).abs() < 1e-8);
+        let id = rows(&d, "Height")[0].node.0;
+        track_change(
+            &mut d,
+            &json!({"action":"update","node_id":id,"fields":{"height":6.3}}),
+            200.,
+        )?;
+        assert!(d.render_root().contains("@Height(3)"));
+        let id = rows(&d, "Form")[0].node.0;
+        track_change(
+            &mut d,
+            &json!({"action":"update","node_id":id,"fields":{"rail2":9}}),
+            200.,
+        )?;
+        assert!(d.render_root().contains("@Form(0,9X,0,1)"));
+        track_change(
+            &mut d,
+            &json!({"action":"insert","kind":"Height","track_pos":10,"fields":{"0":2}}),
+            200.,
+        )?;
+        let csv = RouteDocument::from_text("scaled.csv", &bve_core::rw::to_csv(&d.render_root()))?;
+        assert_eq!(csv.index().alignment.heights, d.index().alignment.heights);
+        Ok(())
+    }
+    #[test]
+    fn computed_and_shared_source_edits_are_protected() -> Result<()> {
+        let mut d =
+            RouteDocument::from_text("r.csv", "With Track\n0,.Fog $Chr(49);20\n100,.Pitch 0\n")?;
+        let id = rows(&d, "Fog")[0].node.0;
+        assert!(track_change(
+            &mut d,
+            &json!({"action":"update","node_id":id,"fields":{"end":800}}),
+            100.
+        )
+        .is_err());
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("r.csv");
+        std::fs::write(dir.path().join("shared.csv"), ".Rail 1\n")?;
+        std::fs::write(&root,"With Train\n$Include(shared.csv)\nWith Track\n0,.RailStart 1;2;0;0\n25\n$Include(shared.csv)\n100,.Pitch 0\n")?;
+        let mut d = RouteDocument::load(root)?;
+        let id = rows(&d, "Rail")[0].node.0;
+        assert!(track_change(&mut d, &json!({"action":"delete","node_id":id}), 100.).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn track_aliases_and_field_limits() -> Result<()> {
+        for (kind, name, value) in [
+            ("Wall", "direction", "L"),
+            ("Dike", "direction", "R"),
+            ("Sta", "departure", "="),
+            ("Station", "departure", "="),
+            ("Form", "rail2", "r"),
+        ] {
+            assert_eq!(argument(kind, name, &json!(value), true, 1.)?, value);
+        }
+        for (kind, name, value) in [
+            ("HornBlow", "type", 3),
+            ("Destination", "type", 2),
+            ("Tr", "section", -1),
+            ("Sta", "reopen_limit", -1),
+            ("Sta", "interference", -1),
+            ("Sta", "max_interference", 100),
+        ] {
+            assert!(argument(kind, name, &json!(value), true, 1.).is_err());
+        }
         Ok(())
     }
 }

@@ -46,14 +46,10 @@
 //!
 //! # Limitations
 //!
-//! * Only the documented active keys of `[Include]` and `[Object]` are parsed
-//!   into structured fields. Damping, `Axles`, `TextureOverride`,
-//!   obsolete `Scale*`/`*Script`/`*RPN` keys and unknown keys remain available
-//!   through the raw text and through generic [`AnimatedDocument::set_object_value`]
-//!   patches; they are not interpreted here.
-//! * `[Sound]` and `[StateChangeSound]` are preserved verbatim as
-//!   [`PreservedBlock`]s rather than modelled, because the audio engine owns
-//!   their many keys.
+//! * Sound sections, damping, axle and timetable values retain their source
+//!   representation. Use [`AnimatedDocument::set_section_field`] to edit them.
+//!   Script and RPN keys remain opaque. Unsupported legacy scale formulas
+//!   remain in the document and use identity scaling in preview.
 //! * A leading byte-order mark is treated as an encoding artifact for files
 //!   opened through [`read_animated`]: it is retained in the encoding and in
 //!   [`AnimatedDocument::render_bytes`], but not in [`AnimatedDocument::render`].
@@ -104,6 +100,39 @@ pub enum AnimatedSectionKind {
 }
 
 impl AnimatedSectionKind {
+    /// Advanced fields editable through the lossless document patcher.
+    pub const fn field_names(self) -> &'static [&'static str] {
+        match self {
+            Self::Object => &[
+                "Axles",
+                "RotateXDamping",
+                "RotateYDamping",
+                "RotateZDamping",
+                "TextureOverride",
+            ],
+            Self::Sound => &[
+                "FileName",
+                "Position",
+                "Radius",
+                "Pitch",
+                "Volume",
+                "PitchFunction",
+                "VolumeFunction",
+                "TrackFollowerFunction",
+            ],
+            Self::StateChangeSound => &[
+                "FileName",
+                "FileNames",
+                "Position",
+                "Radius",
+                "Pitch",
+                "Volume",
+                "PlayOnShow",
+                "PlayOnHide",
+            ],
+            _ => &[],
+        }
+    }
     /// Returns the canonical section name, or `"Unknown"` for
     /// [`AnimatedSectionKind::Unknown`].
     #[must_use]
@@ -169,11 +198,17 @@ pub enum FunctionKey {
     TextureShiftY,
     /// `TrackFollowerFunction`.
     TrackFollower,
+    /// Scale the X axis.
+    ScaleX,
+    /// Scale the Y axis.
+    ScaleY,
+    /// Scale the Z axis.
+    ScaleZ,
 }
 
 impl FunctionKey {
     /// All formula keys in the canonical order used by this crate.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 13] = [
         Self::State,
         Self::TranslateX,
         Self::TranslateY,
@@ -184,7 +219,18 @@ impl FunctionKey {
         Self::TextureShiftX,
         Self::TextureShiftY,
         Self::TrackFollower,
+        Self::ScaleX,
+        Self::ScaleY,
+        Self::ScaleZ,
     ];
+    /// Identity value for a missing transform formula.
+    pub fn neutral(self) -> f64 {
+        if matches!(self, Self::ScaleX | Self::ScaleY | Self::ScaleZ) {
+            1.
+        } else {
+            0.
+        }
+    }
 
     /// Returns the canonical openBVE key name (`"StateFunction"`,
     /// `"TranslateXFunction"`, ...).
@@ -200,6 +246,9 @@ impl FunctionKey {
             Self::RotateZ => "RotateZFunction",
             Self::TextureShiftX => "TextureShiftXFunction",
             Self::TextureShiftY => "TextureShiftYFunction",
+            Self::ScaleX => "ScaleXFunction",
+            Self::ScaleY => "ScaleYFunction",
+            Self::ScaleZ => "ScaleZFunction",
             Self::TrackFollower => "TrackFollowerFunction",
         }
     }
@@ -221,6 +270,9 @@ impl FunctionKey {
             "rotatezfunction" => Some(Self::RotateZ),
             "textureshiftxfunction" => Some(Self::TextureShiftX),
             "textureshiftyfunction" => Some(Self::TextureShiftY),
+            "scalexfunction" => Some(Self::ScaleX),
+            "scaleyfunction" => Some(Self::ScaleY),
+            "scalezfunction" => Some(Self::ScaleZ),
             "trackfollowerfunction" => Some(Self::TrackFollower),
             _ => None,
         }
@@ -319,6 +371,10 @@ pub struct ObjectBlock {
     pub track_follower_function: Option<FunctionExpr>,
     /// Source text of `TrackFollowerFunction`.
     pub track_follower_function_source: Option<String>,
+    /// Parsed ScaleX/Y/Z functions.
+    pub scale_functions: [Option<FunctionExpr>; 3],
+    /// Authored ScaleX/Y/Z functions, including unsupported legacy expressions.
+    pub scale_sources: [Option<String>; 3],
 }
 
 impl ObjectBlock {
@@ -361,6 +417,9 @@ impl ObjectBlock {
                 &self.texture_shift_y_function,
                 &self.texture_shift_y_function_source,
             ),
+            FunctionKey::ScaleX => (&self.scale_functions[0], &self.scale_sources[0]),
+            FunctionKey::ScaleY => (&self.scale_functions[1], &self.scale_sources[1]),
+            FunctionKey::ScaleZ => (&self.scale_functions[2], &self.scale_sources[2]),
             FunctionKey::TrackFollower => (
                 &self.track_follower_function,
                 &self.track_follower_function_source,
@@ -406,6 +465,18 @@ impl ObjectBlock {
             FunctionKey::TextureShiftY => {
                 self.texture_shift_y_function = Some(expression);
                 self.texture_shift_y_function_source = Some(source);
+            }
+            FunctionKey::ScaleX => {
+                self.scale_functions[0] = Some(expression);
+                self.scale_sources[0] = Some(source);
+            }
+            FunctionKey::ScaleY => {
+                self.scale_functions[1] = Some(expression);
+                self.scale_sources[1] = Some(source);
+            }
+            FunctionKey::ScaleZ => {
+                self.scale_functions[2] = Some(expression);
+                self.scale_sources[2] = Some(source);
             }
             FunctionKey::TrackFollower => {
                 self.track_follower_function = Some(expression);
@@ -797,7 +868,7 @@ impl AnimatedDocument {
     /// Sets an arbitrary key of the `object_index`-th `[Object]` section.
     ///
     /// Known keys are canonicalised and validated exactly like the dedicated
-    /// setters: `Position`, `States`, `RefreshRate` and the ten formula keys
+    /// setters: `Position`, `States`, `RefreshRate` and the formula keys
     /// use [`FunctionKey::from_key_name`]. Other keys (directions, damping,
     /// `*FunctionRPN`, `*Script`, arbitrary preserved keys) are written as
     /// given, without semantic validation, as long as the key and value do not
@@ -813,6 +884,133 @@ impl AnimatedDocument {
             &canonical,
             value.trim(),
         )
+    }
+
+    /// Read advanced fields while preserving the original spelling and comments in the document.
+    pub fn section_fields(
+        &self,
+        kind: AnimatedSectionKind,
+        index: usize,
+    ) -> Result<Vec<(&'static str, String)>> {
+        let span = select_span(&section_spans(&self.lines), kind, index)?;
+        Ok(kind
+            .field_names()
+            .iter()
+            .map(|&key| {
+                let value = existing_key_line(&self.lines, span, key).map_or("", |(i, eq)| {
+                    strip_comment(&self.lines[i].text)[eq + 1..].trim()
+                });
+                (key, value.into())
+            })
+            .collect())
+    }
+
+    /// Append a world sound, or attach a state-change sound directly to
+    /// the specified object. The caller supplies a file path relative to
+    /// this document, or a comma-separated state list for a state sound.
+    pub fn add_sound(&mut self, object: Option<usize>, files: &str) -> Result<()> {
+        let files = files.trim();
+        if files.is_empty() || files.contains([';', '\n', '\r']) {
+            return Err(FormatError::invalid_data(
+                "Enter a sound file / 請輸入音效檔名",
+            ));
+        }
+        let (at, kind, key) = if let Some(index) = object {
+            let spans = section_spans(&self.lines);
+            let span = select_span(&spans, AnimatedSectionKind::Object, index)?;
+            if spans
+                .iter()
+                .any(|s| s.start == span.end && s.kind == AnimatedSectionKind::StateChangeSound)
+            {
+                return Err(FormatError::invalid_data(
+                    "Edit the existing state sound / 請編輯現有狀態音效",
+                ));
+            }
+            (
+                span.end,
+                "StateChangeSound",
+                if files.contains(',') {
+                    "FileNames"
+                } else {
+                    "FileName"
+                },
+            )
+        } else {
+            (self.lines.len(), "Sound", "FileName")
+        };
+        let mut candidate = self.lines.clone();
+        insert_key_line(&mut candidate, at, key, files);
+        let ending = candidate[at].ending;
+        candidate.insert(
+            at,
+            RawLine {
+                text: format!("[{kind}]"),
+                ending,
+            },
+        );
+        parse_blocks(&candidate, &self.source_path)?;
+        self.lines = candidate;
+        self.modified = true;
+        Ok(())
+    }
+
+    /// Validate and patch an advanced field in one section. Other sound,
+    /// script, RPN or unknown fields remain untouched.
+    pub fn set_section_field(
+        &mut self,
+        kind: AnimatedSectionKind,
+        index: usize,
+        key: &str,
+        value: &str,
+    ) -> Result<()> {
+        let value = value.trim();
+        if !kind.field_names().contains(&key)
+            || value.is_empty()
+            || value.contains([';', '\r', '\n'])
+        {
+            return Err(FormatError::invalid_data(format!("Invalid {key} value")));
+        }
+        let error = |msg: &str| FormatError::invalid_data(format!("{key}: {msg}"));
+        match key {
+            "TextureOverride"
+                if !matches!(value.to_ascii_lowercase().as_str(), "none" | "timetable") =>
+            {
+                return Err(error("None / Timetable"))
+            }
+            "PlayOnShow" | "PlayOnHide"
+                if !matches!(
+                    value.to_ascii_lowercase().as_str(),
+                    "0" | "1" | "true" | "false"
+                ) =>
+            {
+                return Err(error("true / false"))
+            }
+            "Radius" | "Volume" | "Pitch" => {
+                parse_refresh_rate(value).map_err(|msg| error(&msg))?;
+            }
+            "PitchFunction" | "VolumeFunction" => {
+                parse_function(value).map_err(|e| error(&e.to_string()))?;
+            }
+            "Axles" | "RotateXDamping" | "RotateYDamping" | "RotateZDamping" => {
+                let mut parts = value
+                    .split(',')
+                    .map(|s| s.trim().parse::<f64>().ok().filter(|x| x.is_finite()));
+                let (Some(Some(x)), Some(Some(y)), None) =
+                    (parts.next(), parts.next(), parts.next())
+                else {
+                    return Err(error("Expected two numbers / 請輸入兩個數值"));
+                };
+                if key == "Axles" {
+                    if x <= y {
+                        return Err(error("Front > rear / 前軸位置須大於後軸"));
+                    }
+                } else if x <= 0. || y <= 0. {
+                    return Err(error("Expected two positive values / 請輸入兩個正數"));
+                }
+            }
+            _ => {}
+        }
+        self.patch_canonical(kind, index, key, value)
     }
 
     /// Sets the `Position` of the `include_index`-th `[Include]` section.
@@ -1242,6 +1440,8 @@ fn parse_object(lines: &[RawLine], span: SectionSpan, source_path: &Path) -> Res
         texture_shift_y_function_source: None,
         track_follower_function: None,
         track_follower_function_source: None,
+        scale_functions: Default::default(),
+        scale_sources: Default::default(),
     };
     for index in (span.header + 1)..span.end.min(lines.len()) {
         let line_number = index + 1;
@@ -1278,7 +1478,23 @@ fn parse_object(lines: &[RawLine], span: SectionSpan, source_path: &Path) -> Res
                 )
             })?;
         } else if let Some(function_key) = FunctionKey::from_key_name(key) {
-            let expression = parse_function(value).map_err(|error| {
+            let parsed = parse_function(value);
+            // These keys used to be opaque. Loading an unrecognised legacy
+            // formula must not prevent editing the rest of the document.
+            if parsed.is_err() {
+                if let Some(axis) = [
+                    FunctionKey::ScaleX,
+                    FunctionKey::ScaleY,
+                    FunctionKey::ScaleZ,
+                ]
+                .iter()
+                .position(|k| *k == function_key)
+                {
+                    block.scale_sources[axis] = Some(value.to_owned());
+                    continue;
+                }
+            }
+            let expression = parsed.map_err(|error| {
                 FormatError::parse(
                     source_path,
                     line_number,

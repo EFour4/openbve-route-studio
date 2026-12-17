@@ -1,7 +1,8 @@
 //! Domain operations shared by the interactive command line and MCP.
 //! Neither surface accepts operating-system commands.
 mod announcements;
-mod route;
+pub(super) mod fields;
+pub(super) mod route;
 mod settings;
 mod timetable;
 mod view;
@@ -481,6 +482,7 @@ impl EditorApp {
             );
         }
         let route = self.route.as_ref().context("route")?;
+        self.graphics.reset();
         self.renderer.ensure_target(w, h);
         self.renderer.upload_all(&route.library);
         self.last_stats = self.renderer.render(&FrameInput {
@@ -534,6 +536,7 @@ impl EditorApp {
                 Path::new(text(a, "path")?),
                 a["output_path"].as_str().map(Path::new),
             ),
+            "edit_companion_fields" => companion::transform(a),
             "inspect_asset_mesh" => self.inspect_asset_mesh(a),
             "asset_reload" => Ok(self.reload_notice.clone()),
             "get_editor_status" => Ok(self.status()),
@@ -623,6 +626,7 @@ impl EditorApp {
             | "clear_selection"
             | "get_diagnostics"
             | "jump_to_source" => self.view_operation(name, a),
+            "list_route_commands" | "edit_route_command" => self.route_field_operation(name, a),
             "list_track_tools" | "edit_track_command" | "edit_alignment" | "create_crossover" => {
                 self.route_operation(name, a)
             }

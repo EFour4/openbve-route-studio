@@ -11,6 +11,7 @@ struct Globals {
     sky_right: vec4<f32>,
     sky_up: vec4<f32>,
     sky_forward: vec4<f32>,
+    fog: vec4<f32>,
     params: vec4<f32>,
     extra: vec4<f32>,
 };
@@ -168,8 +169,14 @@ fn shade_mesh(input: MeshVertexOutput, front_facing: bool) -> vec4<f32> {
     let irradiance = globals.ambient.rgb + globals.sun_color.rgb * lambert + material.emissive.rgb;
     let daylight = clamp(irradiance,vec3(0.),vec3(1.));
     let light = clamp(select(daylight,vec3(1.),globals.params.y > 0.5) * globals.params.x,vec3(0.),vec3(1.5));
-    let lit = to_linear(clamp(to_srgb(sampled.rgb)*material.diffuse.rgb*input.tint.rgb*light,vec3(0.),vec3(1.)));
+    var lit = to_linear(clamp(to_srgb(sampled.rgb)*material.diffuse.rgb*input.tint.rgb*light,vec3(0.),vec3(1.)));
 
+    if globals.params.w > globals.params.z {
+        let distance = 1.0 / max(input.clip_position.w, 1e-8);
+        let amount = saturate((distance - globals.params.z) / (globals.params.w - globals.params.z));
+        let fog = select(to_linear(globals.fog.rgb), vec3(0.), material.params.y > 0.5);
+        lit = mix(lit, fog, amount);
+    }
     if (material.params.y > 0.5) {
         // Additive (One, One): premultiply by alpha so cut-out pixels add
         // nothing and soft glows fade.

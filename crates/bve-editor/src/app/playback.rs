@@ -220,8 +220,17 @@ fn dwells(studio: &Studio, idx: &bve_core::RouteIndex) -> Vec<Dwell> {
             continue;
         };
         let end = dep.unwrap_or(a + dwell);
-        for dt in std::iter::once(&0).chain(&studio.table.interval) {
-            let t = studio.time + *dt as f64;
+        let intervals = studio
+            .table
+            .services
+            .iter()
+            .filter(|(_, _, s)| s.mode != traffic::ServiceMode::Scripted)
+            .map(|(_, _, s)| s.interval.0);
+        for dt in std::iter::once(0.)
+            .chain(studio.table.interval.iter().map(|v| *v as f64))
+            .chain(intervals)
+        {
+            let t = studio.time + dt;
             if t >= a && t < end {
                 out.push(Dwell::player(station.track_pos.0, &station.doors))
             }
@@ -242,13 +251,22 @@ fn dwells(studio: &Studio, idx: &bve_core::RouteIndex) -> Vec<Dwell> {
         }
     }
     for (_, _, service) in &studio.table.services {
-        if let Some((pos, rail, back)) = service.sample(Seconds(studio.time)) {
+        if let Some((pos, rail, back)) = studio.table.sample_service(service, Seconds(studio.time))
+        {
             if let Some(stop) = service
                 .stops
                 .iter()
-                .find(|w| w.pos == pos && w.rail == rail && w.dwell.0 > 0)
+                .find(|w| !w.point && w.pos == pos && w.rail == rail && w.dwell.0 > 0)
             {
-                let mut d = sides(&stop.doors);
+                let mut d = match stop.doors.trim().to_ascii_lowercase().as_str() {
+                    "l" | "left" => [1., 0.],
+                    "r" | "right" => [0., 1.],
+                    "b" | "both" => [1., 1.],
+                    side => {
+                        let side = side.parse::<i32>().unwrap_or_default();
+                        [f64::from(side < 0), f64::from(side > 0)]
+                    }
+                };
                 if back {
                     d.reverse()
                 }
@@ -348,13 +366,15 @@ impl LayerProgram {
                 ctx.set_variable(k, *v)
             }
         }
+        ctx.set_variable("totalstates", o.states.len() as f64);
         let i = o
             .state_function
             .as_ref()
             .map_or(Some(0), |f| f.evaluate_state(&ctx, self.states.len()))?;
         self.states.get(i)?.as_ref()?;
-        let (motion, shift) =
-            local_motion(o, |key| o.function(key).map_or(0., |f| f.evaluate(&ctx)));
+        let (motion, shift) = local_motion(o, |key| {
+            o.function(key).map_or(key.neutral(), |f| f.evaluate(&ctx))
+        });
         let local = self.parent * motion;
         self.active =
             (local.is_finite() && shift.is_finite()).then_some((i, local, shift.to_array()));
@@ -414,6 +434,7 @@ fn compile(path: &Path, ctx: &LoadContext) -> (Program, Vec<AssetKey>) {
     };
     let root = path.canonicalize().unwrap_or_else(|_| path.to_owned());
     let layers = compiler.layers(root, DMat4::IDENTITY);
+    compiler.names.remove("totalstates");
     compiler.names.remove("pi");
     if compiler.names.is_empty() {
         return (Program::default(), vec![]);
@@ -585,7 +606,9 @@ impl Playback {
                     .unwrap_or_default()
             };
             let mut cars = Vec::new();
-            for car in traffic::consist(&read("train.dat"), &read("extensions.cfg")) {
+            let ai = read("train.ai");
+            let dat = if ai.is_empty() { read("train.dat") } else { ai };
+            for car in traffic::consist(&dat, &read("extensions.cfg")) {
                 let key = folder
                     .as_ref()
                     .map(|p| p.join(car.object.replace('\\', "/")))

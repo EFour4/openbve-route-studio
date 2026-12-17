@@ -2,25 +2,34 @@
 use super::*;
 use crate::app::timetable::{estimate, generate_pretrain, next_xml_name, shift, Table};
 use bve_core::{
-    traffic::{Service, Waypoint},
+    traffic::{Service, ServiceMode, Waypoint},
     SpeedKph,
 };
 use serde::Deserialize;
 use serde_json::Map;
 
 fn service_json(s: &Service) -> Value {
+    if s.mode != ServiceMode::Scripted {
+        return json!({"mode":s.mode, "interval_seconds":s.interval.0, "directory":s.directory, "reversed":s.reversed});
+    }
     let stops = s
         .stops
         .iter()
         .map(|w| {
-            json!({
-                "track_pos": w.pos.0, "rail": w.rail.0, "dwell": w.dwell.display(),
-                "doors": w.doors, "direction": w.direction, "speed_kph": w.speed.0,
-                "acceleration": w.rates[0], "braking": w.rates[1], "point": w.point,
-            })
+            let mut row = json!({"track_pos":w.pos.0, "rail":w.rail.0, "speed_kph":w.speed.0,
+            "acceleration":w.rates[0],"braking":w.rates[1],"point":w.point});
+            if w.point {
+                row["passing_speed_kph"] = json!(w.passing_speed.0);
+            } else {
+                row["dwell"] = json!(w.dwell.display());
+                row["doors"] = json!(w.doors);
+                row["direction"] = json!(w.direction);
+            }
+            row
         })
         .collect::<Vec<_>>();
     json!({
+        "mode":s.mode, "appearance_start_m":s.appearance[0].0, "appearance_end_m":s.appearance[1].0,
         "directory": s.directory, "start": s.start.display(), "duration": s.leave.display(),
         "reversed": s.reversed, "stops": stops,
     })
@@ -415,6 +424,10 @@ fn schedule(doc: &RouteDocument, a: &Value, now: Clock) -> Result<(RouteDocument
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TrainEdit {
+    mode: Option<ServiceMode>,
+    interval_seconds: Option<f64>,
+    appearance_start_m: Option<f64>,
+    appearance_end_m: Option<f64>,
     start: Option<String>,
     duration: Option<String>,
     directory: Option<String>,
@@ -430,6 +443,7 @@ struct StopEdit {
     doors: Option<String>,
     direction: Option<i8>,
     speed_kph: Option<f64>,
+    passing_speed_kph: Option<f64>,
     acceleration: Option<f64>,
     braking: Option<f64>,
     point: Option<bool>,
@@ -443,8 +457,16 @@ impl StopEdit {
             point: self.point.unwrap_or(false),
             ..Default::default()
         };
+        if let Some(speed) = self.passing_speed_kph {
+            ensure!(w.point, "passing_speed_kph is only valid for Point");
+            w.passing_speed = SpeedKph(speed);
+        }
+        ensure!(
+            !w.point || (self.dwell.is_none() && self.direction.is_none() && self.doors.is_none()),
+            "dwell, doors and direction are Stop fields"
+        );
         if let Some(side) = self.doors {
-            w.doors = field("doors", &Value::String(side), 1.)?;
+            w.doors = side;
         }
         if let Some(s) = self.dwell {
             w.dwell = clock(&s)?;
@@ -527,6 +549,42 @@ fn service_edit(h: &crate::edits::History, table: &Table, a: &Value) -> Result<C
     let before = service_json(&draft);
     let changes: TrainEdit =
         serde_json::from_value(a.get("service").cloned().unwrap_or(json!({})))?;
+    if let Some(mode) = changes.mode {
+        ensure!(
+            draft.mode == mode || action != "update",
+            "Use insert or duplicate to change the XML service mode"
+        );
+        if mode != draft.mode {
+            draft.mode = mode;
+            if mode != ServiceMode::Scripted {
+                draft.stops.clear();
+            }
+        }
+    }
+    if draft.mode == ServiceMode::Scripted {
+        ensure!(
+            changes.interval_seconds.is_none(),
+            "interval_seconds only applies to run_interval or pre_train"
+        );
+        if let Some(start) = changes.appearance_start_m {
+            draft.appearance[0] = TrackPos(start);
+        }
+        if let Some(end) = changes.appearance_end_m {
+            draft.appearance[1] = TrackPos(end);
+        }
+    } else {
+        ensure!(
+            changes.start.is_none()
+                && changes.duration.is_none()
+                && changes.appearance_start_m.is_none()
+                && changes.appearance_end_m.is_none()
+                && changes.stops.is_none(),
+            "Interval trains use interval_seconds instead of a Definition or waypoints"
+        );
+        if let Some(seconds) = changes.interval_seconds {
+            draft.interval = bve_core::Seconds(seconds);
+        }
+    }
     if let Some(path) = changes.directory {
         ensure!(
             draft.directory == path || safe_path(&path),
@@ -549,10 +607,7 @@ fn service_edit(h: &crate::edits::History, table: &Table, a: &Value) -> Result<C
             .map(|s| s.waypoint(&h.doc))
             .collect::<Result<Vec<_>>>()?;
     }
-    ensure!(
-        !draft.directory.is_empty() && !draft.stops.is_empty(),
-        "need train directory and waypoints"
-    );
+    draft.validate().map_err(anyhow::Error::msg)?;
     let after = service_json(&draft);
     let details = json!({"before":before,"after":after});
     if action == "update" && before == after {
@@ -687,11 +742,50 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn xml_interval_and_scripted_services_follow_openbve_fields() -> Result<()> {
+        let h = History::new(RouteDocument::from_text(
+            "demo.csv",
+            "With Track\n0,.Pitch 0\n200,.Pitch 0\n",
+        )?);
+        let table = Table::default();
+        let edit = |service: Value| {
+            service_edit(&h, &table, &json!({"action":"insert","service":service}))
+        };
+        for mode in ["run_interval", "pre_train"] {
+            let change = edit(json!({"directory":"EMU","mode":mode,"interval_seconds":-15.5}))?;
+            let (_, body) = change.companion.context("interval")?;
+            let train = Service::parse(&body).map_err(anyhow::Error::msg)?;
+            assert_eq!(service_json(&train)["mode"], mode);
+            assert!(!body.contains("Definition"));
+            assert_eq!(train.interval.0, -15.5);
+        }
+        let stop = json!({"track_pos":0});
+        let point = json!({"track_pos":75,"point":true,"passing_speed_kph":35.5,"speed_kph":65});
+        for bad in [
+            json!([stop]),
+            json!([point, stop]),
+            json!([stop, point]),
+            json!([stop,{"track_pos":150,"passing_speed_kph":5}]),
+        ] {
+            assert!(edit(json!({"directory":"EMU","stops":bad})).is_err());
+        }
+        let change = edit(
+            json!({"directory":"EMU","appearance_start_m":12,"appearance_end_m":23,
+            "stops":[stop,point,{"track_pos":150}]}),
+        )?;
+        let (_, body) = change.companion.context("scripted")?;
+        let draft = Service::parse(&body).map_err(anyhow::Error::msg)?;
+        assert_eq!(draft.stops[1].passing_speed.0, 35.5);
+        assert_eq!(draft.appearance, [TrackPos(12.), TrackPos(23.)]);
+        assert!(edit(service_json(&draft)).is_ok());
+        Ok(())
+    }
+    #[test]
     fn train_service_update_keeps_other_xml_nodes_and_never_writes() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("demo.csv");
         let route = "Route.TfoXML both.xml\nWith Track\n0,.Pitch 0\n200,.Pitch 0\n";
-        let single = "<TrackFollowingObject><Train><Directory>EMU</Directory></Train><Stops><Stop><StopPosition>10</StopPosition></Stop></Stops></TrackFollowingObject>";
+        let single = "<TrackFollowingObject><Train><Directory>EMU</Directory></Train><Stops><Stop><StopPosition>10</StopPosition></Stop><Stop><StopPosition>150</StopPosition></Stop></Stops></TrackFollowingObject>";
         let xml = format!("<openBVE>{single}<!--keep-->{single}</openBVE>");
         std::fs::write(&path, route)?;
         std::fs::write(dir.path().join("both.xml"), &xml)?;
@@ -699,7 +793,7 @@ mod tests {
         let mut table = Table::default();
         table.refresh(&h.doc, &h.companions);
         assert_eq!(table.services.len(), 2);
-        let update = json!({"action":"update","service_index":1,"service":{"directory":"new","start":"12:30:15","stops":[{"track_pos":125,"doors":"R","speed_kph":60}]}});
+        let update = json!({"action":"update","service_index":1,"service":{"directory":"new","start":"12:30:15","stops":[{"track_pos":125,"doors":"R","speed_kph":60},{"track_pos":150}]}});
         let change = service_edit(&h, &table, &update)?;
         let (name, body) = change.companion.context("companion")?;
         assert!(body.contains(&format!("{single}<!--keep-->")));

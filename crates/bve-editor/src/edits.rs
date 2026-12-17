@@ -97,40 +97,19 @@ impl History {
     ) -> Result<bool> {
         // Moving or inserting a position marker must never change a
         // neighbour's inherited position, including repeated include nodes.
-        let mut positions = std::collections::HashSet::new();
-        positions.extend(
-            next.index()
-                .commands
-                .iter()
-                .map(|c| (c.origin.node, c.track_pos.0.to_bits())),
-        );
-        for cmd in &self.doc.index().commands {
-            if Some(cmd.origin.node) != selection && !moved.contains(&cmd.origin.node) {
+        let moved: std::collections::HashSet<_> = moved.iter().copied().collect();
+        let positions: std::collections::HashSet<_> = next
+            .index()
+            .track_nodes()
+            .map(|(pos, origin)| (origin.node, pos.0.to_bits()))
+            .collect();
+        for (pos, origin) in self.doc.index().track_nodes() {
+            if Some(origin.node) != selection && !moved.contains(&origin.node) {
                 ensure!(
-                    positions.contains(&(cmd.origin.node, cmd.track_pos.0.to_bits())),
+                    positions.contains(&(origin.node, pos.0.to_bits())),
                     "Would move a neighbouring command / 會移動相鄰指令"
                 );
             }
-        }
-        let traffic_positions: std::collections::HashSet<_> = next
-            .index()
-            .traffic
-            .iter()
-            .filter(|d| d.name == "track.pretrain" || d.is_announcement())
-            .map(|d| (d.origin.node, d.position.0.to_bits()))
-            .collect();
-        for d in self
-            .doc
-            .index()
-            .traffic
-            .iter()
-            .filter(|d| d.name == "track.pretrain" || d.is_announcement())
-        {
-            ensure!(
-                moved.contains(&d.origin.node)
-                    || traffic_positions.contains(&(d.origin.node, d.position.0.to_bits())),
-                "Would move a train or announcement / 會移動前車行車點或廣播"
-            );
         }
         let files = self
             .doc

@@ -64,7 +64,18 @@ fn stdio_round_trip() -> Result<()> {
     );
     assert_eq!(send("resources/unsubscribe", notice)?, json!({}));
     let tools = send("tools/list", json!({}))?;
-    assert_eq!(tools["tools"].as_array().map(Vec::len), Some(45));
+    let catalog = tools["tools"].as_array().context("tool catalog")?;
+    assert_eq!(catalog.len(), 48);
+    for name in [
+        "list_route_commands",
+        "edit_route_command",
+        "edit_companion_fields",
+    ] {
+        assert!(
+            catalog.iter().any(|tool| tool["name"] == name),
+            "missing {name}"
+        );
+    }
     let mut call = |name: &str, args: Value| -> Result<Value> {
         let r = send("tools/call", json!({"name":name,"arguments":args}))?;
         ensure!(r["isError"] == false, "{name} failed: {r}");

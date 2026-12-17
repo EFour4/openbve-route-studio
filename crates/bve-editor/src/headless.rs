@@ -38,7 +38,7 @@ pub struct GpuContext {
 /// high-performance adapter first, then any adapter, then a fallback adapter.
 pub fn create_gpu_context() -> Result<GpuContext> {
     let descriptor = wgpu::InstanceDescriptor {
-        backends: wgpu::Backends::all(),
+        backends: wgpu::Backends::from_env().unwrap_or_else(wgpu::Backends::all),
         ..wgpu::InstanceDescriptor::new_without_display_handle()
     };
     let instance = wgpu::Instance::new(descriptor);

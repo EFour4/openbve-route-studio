@@ -308,6 +308,13 @@ fn sample_parses_into_full_structure() -> TestResult {
     assert_eq!(first.states, vec!["states/off.csv", "states/on.csv"]);
     assert_eq!(first.refresh_rate, 0.25);
     for key in FunctionKey::ALL {
+        if matches!(
+            key,
+            FunctionKey::ScaleX | FunctionKey::ScaleY | FunctionKey::ScaleZ
+        ) {
+            assert!(first.function(key).is_none());
+            continue;
+        }
         assert!(
             first.function(key).is_some(),
             "first object should define {}",
@@ -330,6 +337,9 @@ fn sample_parses_into_full_structure() -> TestResult {
                 FunctionKey::RotateZ => first.rotate_z_function.as_ref(),
                 FunctionKey::TextureShiftX => first.texture_shift_x_function.as_ref(),
                 FunctionKey::TextureShiftY => first.texture_shift_y_function.as_ref(),
+                FunctionKey::ScaleX => first.scale_functions[0].as_ref(),
+                FunctionKey::ScaleY => first.scale_functions[1].as_ref(),
+                FunctionKey::ScaleZ => first.scale_functions[2].as_ref(),
                 FunctionKey::TrackFollower => first.track_follower_function.as_ref(),
             }
         );
@@ -1529,7 +1539,7 @@ fn empty_documents_and_empty_sections_parse() -> TestResult {
 
 #[test]
 fn function_key_and_section_kind_helpers() -> TestResult {
-    assert_eq!(FunctionKey::ALL.len(), 10);
+    assert_eq!(FunctionKey::ALL.len(), 13);
     let expected = [
         (FunctionKey::State, "StateFunction"),
         (FunctionKey::TranslateX, "TranslateXFunction"),
@@ -1540,6 +1550,9 @@ fn function_key_and_section_kind_helpers() -> TestResult {
         (FunctionKey::RotateZ, "RotateZFunction"),
         (FunctionKey::TextureShiftX, "TextureShiftXFunction"),
         (FunctionKey::TextureShiftY, "TextureShiftYFunction"),
+        (FunctionKey::ScaleX, "ScaleXFunction"),
+        (FunctionKey::ScaleY, "ScaleYFunction"),
+        (FunctionKey::ScaleZ, "ScaleZFunction"),
         (FunctionKey::TrackFollower, "TrackFollowerFunction"),
     ];
     for (key, name) in expected {

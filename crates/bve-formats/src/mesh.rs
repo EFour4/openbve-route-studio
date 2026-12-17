@@ -71,6 +71,9 @@ pub struct Vertex {
     pub normal: Normal,
     /// Texture coordinate (`u` right, `v` down).
     pub uv: Uv,
+    /// Secondary light-map UV pair in the fourth and fifth Coordinates slots.
+    #[serde(default)]
+    pub light_uv: Option<Uv>,
 }
 
 impl Vertex {
@@ -81,6 +84,7 @@ impl Vertex {
             position,
             normal: DVec3::ZERO,
             uv: DVec2::ZERO,
+            light_uv: None,
         }
     }
 
@@ -91,6 +95,7 @@ impl Vertex {
             position,
             normal,
             uv,
+            light_uv: None,
         }
     }
 
@@ -210,6 +215,40 @@ impl GlowAttenuationMode {
     }
 }
 
+/// Native CSV/B3D material attributes that have no Wavefront equivalent.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CsvMaterial {
+    /// Additional illumination texture path relative to this object.
+    pub light_map: Option<String>,
+    /// U and V wrap mode, or the simulator's automatic choice.
+    pub wrap_mode: Option<WrapMode>,
+    /// Sign text rendered by the simulator.
+    pub text: Option<String>,
+    /// RGBA of the sign foreground.
+    pub text_color: Option<[u8; 4]>,
+    /// RGBA of the sign background.
+    pub background_color: Option<[u8; 4]>,
+    /// Native X/Y sign inset.
+    pub text_padding: Option<DVec2>,
+    /// Authored DisableShadowCasting flag.
+    pub disable_shadow_casting: Option<bool>,
+    /// Authored day/night texture CrossFading flag.
+    pub cross_fading: Option<bool>,
+}
+
+/// Texture address modes, horizontal first. Order matches OpenGlTextureWrapMode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WrapMode {
+    /// Clamp both axes.
+    ClampClamp,
+    /// Clamp U and repeat V.
+    ClampRepeat,
+    /// Repeat U and clamp V.
+    RepeatClamp,
+    /// Repeat both axes.
+    RepeatRepeat,
+}
+
 /// Material state for one submesh.
 ///
 /// The CSV/B3D material model uses RGBA colour, an RGB emissive colour, blend
@@ -219,6 +258,9 @@ impl GlowAttenuationMode {
 /// `.obj`/`.mtl`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Material {
+    /// Additional CSV/B3D attributes.
+    #[serde(default)]
+    pub csv: CsvMaterial,
     /// Light-affected diffuse colour `(r, g, b, a)`; default opaque white.
     pub color: [u8; 4],
     /// Lighting-independent emissive colour `(r, g, b)`; default black.
@@ -246,6 +288,7 @@ pub struct Material {
 impl Default for Material {
     fn default() -> Self {
         Self {
+            csv: CsvMaterial::default(),
             color: [255, 255, 255, 255],
             emissive_color: [0, 0, 0],
             blend_mode: BlendMode::Normal,
@@ -421,10 +464,26 @@ impl Mesh {
     /// produces unreadable assets.
     pub fn validate(&self) -> std::result::Result<(), String> {
         for (submesh_index, submesh) in self.submeshes.iter().enumerate() {
+            let ext = &submesh.material.csv;
+            if ext.text_padding.is_some_and(|v| !v.is_finite())
+                || ext
+                    .light_map
+                    .as_ref()
+                    .is_some_and(|s| s.contains([',', ';', '\r', '\n']))
+                || ext
+                    .text
+                    .as_ref()
+                    .is_some_and(|s| s.contains([';', '\r', '\n']))
+            {
+                return Err(format!(
+                    "submesh {submesh_index} has an invalid CSV/B3D material"
+                ));
+            }
             for (vertex_index, vertex) in submesh.vertices.iter().enumerate() {
                 if !vertex.position.is_finite()
                     || !vertex.normal.is_finite()
                     || !vertex.uv.is_finite()
+                    || vertex.light_uv.is_some_and(|v| !v.is_finite())
                 {
                     return Err(format!(
                         "submesh {submesh_index} vertex {vertex_index} has a non-finite attribute"
