@@ -102,6 +102,43 @@ fn valid_folder(name: &str) -> bool {
         })
 }
 
+fn suggested_pack(source: &Path) -> String {
+    // OMSI packs can have arbitrary subdirectories below model/.
+    if source
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("o3d"))
+    {
+        let pack = source
+            .ancestors()
+            .skip(1)
+            .find(|dir| {
+                dir.parent()
+                    .and_then(Path::file_name)
+                    .is_some_and(|name| name.eq_ignore_ascii_case("Sceneryobjects"))
+            })
+            .and_then(Path::file_name)
+            .and_then(|name| name.to_str())
+            .filter(|name| valid_folder(name));
+        if let Some(name) = pack {
+            return name.to_owned();
+        }
+    }
+    source
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .chars()
+        .take(45)
+        .map(|c| {
+            if c.is_alphanumeric() || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
 fn user_object_root() -> Option<PathBuf> {
     [
         PathBuf::from("UserData"),
@@ -747,20 +784,8 @@ impl EditorApp {
                                 if let Some(root) = user_object_root() {
                                     b.root = root;
                                 }
-                                b.pack = Path::new(&b.source)
-                                    .file_stem()
-                                    .unwrap_or_default()
-                                    .to_string_lossy()
-                                    .chars()
-                                    .take(45)
-                                    .map(|c| {
-                                        if c.is_alphanumeric() || c == '-' {
-                                            c
-                                        } else {
-                                            '_'
-                                        }
-                                    })
-                                    .collect();
+                                b.pack =
+                                    suggested_pack(Path::new(b.source.trim().trim_matches('"')));
                                 b.confirm_pack = true;
                             }
                             Err(e) => b.error = e.to_string(),
@@ -1237,6 +1262,7 @@ fn import_preview(a: &Value) -> Result<(Import, Value)> {
     let data = interchange::load(&source, scale, a["flip_z"].as_bool().unwrap_or(false))?;
     let mut remaining = MESH_TEXT_LIMIT;
     let mut report = mesh_report(&data.mesh, a, &mut remaining)?;
+    report["suggested_folder"] = json!(suggested_pack(&source));
     report["images"] = json!(data.images.keys().collect::<Vec<_>>());
     report["missing_textures"] = json!(data
         .mesh
@@ -1408,6 +1434,29 @@ impl EditorApp {
 mod tests {
     use super::*;
     #[test]
+    fn omsi_pack_uses_scenery_folder_even_for_nested_models() {
+        for (path, expected) in [
+            (
+                "Sceneryobjects/kelvin1324/model/st_BT_ShaTinStation_13o2_.o3d",
+                "kelvin1324",
+            ),
+            (
+                "Sceneryobjects/kelvin1324/model/st_BT_ShaTinStation_13o2/_.o3d",
+                "kelvin1324",
+            ),
+            (
+                "OMSI 2/SCENERYOBJECTS/沙田 Station/model/part.O3D",
+                "沙田 Station",
+            ),
+            ("Sceneryobjects/CON/model/part.o3d", "part"),
+            ("Sceneryobjects/kelvin1324/model/Tower.obj", "Tower"),
+            ("model/Station sign.o3d", "Station_sign"),
+        ] {
+            assert_eq!(suggested_pack(Path::new(path)), expected, "{path}");
+        }
+    }
+
+    #[test]
     fn import_folder_is_one_new_component() {
         assert!(valid_folder("沙田 Station_1"));
         for invalid in [
@@ -1443,6 +1492,7 @@ mod tests {
             let args = json!({"path":path,"mesh_format":format,"output_dir":dest});
             let converted = convert_pack(&args)?;
             assert_eq!(converted["verified"], true);
+            assert_eq!(converted["suggested_folder"], "Tower");
             assert_eq!(
                 bve_formats::read_mesh_file(&dest.join(format!("model.{format}")))?
                     .triangle_count(),

@@ -1428,7 +1428,10 @@ glam (0.34.3). The UI opens in 繁體中文 unless the saved language is English
   v1–3 and unencrypted v4, v5 and v7 with the key field `FF FF FF FF`.
   Other keys, including zero, are rejected before geometry is read.
   **Auto-convert O3D on Browse** is enabled by default. Browse to a model,
-  then enter a new folder name in the destination prompt. Choose B3D or CSV.
+  then confirm or edit the suggested folder name and choose B3D or CSV.
+  For `Sceneryobjects\kelvin1324\model\…`, the suggestion is `kelvin1324`,
+  even for nested O3D files. MCP reports this as `suggested_folder`.
+  If the destination already exists, choose a new name.
   The prompt offers `UserData\LegacyContent\Railway\Object\<folder name>`
   when available. Check the full path before choosing **Allow once and export**.
   This creates one new folder with the model and available textures. Cancel
