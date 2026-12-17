@@ -601,6 +601,8 @@ fn capture_legacy_workspace() -> Result<()> {
     let gpu = headless::create_gpu_context()?;
     let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
     let (output, mut app, ctx) = setup_ui(&gpu);
+    let labels = draw_ui(&output, &mut app, &ctx, vec![])?;
+    ensure!(labels.iter().any(|(label, _)| label == "使用教學    F1"));
     app.load_route(&path, false)?;
     app.workspace(0);
     app.studio.shelf = true;
@@ -633,6 +635,66 @@ fn capture_legacy_workspace() -> Result<()> {
     app.open_converter();
     paint(&mut app, "legacy-route")?;
     app.studio.converter = None;
+    let key = |app: &mut EditorApp, key, modifiers| -> Result<()> {
+        for pressed in [true, false] {
+            draw_ui(
+                &output,
+                app,
+                &ctx,
+                vec![egui::Event::Key {
+                    key,
+                    physical_key: Some(key),
+                    pressed,
+                    repeat: false,
+                    modifiers,
+                }],
+            )?;
+        }
+        Ok(())
+    };
+    let click = |app: &mut EditorApp, name: &str| -> Result<()> {
+        let labels = draw_ui(&output, app, &ctx, vec![])?;
+        let pos = labels
+            .iter()
+            .find(|(s, _)| s == name)
+            .with_context(|| format!("missing {name}"))?
+            .1;
+        for pressed in [true, false] {
+            draw_ui(
+                &output,
+                app,
+                &ctx,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            )?;
+        }
+        draw_ui(&output, app, &ctx, vec![egui::Event::PointerGone])?;
+        Ok(())
+    };
+    key(&mut app, egui::Key::F1, egui::Modifiers::NONE)?;
+    ensure!(app.studio.tutorial.open);
+    click(&mut app, "下一課")?;
+    paint(&mut app, "tutorial")?;
+    let labels = draw_ui(&output, &mut app, &ctx, vec![])?;
+    ensure!(labels.iter().any(|(label, _)| label == "移動物件及復原"));
+    key(&mut app, egui::Key::Comma, egui::Modifiers::COMMAND)?;
+    ensure!(app.studio.settings);
+    paint(&mut app, "../target/preferences-zh")?;
+    click(&mut app, "目前工具")?;
+    click(&mut app, "停靠右側")?;
+    ensure!(app.studio.prefs.dock_preferences);
+    paint(&mut app, "../target/tutorial-dock")?;
+    click(&mut app, "浮動視窗")?;
+    ensure!(!app.studio.prefs.dock_preferences);
+    key(&mut app, egui::Key::F1, egui::Modifiers::NONE)?;
+    ensure!(!app.studio.tutorial.open && app.selected.is_none());
     app.workspace(5);
     app.studio.objects.import = true;
     app.studio.settings = true;
@@ -648,11 +710,52 @@ fn capture_legacy_workspace() -> Result<()> {
         .and_then(|r| r.scene.placements.first())
         .map(|p| p.asset.clone());
     paint(&mut app, "workspace-docks")?;
+    let labels = draw_ui(&output, &mut app, &ctx, vec![])?;
+    for name in ["Inspector", "Dock right", "Apply & save preferences"] {
+        ensure!(
+            labels.iter().any(|(label, _)| label == name),
+            "missing {name}"
+        );
+    }
+    key(&mut app, egui::Key::F1, egui::Modifiers::NONE)?;
+    paint(&mut app, "../target/tutorial-en")?;
+    let labels = draw_ui(&output, &mut app, &ctx, vec![])?;
+    ensure!(labels
+        .iter()
+        .any(|(label, _)| label == "Arrange your workspace"));
+    app.browser.open = true;
+    key(&mut app, egui::Key::F1, egui::Modifiers::NONE)?;
+    ensure!(!app.browser.open && app.studio.tutorial.open);
+    let labels = draw_ui(&output, &mut app, &ctx, vec![])?;
+    ensure!(labels
+        .iter()
+        .any(|(label, _)| label == "Open your first route"));
+    key(&mut app, egui::Key::F1, egui::Modifiers::NONE)?;
     app.workspace(4);
     app.studio.settings = false;
     paint(&mut app, "../target/spline-dock")?;
     app.workspace(5);
     paint(&mut app, "../target/asset-dock")?;
+    app.workspace(0);
+    app.selected = app
+        .route
+        .as_ref()
+        .and_then(|r| r.scene.placements.first())
+        .map(|p| p.entity);
+    key(&mut app, egui::Key::Tab, egui::Modifiers::NONE)?;
+    ensure!(
+        app.local.is_some(),
+        "mesh did not open: {:?}",
+        app.last_error
+    );
+    key(&mut app, egui::Key::F1, egui::Modifiers::NONE)?;
+    click(&mut app, "Current tool")?;
+    let labels = draw_ui(&output, &mut app, &ctx, vec![])?;
+    ensure!(labels
+        .iter()
+        .any(|(label, _)| label == "Edit a mesh and its UVs"));
+    key(&mut app, egui::Key::Tab, egui::Modifiers::NONE)?;
+    ensure!(app.local.is_none() && app.studio.tutorial.open);
     ensure!(!app.is_dirty());
     ensure!(std::fs::read(&path)? == original);
     gpu.device.poll(wgpu::PollType::wait_indefinitely())?;

@@ -87,6 +87,11 @@ fn shortcuts(cwd: &Path, roots: &[PathBuf]) -> Vec<PathBuf> {
     paths
 }
 
+pub(crate) enum BrowserAction {
+    Load(PathBuf),
+    Tutorial,
+}
+
 pub(crate) struct Browser {
     pub open: bool,
     pub input: String,
@@ -173,10 +178,11 @@ impl Browser {
         ctx: &egui::Context,
         lang: Locale,
         error: Option<&str>,
-    ) -> Option<PathBuf> {
+    ) -> Option<BrowserAction> {
         if !self.open {
             return None;
         }
+        let mut tutorial = false;
         let mut navigate = None;
         let mut load = None;
         let modal = egui::Modal::new("route-browser".into()).show(ctx, |ui| {
@@ -240,6 +246,13 @@ impl Browser {
                         navigate = Some(path);
                     }
                 }
+                tutorial = ui
+                    .button(if lang == Locale::En {
+                        "Tutorial    F1"
+                    } else {
+                        "使用教學    F1"
+                    })
+                    .clicked();
                 if ui.button(lang.tr("Cancel")).clicked() {
                     self.open = false;
                 }
@@ -322,6 +335,10 @@ impl Browser {
                 ui.colored_label(egui::Color32::LIGHT_RED, msg);
             }
         });
+        if tutorial {
+            self.open = false;
+            return Some(BrowserAction::Tutorial);
+        }
         if modal.should_close() {
             self.open = false;
         }
@@ -329,7 +346,7 @@ impl Browser {
             self.visit(dir);
             self.input.clear();
         }
-        load
+        load.map(BrowserAction::Load)
     }
 }
 

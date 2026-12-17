@@ -15,6 +15,7 @@ pub(super) fn tr<'a>(l: Locale, en: &'a str, zh: &'a str) -> &'a str {
 pub(super) struct Prefs {
     pub ui_scale: f32,
     pub icon_only: bool,
+    pub dock_preferences: bool,
     pub protect: bool,
     switch_copy: bool,
     pub blender: String,
@@ -35,6 +36,7 @@ impl Default for Prefs {
         Self {
             ui_scale: 1.,
             icon_only: false,
+            dock_preferences: false,
             protect: true,
             switch_copy: true,
             blender: String::new(),
@@ -64,6 +66,7 @@ fn config() -> PathBuf {
 pub(super) struct Studio {
     pub prefs: Prefs,
     pub settings: bool,
+    pub tutorial: tutorial::Tutorial,
     pub converter: Option<conversion::Converter>,
     pub select: bool,
     pub cursor: Option<(f64, u32)>,
@@ -165,6 +168,44 @@ impl EditorApp {
         self.studio.time = 66428.;
     }
     pub(super) fn preferences(&mut self, ui: &mut egui::Ui) {
+        let l = self.locale;
+        let title = tr(l, "Preferences", "偏好設定");
+        if self.studio.prefs.dock_preferences {
+            egui::Panel::right("prefs-dock")
+                .resizable(true)
+                .default_size(394.)
+                .size_range(310.0..=540.0)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.heading(title);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button(tr(l, "Close", "關閉")).clicked() {
+                                self.studio.settings = false;
+                            }
+                            if ui.button(tr(l, "Float", "浮動視窗")).clicked() {
+                                self.studio.prefs.dock_preferences = false;
+                            }
+                        });
+                    });
+                    self.preference_fields(ui);
+                });
+        } else {
+            let mut open = true;
+            egui::Window::new(title)
+                .id(egui::Id::new("floating-preferences"))
+                .fade_in(false)
+                .open(&mut open)
+                .default_size([644., 380.])
+                .min_size([310., 200.])
+                .default_pos(ui.ctx().content_rect().center() - egui::vec2(322., 190.))
+                .resizable(true)
+                .collapsible(false)
+                .show(ui.ctx(), |ui| self.preference_fields(ui));
+            self.studio.settings &= open;
+        }
+    }
+
+    fn preference_fields(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let locale = self.locale;
         let t = |a, b| tr(locale, a, b);
@@ -180,242 +221,253 @@ impl EditorApp {
         ];
         let st = &mut self.studio;
         let p = &mut st.prefs;
-        egui::Panel::right("prefs-dock")
-            .resizable(true)
-            .default_size(394.)
-            .size_range(310.0..=540.0)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.heading(t("Preferences", "偏好設定"));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button(t("Close", "關閉")).clicked() {
-                            st.settings = false;
-                        }
-                    });
+        ui.visuals_mut().override_text_color = Some(egui::Color32::from_gray(217));
+        let wide = ui.available_width() >= 550.;
+        let choose_page = |ui: &mut egui::Ui, category: &mut usize, filter: &mut String| {
+            ui.add(
+                egui::TextEdit::singleline(filter)
+                    .hint_text(t("Search…", "搜尋…"))
+                    .desired_width(ui.available_width()),
+            );
+            let query = filter.to_lowercase();
+            if !categories.iter().any(|s| s.to_lowercase().contains(&query)) {
+                ui.weak(t("No matching category", "找不到相符的分類"));
+            }
+            for (i, label) in categories.iter().enumerate() {
+                if label.to_lowercase().contains(&query)
+                    && ui.selectable_value(category, i, *label).clicked()
+                {
+                    filter.clear();
+                    if !wide {
+                        ui.close();
+                    }
+                }
+            }
+        };
+        if wide {
+            egui::Panel::left("preferences-categories")
+                .exact_size(182.)
+                .frame(egui::Frame::new().inner_margin(egui::Margin {
+                    right: 14,
+                    ..Default::default()
+                }))
+                .show_separator_line(false)
+                .resizable(false)
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("pages")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            choose_page(ui, &mut st.category, &mut st.filter);
+                        });
                 });
+        }
+        ui.horizontal_wrapped(|ui| {
+            if wide {
+                ui.heading(egui::RichText::new(categories[st.category]).strong());
+            } else {
                 egui::ComboBox::from_id_salt("settings-page")
-                    .width(ui.available_width())
+                    .width(175.)
                     .selected_text(categories[st.category])
-                    .show_ui(ui, |ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut st.filter)
-                                .hint_text(t("Search…", "搜尋…")),
+                    .show_ui(ui, |ui| choose_page(ui, &mut st.category, &mut st.filter));
+            }
+            if !p.dock_preferences {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button(t("Dock right", "停靠右側")).clicked() {
+                        p.dock_preferences = true;
+                    }
+                });
+            }
+        });
+        ui.separator();
+        egui::ScrollArea::vertical()
+            .id_salt(("prefs", st.category))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.spacing_mut().text_edit_width = (ui.available_width() - 104.).max(100.);
+                match st.category {
+                    0 => {
+                        ui.horizontal(|ui| {
+                            ui.label(t("Language", "介面語言"));
+                            egui::ComboBox::from_id_salt("locale")
+                                .selected_text(if p.english { "English" } else { "繁體中文" })
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut p.english, false, "繁體中文");
+                                    ui.selectable_value(&mut p.english, true, "English");
+                                });
+                        });
+                        ui.checkbox(
+                            &mut p.icon_only,
+                            t("Icons only on tool shelf", "工具列只顯示圖示"),
                         );
-                        for (i, label) in categories.iter().enumerate() {
-                            if label.to_lowercase().contains(&st.filter.to_lowercase())
-                                && ui.selectable_value(&mut st.category, i, *label).clicked()
-                            {
-                                st.filter.clear();
-                            }
-                        }
-                    });
-                ui.separator();
-                egui::ScrollArea::vertical()
-                    .id_salt(("prefs", st.category))
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        ui.spacing_mut().text_edit_width = (ui.available_width() - 104.).max(100.);
-                        match st.category {
-                            0 => {
-                                ui.horizontal(|ui| {
-                                    ui.label(t("Language", "介面語言"));
-                                    egui::ComboBox::from_id_salt("locale")
-                                        .selected_text(if p.english {
-                                            "English"
-                                        } else {
-                                            "繁體中文"
-                                        })
-                                        .show_ui(ui, |ui| {
-                                            ui.selectable_value(&mut p.english, false, "繁體中文");
-                                            ui.selectable_value(&mut p.english, true, "English");
-                                        });
-                                });
-                                ui.checkbox(
-                                    &mut p.icon_only,
-                                    t("Icons only on tool shelf", "工具列只顯示圖示"),
+                        ui.group(|ui| {
+                            ui.label(t(
+                                "Interface scale · relative to system DPI",
+                                "介面比例 · 以系統 DPI 為基準",
+                            ));
+                            let mut percent = p.ui_scale * 100.;
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::Slider::new(&mut percent, 75.0..=200.)
+                                        .suffix("%")
+                                        .integer(),
                                 );
-                                ui.group(|ui| {
-                                    ui.label(t(
-                                        "Interface scale · relative to system DPI",
-                                        "介面比例 · 以系統 DPI 為基準",
-                                    ));
-                                    let mut percent = p.ui_scale * 100.;
-                                    ui.horizontal(|ui| {
-                                        ui.add(
-                                            egui::Slider::new(&mut percent, 75.0..=200.)
-                                                .suffix("%")
-                                                .integer(),
-                                        );
-                                        if ui.button(t("Reset", "重設")).clicked() {
-                                            percent = 100.
-                                        }
-                                    });
-                                    ui.horizontal(|ui| {
-                                        for n in [100, 125, 150] {
-                                            if ui
-                                                .selectable_label(
-                                                    percent == n as f32,
-                                                    format!("{n}%"),
-                                                )
-                                                .clicked()
-                                            {
-                                                percent = n as f32;
-                                            }
-                                        }
-                                    });
-                                    if percent != p.ui_scale * 100. {
-                                        p.ui_scale = percent / 100.;
-                                        typography(&ctx, p.ui_scale);
-                                    }
-                                });
-                                ui.checkbox(&mut p.compass, t("Navigation compass", "視角指南針"));
-                            }
-                            1 => {
-                                ui.group(|ui| {
-                                    ui.label(t("Exposure", "曝光"));
-                                    ui.horizontal(|ui| {
-                                        ui.add(
-                                            egui::Slider::new(&mut p.exposure, 0.5..=2.5)
-                                                .suffix("×"),
-                                        );
-                                        if ui.small_button(t("Reset", "重設")).clicked() {
-                                            p.exposure = 1.
-                                        }
-                                    });
-                                });
-                                ui.checkbox(&mut p.sky, t("Sky background", "天空背景"));
-                            }
-                            2 => {
-                                ui.group(|ui| {
-                                    ui.label(t("Fly speed", "飛行速度"));
-                                    ui.horizontal(|ui| {
-                                        ui.add(
-                                            egui::Slider::new(&mut p.fly, 1.0..=160.)
-                                                .suffix(" m/s"),
-                                        );
-                                        if ui.small_button(t("Reset", "重設")).clicked() {
-                                            p.fly = 30.
-                                        }
-                                    });
-                                });
-                                ui.checkbox(&mut p.snap, t("Snap on load", "載入時啟用吸附"));
-                            }
-                            3 => {
-                                ui.group(|ui| {
-                                    ui.label(t("Clock rate", "播放倍速"));
-                                    ui.horizontal(|ui| {
-                                        ui.add(
-                                            egui::Slider::new(&mut p.speed, 0.25..=30.).suffix("×"),
-                                        );
-                                        if ui.small_button(t("Reset", "重設")).clicked() {
-                                            p.speed = 1.
-                                        }
-                                    });
-                                });
-                            }
-                            4 => {
-                                ui.label(t(
-                                    "Ctrl+Shift+L Studio Console",
-                                    "Ctrl+Shift+L Studio 主控台",
-                                ));
-                                ui.label(t("Ctrl+` / F12 Terminal", "Ctrl+` / F12 終端機"));
-                                ui.checkbox(
-                                    &mut p.keys,
-                                    t("Space plays or pauses", "空白鍵播放或暫停"),
-                                );
-                                ui.label(t(
-                                    "W Move    E Rotate    G Slide    T Shelf",
-                                    "W 移動    E 旋轉    G 沿軌滑動    T 工具列",
-                                ));
-                                ui.label(t(
-                                    "Ctrl+, Preferences    Ctrl+S Review",
-                                    "Ctrl+, 偏好設定    Ctrl+S 檢視變更",
-                                ));
-                                ui.label(t(
-                                    "Ctrl+Z Undo    Ctrl+Shift+Z Redo",
-                                    "Ctrl+Z 復原    Ctrl+Shift+Z 重做",
-                                ));
-                            }
-                            5 => {
-                                ui.checkbox(
-                                    &mut p.protect,
-                                    t(
-                                        "Protect UserData In-Place Save",
-                                        "保護 UserData 原地覆寫（唯讀安全鎖）",
-                                    ),
-                                );
-                                ui.checkbox(
-                                    &mut p.backup,
-                                    t("Keep the first .bak", "保留首次儲存的 .bak 備份"),
-                                );
-                                ui.checkbox(
-                                    &mut st.switch_copy,
-                                    t(
-                                        "Switch active route to saved copy",
-                                        "儲存後立即切換至此副本繼續編輯",
-                                    ),
-                                );
-                            }
-                            7 => console::system_preferences(
-                                ui,
-                                locale,
-                                &mut p.mcp_port,
-                                &mut self.bridge,
-                                &mut self.last_error,
-                            ),
-                            _ => {
-                                for (name, val, exe) in [
-                                    ("Blender", &mut p.blender, true),
-                                    (t("Object library", "物件庫"), &mut p.home, false),
-                                ] {
-                                    ui.label(name);
-                                    ui.horizontal(|ui| {
-                                        ui.text_edit_singleline(val);
-                                        if ui.button(t("Browse…", "瀏覽…")).clicked() {
-                                            let picker = rfd::FileDialog::new();
-                                            if let Some(path) = if exe {
-                                                picker.pick_file()
-                                            } else {
-                                                picker.pick_folder()
-                                            } {
-                                                *val = path.display().to_string()
-                                            }
-                                        }
-                                    });
+                                if ui.button(t("Reset", "重設")).clicked() {
+                                    percent = 100.
                                 }
+                            });
+                            ui.horizontal(|ui| {
+                                for n in [100, 125, 150] {
+                                    if ui
+                                        .selectable_label(percent == n as f32, format!("{n}%"))
+                                        .clicked()
+                                    {
+                                        percent = n as f32;
+                                    }
+                                }
+                            });
+                            if percent != p.ui_scale * 100. {
+                                p.ui_scale = percent / 100.;
+                                typography(&ctx, p.ui_scale);
                             }
+                        });
+                        ui.checkbox(&mut p.compass, t("Navigation compass", "視角指南針"));
+                    }
+                    1 => {
+                        ui.group(|ui| {
+                            ui.label(t("Exposure", "曝光"));
+                            ui.horizontal(|ui| {
+                                ui.add(egui::Slider::new(&mut p.exposure, 0.5..=2.5).suffix("×"));
+                                if ui.small_button(t("Reset", "重設")).clicked() {
+                                    p.exposure = 1.
+                                }
+                            });
+                        });
+                        ui.checkbox(&mut p.sky, t("Sky background", "天空背景"));
+                    }
+                    2 => {
+                        ui.group(|ui| {
+                            ui.label(t("Fly speed", "飛行速度"));
+                            ui.horizontal(|ui| {
+                                ui.add(egui::Slider::new(&mut p.fly, 1.0..=160.).suffix(" m/s"));
+                                if ui.small_button(t("Reset", "重設")).clicked() {
+                                    p.fly = 30.
+                                }
+                            });
+                        });
+                        ui.checkbox(&mut p.snap, t("Snap on load", "載入時啟用吸附"));
+                    }
+                    3 => {
+                        ui.group(|ui| {
+                            ui.label(t("Clock rate", "播放倍速"));
+                            ui.horizontal(|ui| {
+                                ui.add(egui::Slider::new(&mut p.speed, 0.25..=30.).suffix("×"));
+                                if ui.small_button(t("Reset", "重設")).clicked() {
+                                    p.speed = 1.
+                                }
+                            });
+                        });
+                    }
+                    4 => {
+                        ui.label(t(
+                            "Ctrl+Shift+L Studio Console",
+                            "Ctrl+Shift+L Studio 主控台",
+                        ));
+                        ui.label(t("F1 Tutorial", "F1 使用教學"));
+                        ui.label(t("Ctrl+` / F12 Terminal", "Ctrl+` / F12 終端機"));
+                        ui.checkbox(&mut p.keys, t("Space plays or pauses", "空白鍵播放或暫停"));
+                        ui.label(t(
+                            "W Move    E Rotate    G Slide    T Shelf",
+                            "W 移動    E 旋轉    G 沿軌滑動    T 工具列",
+                        ));
+                        ui.label(t(
+                            "Ctrl+, Preferences    Ctrl+S Review",
+                            "Ctrl+, 偏好設定    Ctrl+S 檢視變更",
+                        ));
+                        ui.label(t(
+                            "Ctrl+Z Undo    Ctrl+Shift+Z Redo",
+                            "Ctrl+Z 復原    Ctrl+Shift+Z 重做",
+                        ));
+                    }
+                    5 => {
+                        ui.checkbox(
+                            &mut p.protect,
+                            t(
+                                "Protect UserData In-Place Save",
+                                "保護 UserData 原地覆寫（唯讀安全鎖）",
+                            ),
+                        );
+                        ui.checkbox(
+                            &mut p.backup,
+                            t("Keep the first .bak", "保留首次儲存的 .bak 備份"),
+                        );
+                        ui.checkbox(
+                            &mut st.switch_copy,
+                            t(
+                                "Switch active route to saved copy",
+                                "儲存後立即切換至此副本繼續編輯",
+                            ),
+                        );
+                    }
+                    7 => console::system_preferences(
+                        ui,
+                        locale,
+                        &mut p.mcp_port,
+                        &mut self.bridge,
+                        &mut self.last_error,
+                    ),
+                    _ => {
+                        for (name, val, exe) in [
+                            ("Blender", &mut p.blender, true),
+                            (t("Object library", "物件庫"), &mut p.home, false),
+                        ] {
+                            ui.label(name);
+                            ui.horizontal(|ui| {
+                                ui.text_edit_singleline(val);
+                                if ui.button(t("Browse…", "瀏覽…")).clicked() {
+                                    let picker = rfd::FileDialog::new();
+                                    if let Some(path) = if exe {
+                                        picker.pick_file()
+                                    } else {
+                                        picker.pick_folder()
+                                    } {
+                                        *val = path.display().to_string()
+                                    }
+                                }
+                            });
                         }
-                        ui.separator();
-                        if ui
-                            .button(t("Apply & save preferences", "套用並儲存偏好設定"))
-                            .clicked()
-                        {
-                            p.switch_copy = st.switch_copy;
-                            let result = (|| -> Result<()> {
-                                let path = config();
-                                fs::create_dir_all(path.parent().context("preferences")?)?;
-                                fs::write(path, serde_json::to_vec_pretty(p)?)?;
-                                Ok(())
-                            })();
-                            if let Err(e) = result {
-                                self.last_error = Some(e.to_string())
-                            } else {
-                                self.locale = if p.english {
-                                    Locale::En
-                                } else {
-                                    Locale::ZhHantHk
-                                };
-                                self.locale.select(&ctx);
-                                self.settings.exposure = p.exposure;
-                                self.settings.sky = p.sky;
-                                self.fly_speed = p.fly;
-                                st.rate = p.speed;
-                                self.work.no_backup = !p.backup;
-                                self.work.gizmo.snap = p.snap;
-                            }
-                        }
-                    });
+                    }
+                }
+                ui.separator();
+                if ui
+                    .button(t("Apply & save preferences", "套用並儲存偏好設定"))
+                    .clicked()
+                {
+                    p.switch_copy = st.switch_copy;
+                    let result = (|| -> Result<()> {
+                        let path = config();
+                        fs::create_dir_all(path.parent().context("preferences")?)?;
+                        fs::write(path, serde_json::to_vec_pretty(p)?)?;
+                        Ok(())
+                    })();
+                    if let Err(e) = result {
+                        self.last_error = Some(e.to_string())
+                    } else {
+                        self.locale = if p.english {
+                            Locale::En
+                        } else {
+                            Locale::ZhHantHk
+                        };
+                        self.locale.select(&ctx);
+                        self.settings.exposure = p.exposure;
+                        self.settings.sky = p.sky;
+                        self.fly_speed = p.fly;
+                        st.rate = p.speed;
+                        self.work.no_backup = !p.backup;
+                        self.work.gizmo.snap = p.snap;
+                    }
+                }
             });
     }
     pub(super) fn start_crossover(&mut self) {
@@ -525,7 +577,13 @@ impl EditorApp {
                                     (18, t("Terminal    Ctrl+` / F12", "終端機    Ctrl+` / F12")),
                                 ],
                             ),
-                            (t("Help", "說明"), vec![(13, t("Shortcuts", "快捷鍵"))]),
+                            (
+                                t("Help", "說明"),
+                                vec![
+                                    (21, t("Tutorial    F1", "使用教學    F1")),
+                                    (13, t("Shortcuts", "快捷鍵")),
+                                ],
+                            ),
                         ] {
                             ui.menu_button(menu, |ui| {
                                 if menu == t("Help", "說明") {
@@ -538,6 +596,7 @@ impl EditorApp {
                                         match id {
                                             0 => self.browser.show(),
                                             20 => self.open_converter(),
+                                            21 => self.studio.tutorial.open = true,
                                             18 => self.open_terminal(),
                                             19 => self.console.open ^= true,
                                             14 => {
@@ -573,6 +632,7 @@ impl EditorApp {
                                             5 | 13 => {
                                                 self.studio.settings = true;
                                                 if id == 13 {
+                                                    self.studio.filter.clear();
                                                     self.studio.category = 4
                                                 }
                                             }

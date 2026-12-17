@@ -17,7 +17,7 @@ use eframe::wgpu;
 use glam::{DVec2, DVec3};
 
 use crate::asset::{AssetLibrary, AssetStream, LoaderEvent};
-use crate::browser::{route_file, Browser};
+use crate::browser::{route_file, Browser, BrowserAction};
 use crate::camera::{
     free_fly_pose, move_free_fly, orbit_pose, track_follow_pose, CameraMode, CameraPose,
     FreeFlyState, OrbitState, TrackCameraState, TrackView, DEFAULT_FAR, DEFAULT_FOV_Y_RAD,
@@ -72,6 +72,7 @@ mod objects;
 mod playback;
 mod studio;
 mod timetable;
+mod tutorial;
 mod workbench;
 use crate::asset::AssetKey;
 use bve_core::{
@@ -780,6 +781,9 @@ impl EditorApp {
             }
         }
 
+        // Ignore right drags that started on a floating window or dock.
+        let looking = response.dragged_by(egui::PointerButton::Secondary)
+            || (response.hovered() && ui.input(|i| i.pointer.secondary_down()));
         // Free-fly right-mouse look.
         if self.mode == CameraMode::FreeFly {
             // Right-mouse drag is the primary look gesture. Left-drag is also
@@ -787,12 +791,8 @@ impl EditorApp {
             // picks, because egui only reports clicks when the pointer did not
             // move past the drag threshold).
             let left_look_drag = response.dragged_by(egui::PointerButton::Primary) && !alt;
-            let (look_down, delta) = ui.input(|input| {
-                (
-                    input.pointer.button_down(egui::PointerButton::Secondary) || left_look_drag,
-                    input.pointer.delta(),
-                )
-            });
+            let (look_down, delta) =
+                ui.input(|input| (looking || left_look_drag, input.pointer.delta()));
             if look_down && delta != egui::Vec2::ZERO {
                 self.fly.yaw += f64::from(delta.x) * 0.0035;
                 self.fly.pitch = (self.fly.pitch - f64::from(delta.y) * 0.0035)
@@ -819,7 +819,7 @@ impl EditorApp {
         if self.mode == CameraMode::FreeFly
             && !wants_keyboard
             && !ui.input(|i| i.modifiers.command)
-            && ui.input(|i| i.pointer.secondary_down())
+            && looking
         {
             let (forward, right, up) = ui.input(|input| {
                 let forward = axis(input.key_down(egui::Key::W), input.key_down(egui::Key::S));
@@ -1193,6 +1193,30 @@ impl EditorApp {
             self.guide(ui);
         }
         let viewport_rect = ui.available_rect_before_wrap();
+        if self.route.is_none() {
+            ui.painter()
+                .rect_filled(viewport_rect, 0.0, egui::Color32::from_rgb(14, 20, 30));
+            ui.vertical_centered(|ui| {
+                ui.add_space((viewport_rect.height() * 0.5 - 56.).max(0.));
+                ui.heading(tr(
+                    lang,
+                    "Drop a CSV or RW route here",
+                    "將 CSV 或 RW 路線拖放至此",
+                ));
+                ui.add_space(8.);
+                if ui.button(lang.tr("Open Route…")).clicked() {
+                    self.browser.show();
+                }
+                if !self.studio.tutorial.open
+                    && ui
+                        .button(tr(lang, "Tutorial    F1", "使用教學    F1"))
+                        .clicked()
+                {
+                    self.studio.tutorial.start();
+                }
+            });
+            return;
+        }
         let response = ui.allocate_rect(viewport_rect, egui::Sense::click_and_drag());
         let rect = response.rect;
         if rect.width() < 8.0 || rect.height() < 8.0 {
@@ -1232,23 +1256,6 @@ impl EditorApp {
                 }
             }
             self.registered_generation = generation;
-        }
-
-        if self.route.is_none() {
-            let painter = ui.painter_at(rect);
-            painter.rect_filled(rect, 0.0, egui::Color32::from_rgb(14, 20, 30));
-            painter.text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
-                if lang == Locale::En {
-                    "Open a CSV or RW route, or drop it here."
-                } else {
-                    "請開啟 CSV 或 RW 路線，或將檔案拖放至此。"
-                },
-                egui::FontId::proportional(17.0),
-                egui::Color32::from_gray(215),
-            );
-            return;
         }
 
         // Camera pose for this frame (before input) is used for picking; after
@@ -1377,13 +1384,17 @@ impl EditorApp {
     }
 
     fn draw_open_dialog(&mut self, ctx: &egui::Context) {
-        if let Some(path) = self
+        match self
             .browser
             .draw(ctx, self.locale, self.last_error.as_deref())
         {
-            if let Err(error) = self.load_route(&path, false) {
-                self.last_error = Some(format!("{error:#}"));
+            Some(BrowserAction::Load(path)) => {
+                if let Err(error) = self.load_route(&path, false) {
+                    self.last_error = Some(format!("{error:#}"));
+                }
             }
+            Some(BrowserAction::Tutorial) => self.studio.tutorial.start(),
+            None => {}
         }
     }
 }
@@ -1405,6 +1416,14 @@ impl EditorApp {
             self.open_terminal();
         }
         self.console.hotkeys(&ctx);
+        if ctx.input_mut(|i| local::consume_shortcut(i, egui::Modifiers::NONE, egui::Key::F1)) {
+            if self.browser.open {
+                self.browser.open = false;
+                self.studio.tutorial.start();
+            } else {
+                self.studio.tutorial.open ^= true;
+            }
+        }
         self.mode_before_ui = self.mode;
         self.poll_stream();
         self.upload_pending();
@@ -1459,6 +1478,7 @@ impl EditorApp {
         }
 
         self.shell(ui);
+        self.tutorial_panel(ui);
         self.console_panel(ui);
         self.history_keys(ui);
         let docked = self.route.is_some() && self.studio.table.open && !self.studio.table.floating;

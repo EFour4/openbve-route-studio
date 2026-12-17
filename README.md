@@ -80,14 +80,24 @@ Use **File → Open route…** to load a CSV or RW route. Route and train librar
 
 The following changes are in source builds. The v5.0.0 downloads still contain the original layout and 44 MCP tools.
 
+### In-app tutorial
+
+Press **F1** or choose **Help → Tutorial**. In the opening route chooser, **Tutorial** starts the first lesson. Follow the three numbered steps in the bottom panel, choose any of the 17 lessons from the list, or use **Current tool** to jump to a related lesson. Drag the top edge to resize the panel. **F1** hides it and preserves your place for this session.
+
+For a first exercise, open a route and choose **Move an object and undo**. Select a free object, press **F**, then **W**, and drag an axis. Press **Ctrl+Z** to restore the position. The tutorial uses the open document. Practice edits are real, so use **Save a copy…** for work you want to keep.
+
+![Moving an object with the tutorial open](docs/tutorial.png)
+
 ### Workspace and Outliner
 
 Use the chevrons at the top of the tool shelf to switch between icons and labels. Hover an icon to see the action and shortcut. Save your choice in **Edit → Preferences → Interface**. **T** still hides the whole shelf.
-The left dock switches between the route, asset catalogue and importer. Choose **Spline** for its controls. The turntable fits inside the dock. Preferences share the right side with the Inspector. Drag the dividers to resize either dock.
+The left dock switches between the route, asset catalogue and importer. Choose **Spline** for its controls. The turntable fits inside the dock. Drag the dividers to resize either dock.
+
+**Edit → Preferences** (**Ctrl+,**) opens a movable, resizable window by default. Choose **Dock right** to use the Inspector area or **Float** to bring the Inspector back. Choose **Apply & save preferences** to remember the layout.
 
 In **Route Outliner**, select **All entities** or a category such as free objects, walls, poles, rails, platforms or stops. Search the entire category by name, command or model path. **Nearby** uses distance from the last track-follow location. The list only draws the visible rows.
 
-![Docked asset preview and preferences](docs/workspace-docks.png)
+![Docked asset preview and floating Preferences](docs/workspace-docks.png)
 
 ### Convert a legacy BVE route
 
@@ -95,7 +105,7 @@ In **Route Outliner**, select **All entities** or a category such as free object
 2. Check the on-disk preview, station count, missing assets and warnings. Unsaved changes in the editor are excluded.
 3. Choose **Save new CSV…** for a UTF-8 copy. Use a writable `Railway/Route` folder outside protected UserData, with the corresponding `Object` and `Sound` folders beside `Route`. The converter leaves the original untouched and does not copy assets or overwrite files. Reopen the CSV to check the scene before using it.
 
-MCP `convert_legacy_route` previews a `path`. Supply `output_path` only to create a new CSV. This converts legacy RW notation. BVE5 scenarios are unsupported. The RW introduction becomes CSV comments and will not appear as a description in the simulator. In the KCR East Rail v2.5 test, Studio loaded 33.15 km and 12 stations. `Tr`, `Marker` and `Pattern` are preserved without simulation. See [openBVE editing gaps](docs/openbve-compatibility.md) for the upstream feature comparison.
+MCP `convert_legacy_route` previews a `path`. Supply `output_path` only to create a new CSV. This converts legacy RW notation. BVE5 scenarios are unsupported. The RW introduction becomes CSV comments and will not appear as a description in the simulator. In the KCR East Rail v2.5 test, Studio loaded 33.15 km and 12 stations. `Tr`, `Marker` and `Pattern` are preserved without simulation. The [openBVE editing inventory](docs/openbve-compatibility.md) lists all 46 Track command names without dedicated editing tools and covers partial support, train files, cab controls, sounds and models.
 
 ![KCR East Rail and the RW conversion preview](docs/legacy-route.png)
 

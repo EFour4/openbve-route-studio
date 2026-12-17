@@ -131,8 +131,13 @@ impl EditorApp {
 
     pub(super) fn right_dock(&mut self, ui: &mut egui::Ui, inspector: bool) {
         if self.studio.settings {
+            let docked = self.studio.prefs.dock_preferences;
             self.preferences(ui);
-        } else if let Some(converter) = &mut self.studio.converter {
+            if docked {
+                return;
+            }
+        }
+        if let Some(converter) = &mut self.studio.converter {
             let mut close = false;
             egui::Panel::right("legacy-converter")
                 .resizable(true)

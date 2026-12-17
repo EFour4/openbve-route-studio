@@ -513,6 +513,14 @@ impl EditorApp {
                 });
             })
         });
+        self.studio.tutorial.show(
+            ui,
+            l,
+            match &ed.doc {
+                Document::Mesh(_) => tutorial::Topic::Mesh,
+                Document::Animated(_) => tutorial::Topic::Animation,
+            },
+        );
         ed.controls(
             ui,
             l,
