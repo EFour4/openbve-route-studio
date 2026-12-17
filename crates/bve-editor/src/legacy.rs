@@ -112,7 +112,7 @@ pub(super) fn convert(source: &Path, destination: Option<&Path>) -> Result<Value
         warnings.push("Only the route is converted. Check relative Object, Sound and include paths in the new location. / 僅轉換路線。請檢查新位置的 Object、Sound 及引入檔案相對路徑。".to_owned());
     }
     if missing > 0 {
-        warnings.push(format!("Missing assets / 找不到的資產 · {missing}"));
+        warnings.push(format!("Missing assets / 找不到的物件檔 · {missing}"));
         for entry in assets.iter().filter(|entry| !entry.exists).take(3) {
             warnings.push(entry.resolved_path.display().to_string());
         }

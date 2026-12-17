@@ -19,7 +19,7 @@ impl Locale {
         let title = if self == Self::En {
             "openBVE 3D Route & Asset Studio"
         } else {
-            "openBVE 3D 路線及資產工作室"
+            "openBVE 3D 路線與物件工作室"
         };
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.into()));
     }
@@ -112,7 +112,7 @@ impl Locale {
             "Notice:" => "提示",
             "Dismiss" => "關閉",
             "Route Outliner" => "路線大綱",
-            "Filter label, raw command, asset path…" => "篩選名稱、原始指令或資產路徑…",
+            "Filter label, raw command, asset path…" => "篩選名稱、原始指令或物件路徑…",
             "Radius" => "半徑",
             "Inspector" => "屬性檢視器",
             "READ-ONLY · domain + lossless CST provenance" => "唯讀 · 物件資料與無損語法樹來源",
@@ -148,7 +148,7 @@ impl Locale {
             "— (procedural marker)" => "—（程序生成標記）",
             "loaded (empty geometry)" => "已載入（沒有幾何資料）",
             "pending streaming / upload" => "等待載入或上傳",
-            "unresolved (no asset file)" => "找不到資產檔案",
+            "unresolved (no asset file)" => "找不到物件檔",
             " · animated" => " · 動態物件",
             "Beacon.Type" => "應答器類型",
             "Beacon.Section" => "所屬閉塞區間",
@@ -172,7 +172,7 @@ impl Locale {
             "TrackPos (authored)" => "原始里程",
             "RailIndex" => "軌道編號",
             "Pose" => "位置及姿態",
-            "Asset" => "資產",
+            "Asset" => "物件",
             "Picked hit" => "點選結果",
             "File" => "檔案",
             "Line (1-based)" => "行號（由 1 起）",
@@ -181,7 +181,7 @@ impl Locale {
             "Extent" => "路線長度",
             "Entities" => "物件數目",
             "Composition" => "物件分類",
-            "Assets" => "資產",
+            "Assets" => "資源",
             "Startup" => "啟動時間",
             "Camera" => "鏡頭",
             "FreeObj" => "自由物件",
@@ -233,7 +233,7 @@ impl Locale {
             "Doors" => "開門方向",
             "System" => "信號系統",
             "Stop duration" => "停站時間",
-            "asset mesh" => "資產網格",
+            "asset mesh" => "物件網格",
             "procedural marker" => "程序生成標記",
             "procedural rail ribbon" => "程序生成軌道",
             _ => key,

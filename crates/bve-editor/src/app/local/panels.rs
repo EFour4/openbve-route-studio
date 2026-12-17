@@ -197,7 +197,7 @@ impl Editor {
             Save => self.review(self.path.clone(), false)?,
             Copy | Replace => {
                 let mut dialog =
-                    rfd::FileDialog::new().set_title(tr(l, "Save new asset", "另存新資產"));
+                    rfd::FileDialog::new().set_title(tr(l, "Save new asset", "另存新物件"));
                 if let Some(dir) = self.path.parent() {
                     dialog = dialog.set_directory(dir);
                 }
@@ -252,16 +252,16 @@ impl Editor {
             (
                 Undo,
                 t("Undo", "復原"),
-                t("Ctrl+Z · Undo asset edit", "Ctrl+Z · 復原資產變更"),
+                t("Ctrl+Z · Undo asset edit", "Ctrl+Z · 復原物件變更"),
             ),
             (
                 Redo,
                 t("Redo", "重做"),
-                t("Ctrl+Y · Restore asset edit", "Ctrl+Y · 重做資產變更"),
+                t("Ctrl+Y · Restore asset edit", "Ctrl+Y · 重做物件變更"),
             ),
             (
                 Save,
-                t("Save asset", "儲存資產"),
+                t("Save asset", "儲存物件"),
                 t(
                     "Ctrl+S · Review edits to the shared source",
                     "Ctrl+S · 檢視共用來源的修改",
@@ -269,7 +269,7 @@ impl Editor {
             ),
             (
                 Copy,
-                t("Save as…", "另存新資產…"),
+                t("Save as…", "另存新物件…"),
                 t(
                     "Write a copy and continue editing this source",
                     "儲存副本並繼續編輯目前來源",
@@ -545,7 +545,7 @@ impl EditorApp {
             let mut cancel = matches!(action, Some(Cancel));
             egui::Modal::new("review-asset".into()).show(&ctx, |ui| {
                 ui.set_width(660.);
-                ui.heading(t("Review asset changes", "確認資產變更"));
+                ui.heading(t("Review asset changes", "確認物件變更"));
                 ui.label(r.destination.display().to_string());
                 if r.replace {
                     ui.label(t(
@@ -570,7 +570,7 @@ impl EditorApp {
                         Color32::GOLD,
                         t(
                             "UserData is protected. Saving here changes your library.",
-                            "UserData 受唯讀保護，在此儲存將修改共用資產庫。",
+                            "UserData 受唯讀保護，在此儲存將修改共用物件庫。",
                         ),
                     );
                 }
@@ -594,7 +594,7 @@ impl EditorApp {
             }
         } else if ed.leaving && ed.dirty() {
             egui::Modal::new("discard-asset".into()).show(&ctx, |ui| {
-                ui.heading(t("Unsaved asset edits", "資產變更尚未儲存"));
+                ui.heading(t("Unsaved asset edits", "物件變更尚未儲存"));
                 ui.label(t(
                     "Return to the editor to save or review your changes.",
                     "可返回編輯器檢視變更或另存副本。",

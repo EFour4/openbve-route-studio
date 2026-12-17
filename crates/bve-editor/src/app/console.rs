@@ -522,7 +522,7 @@ impl StudioConsole {
                 t("Info", "資訊"),
                 t("Warnings", "警告"),
                 t("Errors", "錯誤"),
-                t("Assets", "資產"),
+                t("Assets", "資源"),
                 "GPU",
                 "MCP",
             ]

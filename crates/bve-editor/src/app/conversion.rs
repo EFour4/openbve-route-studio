@@ -69,7 +69,7 @@ impl Converter {
         ui.label(local!(
             l,
             "{} stations · {} commands · {} assets",
-            "{} 個車站 · {} 項指令 · {} 項資產",
+            "{} 個車站 · {} 項指令 · {} 個物件檔",
             report["stations"],
             report["commands"],
             report["assets"]
@@ -87,7 +87,7 @@ impl Converter {
         ui.label(local!(
             l,
             "{} warnings · {} missing assets",
-            "{} 項警告 · {} 項缺少的資產",
+            "{} 項警告 · 缺少 {} 個物件檔",
             report["warning_count"],
             report["missing_assets"]
         ));

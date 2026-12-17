@@ -1639,7 +1639,7 @@ fn asset_lines(
         local!(
             lang,
             "{} · table {} · index {}",
-            "{} · 資產表 {} · 編號 {}",
+            "{} · 物件表 {} · 編號 {}",
             asset.exists,
             asset.table.as_deref().unwrap_or("—"),
             asset
@@ -1884,7 +1884,7 @@ fn route_summary(ui: &mut egui::Ui, route: &LoadedRoute, app: &EditorApp) {
                         local!(
                             lang,
                             "{} ({} placements · {} procedural instances · {} unique assets)",
-                            "{}（{} 個放置物件 · {} 個程序實例 · {} 項相異資產）",
+                            "{}（{} 個放置物件 · {} 個程序實例 · {} 個不同的物件檔）",
                             counts.entities,
                             counts.placements,
                             counts.procedural_instances,
@@ -1998,7 +1998,7 @@ pub fn run_gui(route: Option<PathBuf>) -> Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1600.0, 900.0])
             .with_min_inner_size([1080.0, 680.0])
-            .with_title("openBVE 3D 路線及資產工作室"),
+            .with_title("openBVE 3D 路線與物件工作室"),
         ..eframe::NativeOptions::default()
     };
     // Some panoramic skies exceed wgpu's 8192 default.
@@ -2014,7 +2014,7 @@ pub fn run_gui(route: Option<PathBuf>) -> Result<()> {
         });
     }
     let result = eframe::run_native(
-        "openBVE 3D 路線及資產工作室",
+        "openBVE 3D 路線與物件工作室",
         native_options,
         Box::new(move |cc| {
             let wgpu_state = cc
