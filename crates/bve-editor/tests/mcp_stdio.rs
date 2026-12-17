@@ -64,7 +64,7 @@ fn stdio_round_trip() -> Result<()> {
     );
     assert_eq!(send("resources/unsubscribe", notice)?, json!({}));
     let tools = send("tools/list", json!({}))?;
-    assert_eq!(tools["tools"].as_array().map(Vec::len), Some(44));
+    assert_eq!(tools["tools"].as_array().map(Vec::len), Some(45));
     let mut call = |name: &str, args: Value| -> Result<Value> {
         let r = send("tools/call", json!({"name":name,"arguments":args}))?;
         ensure!(r["isError"] == false, "{name} failed: {r}");

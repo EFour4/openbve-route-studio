@@ -45,7 +45,7 @@ def start(folder, bridge=None):
     proc.stdin.write(json.dumps(rpc(None, "notifications/initialized")) + "\n")
     assert send("ping") == {}
     advertised = {t["name"] for t in send("tools/list")["tools"]}
-    assert len(advertised) == 44
+    assert len(advertised) == 45
     used = set()
     print("MCP", version, "tools", len(advertised), flush=True)
 
@@ -138,7 +138,18 @@ with tempfile.TemporaryDirectory() as tmp:
             assert call("get_editor_status")["route"] is None, (
                 "Requires a fresh bridge fixture"
             )
+        legacy = root / "Old.rw"
+        legacy.write_text("[Railway]\n0 @Sta(Depot)@Stop(0)\n100 @Curve(0)\n", encoding="utf8")
+        converted = root / "Converted.csv"
+        assert call("convert_legacy_route", path=str(legacy))["dry_run"]
+        assert not converted.exists()
+        result = call("convert_legacy_route", path=str(legacy), output_path=str(converted))
+        assert converted.is_file() and not result["dry_run"] and result["stations"] == 1
+        call("convert_legacy_route", reject=True, path=str(legacy), output_path=str(converted))
         call("open_route", path=str(path))
+        for category in ("objects", "walls", "poles", "rails", "dikes", "forms", "cracks", "roofs", "ground", "limits", "stops", "all", "stations"):
+            view = call("configure_workspace", outliner=category, icon_only=category != "stations")
+            assert view["outliner"] == category and view["icon_only"] == (category != "stations")
         call("reload")
         print(wait_ready()["adapter"])
         resources = send("resources/list")["resources"]

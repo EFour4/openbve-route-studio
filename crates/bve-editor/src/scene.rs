@@ -1487,6 +1487,15 @@ impl<'a> SceneBuilder<'a> {
 
     fn build_auxiliary(&mut self) {
         let mut grounds = self.index.grounds.iter().peekable();
+        // Until Track.Ground changes it, openBVE uses ground cycle 0 or
+        // Structure.Ground(0). There is no track command to edit in this case.
+        let initial = StructureId(0);
+        let has_default = self.index.ground_cycles.contains_key(&initial)
+            || self
+                .index
+                .assets
+                .structure(StructureKind::Ground, initial)
+                .is_some();
         let mut active_ground = None;
         for block in 0..=self.max_block {
             while grounds
@@ -1499,12 +1508,23 @@ impl<'a> SceneBuilder<'a> {
             if !self.has_length(block_start) {
                 continue;
             }
-            let Some(ground) = active_ground else {
+            if active_ground.is_none() && !has_default {
                 continue;
-            };
-            let structure = cycle_member(&self.index.ground_cycles, ground.structure, block);
-            let provenance = self.command_provenance(ground.origin, "Track.Ground");
+            }
+            let structure = cycle_member(
+                &self.index.ground_cycles,
+                active_ground.map_or(initial, |g| g.structure),
+                block,
+            );
             let resolved = self.structure_asset(StructureKind::Ground, structure);
+            let (provenance, source_pos) = if let Some(ground) = active_ground {
+                (
+                    self.command_provenance(ground.origin, "Track.Ground"),
+                    ground.track_pos.0,
+                )
+            } else {
+                (resolved.declaration.clone().unwrap_or_default(), 0.)
+            };
             if resolved.key.is_none() {
                 self.missing_assets += 1;
             }
@@ -1531,7 +1551,7 @@ impl<'a> SceneBuilder<'a> {
                 Layer::Scenery,
                 label,
                 block_start,
-                ground.track_pos.0,
+                source_pos,
                 0,
                 None,
                 provenance,
@@ -2404,6 +2424,34 @@ With Track
         let mut layers = LayerVisibility::default();
         *layers.toggle_mut(Layer::Scenery) = false;
         assert!(!layers.scenery);
+    }
+
+    #[test]
+    fn legacy_ground_starts_below_the_sleeper_and_switches_at_command() -> anyhow::Result<()> {
+        let text="[Object]\nGround(0)=Grass.b3d\nGround(1)=River.b3d\n[Railway]\n0 @Height(0)\n25 @Ground(1)\n50 @Curve(0)";
+        for (name, source) in [
+            ("station.rw", text.to_owned()),
+            ("station.csv", bve_core::rw::to_csv(text)),
+        ] {
+            let doc = RouteDocument::from_text(name, &source)?;
+            let scene = RouteScene::build(&doc)?;
+            let grounds: Vec<_> = scene.entities_of_kind(EntityKind::Ground).collect();
+            assert_eq!(grounds.len(), 2);
+            assert!(grounds[0].label.contains("Ground 0"));
+            assert!(grounds[1].label.contains("Ground 1"));
+            assert!(
+                (scene
+                    .spline
+                    .follow(TrackPos(0.))
+                    .ok_or_else(|| anyhow::anyhow!("missing first block"))?
+                    .ground_height
+                    .0
+                    - 0.3)
+                    .abs()
+                    < 1e-9
+            );
+        }
+        Ok(())
     }
 
     #[test]

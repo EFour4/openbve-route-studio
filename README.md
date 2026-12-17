@@ -10,9 +10,25 @@ Explore, edit and preview openBVE routes in a native bilingual 3D editor.
 Inspect assets, lay out track, test platform doors and compare services on a
 time–distance diagram. Review the changed source lines before saving.
 
+> [!WARNING]
+> **Early release. Expect bugs.** Work on a copy of your route and shared assets.
+> [Report a bug in GitHub Issues](https://github.com/EFour4/openbve-route-studio/issues/new).
+> Include the Studio version or commit, OS, GPU, steps to reproduce, and expected and actual results.
+> **Help → Copy diagnostics** can help. Remove private paths and share only files you have permission to distribute.
+
+## System requirements
+
+| Component | What you need |
+| --- | --- |
+| Desktop | Windows x64, macOS on Apple Silicon or Intel, or Linux x64 with X11 or Wayland. Mac and Linux builds are experimental. |
+| Graphics | A wgpu-compatible adapter and driver. Use Vulkan or Direct3D 12 on Windows, Metal on macOS, or Vulkan on Linux. The editor and offscreen rendering both require a working adapter. |
+| Display | The window minimum is 1080 × 680 logical points. A 1600 × 900 workspace at 100% scale gives the docks and viewport more room. |
+| Memory and storage | Allow space for route packs, textures, backups and converted copies. Requirements depend on the route. No minimum RAM or VRAM has been measured. |
+| Content | Supply your own route and its Object, Sound and train libraries. Install a CJK font for Traditional Chinese. Rust is only needed when building from source. |
+
 ## Milestone status
 
-**[Download v5.0.0](https://github.com/EFour4/openbve-route-studio/releases/tag/v5.0.0)** · [Local mesh and animation editing](#milestone-5--local-asset-editing) · [44 MCP tools and six resources](#inspect-preview-and-save)
+**[Download v5.0.0](https://github.com/EFour4/openbve-route-studio/releases/tag/v5.0.0)** · [Local mesh and animation editing](#milestone-5--local-asset-editing) · [45 MCP tools and six resources on main](#inspect-preview-and-save)
 
 | Platform | Package and launch |
 | --- | --- |
@@ -58,9 +74,30 @@ cargo run --release -p bve-editor -- --route "path/to/route.csv" --headless-chec
 
 Start the editor with the first two commands. The third runs a separate
 offscreen check after you replace the example path with a local CSV.
-Use **File → Open route…** to load a route for editing. The file picker also
-accepts `.rw` files, but legacy INI-style `[Track]` sections are preserved
-as text only. Route and train libraries are supplied separately.
+Use **File → Open route…** to load a CSV or RW route. Route and train libraries are supplied separately.
+
+## On main since v5.0.0
+
+The following changes are in source builds. The v5.0.0 downloads still contain the original layout and 44 MCP tools.
+
+### Workspace and Outliner
+
+Use the chevrons at the top of the tool shelf to switch between icons and labels. Hover an icon to see the action and shortcut. Save your choice in **Edit → Preferences → Interface**. **T** still hides the whole shelf.
+The left dock switches between the route, asset catalogue and importer. Choose **Spline** for its controls. The turntable fits inside the dock. Preferences share the right side with the Inspector. Drag the dividers to resize either dock.
+
+In **Route Outliner**, select **All entities** or a category such as free objects, walls, poles, rails, platforms or stops. Search the entire category by name, command or model path. **Nearby** uses distance from the last track-follow location. The list only draws the visible rows.
+
+![Docked asset preview and preferences](docs/workspace-docks.png)
+
+### Convert a legacy BVE route
+
+1. Open an old `.rw` file with `[Object]` and `[Railway]` or `[Track]` sections. Choose **File → Convert legacy BVE route…**. You can also choose a file directly from this command.
+2. Check the on-disk preview, station count, missing assets and warnings. Unsaved changes in the editor are excluded.
+3. Choose **Save new CSV…** for a UTF-8 copy. Use a writable `Railway/Route` folder outside protected UserData, with the corresponding `Object` and `Sound` folders beside `Route`. The converter leaves the original untouched and does not copy assets or overwrite files. Reopen the CSV to check the scene before using it.
+
+MCP `convert_legacy_route` previews a `path`. Supply `output_path` only to create a new CSV. This converts legacy RW notation. BVE5 scenarios are unsupported. The RW introduction becomes CSV comments and will not appear as a description in the simulator. In the KCR East Rail v2.5 test, Studio loaded 33.15 km and 12 stations. `Tr`, `Marker` and `Pattern` are preserved without simulation. See [openBVE editing gaps](docs/openbve-compatibility.md) for the upstream feature comparison.
+
+![KCR East Rail and the RW conversion preview](docs/legacy-route.png)
 
 **Architecture** — `bve-core` maintains the lossless route syntax tree and
 track geometry. `bve-formats` reads meshes, materials and animation formulas.
@@ -308,7 +345,7 @@ Change the executable path for another checkout. For direct mode use
 
 #### Inspect, preview and save
 
-The current workspace exposes **44 tools and six resources**.
+The current workspace exposes **45 tools and six resources**.
 The URIs are `bve://logs/latest`, `bve://route/summary`, `bve://route/warnings`,
 `bve://route/stations`, `bve://editor/selection` and `bve://asset/reload`.
 
@@ -328,6 +365,7 @@ the GUI. MCP clients can inspect them with `inspect_asset_mesh`.
 | `inspect_block_entities` | Pass inclusive `start_m` and `end_m` for scene entities and source commands. |
 | `select_entity`, `clear_selection`, `pick_viewport` | Select by scene entity `id`, clear the Inspector, or pick a pixel using `x`, `y`, `width` and `height`. A miss clears the selection. |
 | `set_camera` | Choose `mode` from `free`, `orbit`, `cab`, `chase`, `focus` (selection) or `station` (name). Free and orbit positions use native left-handed metres and angles in degrees. |
+| `convert_legacy_route` | Preview an RW file with `path` or write a new openBVE CSV with `output_path`. |
 | `configure_view`, `configure_workspace` | Adjust draw distance, exposure, overlays or layers. Switch workspace, timetable tab, console, snapping or Outliner settings. Changes apply to this session. |
 | `set_playback`, `animation_bench`, `preview_signal` | Set time, play state, speed or doors. Override a selected animation's inputs. Preview an `aspect` on a zero-based `section`, using 0 to reset the aspect. |
 | `get_timetable`, `edit_timetable` | Inspect schedules, stop points, train directives and services. Apply an array of `edits` as one transaction. |
@@ -474,6 +512,8 @@ and culls back faces of single-sided meshes. Occlusion culling of entire
 objects is not implemented. The draw distance stays unchanged during playback.
 
 ### Verification
+
+**Main branch · 17 December 2026.** On Windows the workspace suite passed 506 tests with seven skipped by default. Separate MCP runs covered all 45 tools and six resources over stdio and the GUI bridge (176 requests each). On an RTX 5070 Ti, KCR East Rail v2.5 loaded all 181 assets with zero wgpu validation errors. Studio produced identical track frames and 1280 × 720 PNGs from the original RW and the exported CSV at 9.7 and 32.6 km. These checks cover Studio playback geometry only. Verify the converted route in openBVE before distributing it.
 
 **Milestone 5** was checked on Windows with an RTX 5070 Ti using Vulkan.
 The workspace suite passed 498 tests with five opt-in tests or examples skipped.
@@ -1493,7 +1533,7 @@ local content):
   (9.7–57.5 km extents, 6 Big5 / 1 UTF-8 / 1 UTF-8 BOM; 4 routes exercise
   includes, up to 12 files). All 8 roots re-encoded byte-for-byte identically.
   **7,550 / 7,614** declared asset entries resolved to files. A legacy `.rw`
-  file also round-tripped byte-exactly as text (preserved only).
+  file also round-tripped byte-exactly as text during that earlier check. See [current RW support](#convert-a-legacy-bve-route).
 - **Mesh assets:** **18,265 / 18,265** CSV/B3D files under `Railway/Object` read
   and validated; **6,362 / 6,362** meshes referenced by the eight probe routes
   read and validated (1,348 of the full library needed the compatibility read
@@ -1552,10 +1592,7 @@ discovery addition.
   and are measured on the RTX 5070 Ti; no lower-end GPU benchmark is claimed.
 - On Windows, close any running copy of `target\release\bve-editor.exe` before
   rebuilding it. Windows can deny access when Cargo replaces the executable.
-- Route loading semantically parses CSV/`With`-style routes (including `[Track]`-free
-  legacy CSV). Old INI-style `.rw` files are preserved byte-for-byte as CST text but their
-  legacy `[Track]` semantics are not converted; the one real `.rw` probe therefore
-  has zero recognized commands. `.csv` is the supported route syntax.
+- Legacy RW import covers the supported route commands. Check conversion warnings for unsupported extensions and inspect the converted route before driving.
 - UTF-16 with a BOM is accepted on read for mesh and `.animated` assets, but the recorded
   encoding model and route pipeline remain the required UTF-8/Big5/Shift-JIS set.
 - CSV/B3D material fields are a subset of the shared `Material`; OBJ-only emissive/opacity

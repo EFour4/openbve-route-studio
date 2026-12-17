@@ -108,6 +108,8 @@ impl CstExpr {
 /// terminator.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CstLine {
+    #[serde(default)]
+    rw: bool,
     exprs: Vec<CstExpr>,
     terminator: String,
 }
@@ -141,7 +143,7 @@ impl CstLine {
 
     fn write_content(&self, out: &mut String) {
         for (index, expr) in self.exprs.iter().enumerate() {
-            if index > 0 {
+            if index > 0 && !self.rw {
                 out.push(',');
             }
             out.push_str(&expr.raw);
@@ -156,6 +158,8 @@ pub struct CstFile {
     path: PathBuf,
     encoding: TextEncoding,
     bom: bool,
+    #[serde(default)]
+    pub(crate) rw: bool,
     lines: Vec<CstLine>,
 }
 
@@ -179,11 +183,15 @@ impl CstFile {
             encoding
         };
 
+        let rw = path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("rw"))
+            && crate::rw::is_legacy(body);
         let mut lines = Vec::new();
         let mut rest = body;
         while !rest.is_empty() {
             let (content, terminator, consumed) = split_line(rest);
-            let exprs = split_expressions(content)
+            let exprs = split_expressions(content, rw)
                 .into_iter()
                 .map(|raw| CstExpr {
                     id: allocator.alloc_node(),
@@ -192,6 +200,7 @@ impl CstFile {
                 })
                 .collect();
             lines.push(CstLine {
+                rw,
                 exprs,
                 terminator: terminator.to_owned(),
             });
@@ -203,6 +212,7 @@ impl CstFile {
             path,
             encoding,
             bom,
+            rw,
             lines,
         };
         file.refresh_spans();
@@ -288,7 +298,11 @@ impl CstFile {
                     .iter()
                     .map(|expr| expr.raw.len())
                     .sum::<usize>()
-                    .saturating_add(line.exprs.len().saturating_sub(1))
+                    .saturating_add(if line.rw {
+                        0
+                    } else {
+                        line.exprs.len().saturating_sub(1)
+                    })
                     .saturating_add(line.terminator.len())
             })
             .sum::<usize>();
@@ -389,7 +403,7 @@ impl CstFile {
         terminator: &str,
         allocator: &mut IdAllocator,
     ) -> Vec<CstNodeId> {
-        let exprs = split_expressions(content)
+        let exprs = split_expressions(content, self.rw)
             .into_iter()
             .map(|raw| CstExpr {
                 id: allocator.alloc_node(),
@@ -402,6 +416,7 @@ impl CstFile {
         self.lines.insert(
             at,
             CstLine {
+                rw: self.rw,
                 exprs,
                 terminator: terminator.to_owned(),
             },
@@ -462,7 +477,7 @@ impl CstFile {
         let mut offset = if self.bom { '\u{feff}'.len_utf8() } else { 0 };
         for line in &mut self.lines {
             for (expr_index, expr) in line.exprs.iter_mut().enumerate() {
-                if expr_index > 0 {
+                if expr_index > 0 && !line.rw {
                     offset = offset.saturating_add(1);
                 }
                 let end = offset.saturating_add(expr.raw.len());
@@ -494,7 +509,10 @@ fn split_line(text: &str) -> (&str, &str, usize) {
 
 /// Splits a physical line into openBVE expressions. Commas inside parentheses
 /// are part of the expression, not statement separators.
-fn split_expressions(content: &str) -> Vec<&str> {
+fn split_expressions(content: &str, rw: bool) -> Vec<&str> {
+    if rw {
+        return crate::rw::split_line(content);
+    }
     let bytes = content.as_bytes();
     let mut expressions = Vec::new();
     let mut depth = 0_i32;

@@ -69,11 +69,20 @@ pub fn parse_invocation(raw: &str) -> Option<Invocation> {
     }
 
     let bytes = raw.as_bytes();
-    let first = bytes[core_start];
+    let rw = bytes[core_start] == b'@';
+    let name_start = if rw {
+        core_start + 1 + gap_len(&raw[core_start + 1..core_end])
+    } else {
+        core_start
+    };
+    if name_start >= core_end {
+        return None;
+    }
+    let first = bytes[name_start];
     if !(first.is_ascii_alphabetic() || first == b'.') {
         return None;
     }
-    let mut name_end = core_start + 1;
+    let mut name_end = name_start + 1;
     while name_end < core_end {
         let byte = bytes[name_end];
         if byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'.' {
@@ -84,7 +93,7 @@ pub fn parse_invocation(raw: &str) -> Option<Invocation> {
     }
     // Train.Timetable(3).Day and .Timetable(3).Night have an indexed head
     // followed by a filename argument, unlike a parenthesised function call.
-    if raw[core_start..name_end]
+    if raw[name_start..name_end]
         .to_ascii_lowercase()
         .ends_with("timetable")
         && bytes.get(name_end) == Some(&b'(')
@@ -100,12 +109,16 @@ pub fn parse_invocation(raw: &str) -> Option<Invocation> {
                     .count();
         }
     }
-    let raw_name = &raw[core_start..name_end];
+    let raw_name = &raw[name_start..name_end];
     if raw_name == "." || raw_name.ends_with('.') {
         return None;
     }
 
-    let after_ws = name_end + gap_len(&raw[name_end..core_end]);
+    let mut after_ws = name_end + gap_len(&raw[name_end..core_end]);
+    if bytes.get(after_ws) == Some(&b'=') {
+        after_ws += 1;
+        after_ws += gap_len(&raw[after_ws..core_end]);
+    }
     let mut args = Vec::new();
     let mut args_start = None;
     let mut args_end = None;
@@ -118,20 +131,20 @@ pub fn parse_invocation(raw: &str) -> Option<Invocation> {
         }
         let inner_start = after_ws + 1;
         if !raw[inner_start..close].trim().is_empty() {
-            args = split_arguments(raw, inner_start, close);
+            args = split_arguments(raw, inner_start, close, rw);
         }
         args_start = Some(inner_start);
         args_end = Some(close);
         parenthesized = true;
     } else if after_ws < core_end {
-        args = split_arguments(raw, after_ws, core_end);
+        args = split_arguments(raw, after_ws, core_end, rw);
         args_start = Some(after_ws);
         args_end = Some(core_end);
     }
 
     Some(Invocation {
         name: raw_name.to_owned(),
-        name_start: core_start,
+        name_start,
         name_end,
         args,
         args_start,
@@ -184,13 +197,18 @@ pub fn replace_argument(
         return Some(out);
     }
 
+    let separator = if raw.trim_start().starts_with('@') {
+        ", "
+    } else {
+        "; "
+    };
     let existing = invocation.args.len();
     let Some(args_end) = invocation.args_end else {
         let mut out = String::with_capacity(raw.len().saturating_add(value.len() + arg_index + 1));
         out.push_str(&raw[..invocation.core_end]);
         out.push(' ');
         for _ in 0..arg_index {
-            out.push_str("; ");
+            out.push_str(separator);
         }
         out.push_str(value);
         out.push_str(&raw[invocation.core_end..]);
@@ -201,11 +219,11 @@ pub fn replace_argument(
     out.push_str(&raw[..args_end]);
     if existing == 0 {
         for _ in 0..arg_index {
-            out.push_str("; ");
+            out.push_str(separator);
         }
     } else {
         for _ in existing..=arg_index {
-            out.push_str("; ");
+            out.push_str(separator);
         }
     }
     out.push_str(value);
@@ -217,7 +235,7 @@ fn gap_len(text: &str) -> usize {
     text.len().saturating_sub(text.trim_start().len())
 }
 
-fn split_arguments(raw: &str, start: usize, end: usize) -> Vec<ArgToken> {
+fn split_arguments(raw: &str, start: usize, end: usize, rw: bool) -> Vec<ArgToken> {
     let mut args = Vec::new();
     let mut depth = 0_i32;
     let mut segment_start = start;
@@ -226,7 +244,7 @@ fn split_arguments(raw: &str, start: usize, end: usize) -> Vec<ArgToken> {
         match ch {
             '(' => depth = depth.saturating_add(1),
             ')' => depth = depth.saturating_sub(1),
-            ';' | '；' if depth == 0 => {
+            ch if depth == 0 && (matches!(ch, ';' | '；') || (rw && ch == ',')) => {
                 args.push(arg_token(raw, segment_start, index));
                 segment_start = index + ch.len_utf8();
             }

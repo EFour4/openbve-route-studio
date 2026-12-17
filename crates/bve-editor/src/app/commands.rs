@@ -530,6 +530,10 @@ impl EditorApp {
             );
         }
         match name {
+            "convert_legacy_route" => legacy::convert(
+                Path::new(text(a, "path")?),
+                a["output_path"].as_str().map(Path::new),
+            ),
             "inspect_asset_mesh" => self.inspect_asset_mesh(a),
             "asset_reload" => Ok(self.reload_notice.clone()),
             "get_editor_status" => Ok(self.status()),

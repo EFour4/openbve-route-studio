@@ -14,6 +14,7 @@ pub(super) fn tr<'a>(l: Locale, en: &'a str, zh: &'a str) -> &'a str {
 #[serde(default)]
 pub(super) struct Prefs {
     pub ui_scale: f32,
+    pub icon_only: bool,
     pub protect: bool,
     switch_copy: bool,
     pub blender: String,
@@ -33,6 +34,7 @@ impl Default for Prefs {
     fn default() -> Self {
         Self {
             ui_scale: 1.,
+            icon_only: false,
             protect: true,
             switch_copy: true,
             blender: String::new(),
@@ -62,12 +64,13 @@ fn config() -> PathBuf {
 pub(super) struct Studio {
     pub prefs: Prefs,
     pub settings: bool,
+    pub converter: Option<conversion::Converter>,
     pub select: bool,
     pub cursor: Option<(f64, u32)>,
     pub page: usize,
     filter: String,
     category: usize,
-    shelf: bool,
+    pub(super) shelf: bool,
     pub copy_root: Option<(PathBuf, PathBuf)>,
     pub switch_copy: bool,
     pub play: bool,
@@ -161,7 +164,8 @@ impl EditorApp {
         self.studio.distance = 5.;
         self.studio.time = 66428.;
     }
-    fn preferences(&mut self, ctx: &egui::Context) {
+    pub(super) fn preferences(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
         let locale = self.locale;
         let t = |a, b| tr(locale, a, b);
         let categories = [
@@ -176,37 +180,42 @@ impl EditorApp {
         ];
         let st = &mut self.studio;
         let p = &mut st.prefs;
-        egui::Window::new(t("Preferences", "偏好設定"))
-            .id("preferences".into())
-            .default_pos([390., 200.])
-            .open(&mut st.settings)
-            .default_width(650.)
-            .show(ctx, |ui| {
-                ui.horizontal_top(|ui| {
-                    ui.vertical(|ui| {
-                        ui.set_width(168.);
+        egui::Panel::right("prefs-dock")
+            .resizable(true)
+            .default_size(394.)
+            .size_range(310.0..=540.0)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.heading(t("Preferences", "偏好設定"));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button(t("Close", "關閉")).clicked() {
+                            st.settings = false;
+                        }
+                    });
+                });
+                egui::ComboBox::from_id_salt("settings-page")
+                    .width(ui.available_width())
+                    .selected_text(categories[st.category])
+                    .show_ui(ui, |ui| {
                         ui.add(
                             egui::TextEdit::singleline(&mut st.filter)
                                 .hint_text(t("Search…", "搜尋…")),
                         );
                         for (i, label) in categories.iter().enumerate() {
                             if label.to_lowercase().contains(&st.filter.to_lowercase())
-                                && ui
-                                    .add_sized(
-                                        [168., 29.],
-                                        egui::Button::selectable(st.category == i, *label),
-                                    )
-                                    .clicked()
+                                && ui.selectable_value(&mut st.category, i, *label).clicked()
                             {
-                                st.category = i
+                                st.filter.clear();
                             }
                         }
                     });
-                    ui.separator();
-                    ui.vertical(|ui| {
-                        ui.set_min_size(egui::vec2(430., 274.));
-                        ui.heading(categories[st.category]);
-                        ui.separator();
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .id_salt(("prefs", st.category))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.spacing_mut().text_edit_width = (ui.available_width() - 104.).max(100.);
                         match st.category {
                             0 => {
                                 ui.horizontal(|ui| {
@@ -222,6 +231,10 @@ impl EditorApp {
                                             ui.selectable_value(&mut p.english, true, "English");
                                         });
                                 });
+                                ui.checkbox(
+                                    &mut p.icon_only,
+                                    t("Icons only on tool shelf", "工具列只顯示圖示"),
+                                );
                                 ui.group(|ui| {
                                     ui.label(t(
                                         "Interface scale · relative to system DPI",
@@ -253,7 +266,7 @@ impl EditorApp {
                                     });
                                     if percent != p.ui_scale * 100. {
                                         p.ui_scale = percent / 100.;
-                                        typography(ctx, p.ui_scale);
+                                        typography(&ctx, p.ui_scale);
                                     }
                                 });
                                 ui.checkbox(&mut p.compass, t("Navigation compass", "視角指南針"));
@@ -393,7 +406,7 @@ impl EditorApp {
                                 } else {
                                     Locale::ZhHantHk
                                 };
-                                self.locale.select(ctx);
+                                self.locale.select(&ctx);
                                 self.settings.exposure = p.exposure;
                                 self.settings.sky = p.sky;
                                 self.fly_speed = p.fly;
@@ -403,7 +416,6 @@ impl EditorApp {
                             }
                         }
                     });
-                });
             });
     }
     pub(super) fn start_crossover(&mut self) {
@@ -426,9 +438,11 @@ impl EditorApp {
         self.work.gizmo.handles = i == 1;
         self.work.colors = i == 2;
         self.work.palette = i == 5;
+        self.studio.objects.import = false;
+        self.studio.preview = None;
         self.studio.table.open = i == 3;
         self.studio.table.floating = false;
-        self.studio.objects.spline = i == 4;
+        self.studio.objects.spline = i == 4 && self.route.is_some();
         self.studio.objects.pick_end = false;
         self.studio.objects.ready = false;
         self.studio.objects.commit = false;
@@ -463,6 +477,7 @@ impl EditorApp {
                                 vec![
                                     (0, t("Open route…", "開啟路線…")),
                                     (14, l.tr("Reload")),
+                                    (20, t("Convert legacy BVE route…", "轉換舊版 BVE 路線…")),
                                     (1, t("Review and save…", "檢視變更並儲存…")),
                                     (2, t("Import / Convert 3D Object…", "匯入／轉換 3D 物件…")),
                                 ],
@@ -522,6 +537,7 @@ impl EditorApp {
                                         ui.close();
                                         match id {
                                             0 => self.browser.show(),
+                                            20 => self.open_converter(),
                                             18 => self.open_terminal(),
                                             19 => self.console.open ^= true,
                                             14 => {
@@ -545,7 +561,10 @@ impl EditorApp {
                                                 self.work.diff =
                                                     self.route.as_ref().map(|r| r.history.diff())
                                             }
-                                            2 => self.studio.objects.import = true,
+                                            2 => {
+                                                self.workspace(5);
+                                                self.studio.objects.import = true;
+                                            }
                                             3 | 4 => {
                                                 if let Err(e) = self.history_step(id == 4) {
                                                     self.last_error = Some(e.to_string())
@@ -559,7 +578,7 @@ impl EditorApp {
                                             }
                                             6 => self.studio.shelf ^= true,
                                             7 => self.settings.visibility.show_grid ^= true,
-                                            8 | 12 => self.work.palette = true,
+                                            8 | 12 => self.workspace(5),
                                             9 => {
                                                 self.workspace(2);
                                                 self.work.placing = Some(-1)
@@ -776,10 +795,11 @@ impl EditorApp {
                 ),
             ),
         ];
+        let compact = self.studio.prefs.icon_only;
         egui::Panel::left("tool-shelf")
-            .exact_size(142.)
+            .exact_size(if compact { 52. } else { 142. })
             .show(ui, |ui| {
-                ui.add_space(6.);
+                shelf_toggle(ui, self.locale, &mut self.studio.prefs.icon_only);
                 let active = if self.studio.align.crossing() {
                     7
                 } else if self.studio.objects.spline {
@@ -821,7 +841,11 @@ impl EditorApp {
                                     },
                                 );
                             }
-                            let center = rect.left_center() + egui::vec2(16., 0.);
+                            let center = if compact {
+                                rect.center()
+                            } else {
+                                rect.left_center() + egui::vec2(16., 0.)
+                            };
                             let paths: &[&[(i8, i8)]] = match i {
                                 0 => &[&[(-6, -8), (8, 1), (2, 2), (-1, 8), (-6, -8)]],
                                 1 => &[&[(-8, 0), (8, 0), (5, -3)], &[(0, 8), (0, -8), (-3, -5)]],
@@ -854,14 +878,30 @@ impl EditorApp {
                                     painter.line_segment([pt(w[0]), pt(w[1])], (1.6, fg));
                                 }
                             }
-                            painter.text(
-                                center + egui::vec2(17., 0.),
-                                egui::Align2::LEFT_CENTER,
-                                name,
-                                egui::FontId::proportional(14.),
-                                egui::Color32::WHITE,
-                            );
-                            if res.on_hover_text(hint).clicked() {
+                            if !compact {
+                                painter.text(
+                                    center + egui::vec2(17., 0.),
+                                    egui::Align2::LEFT_CENTER,
+                                    name,
+                                    egui::FontId::proportional(14.),
+                                    egui::Color32::WHITE,
+                                );
+                            }
+                            res.widget_info(|| {
+                                egui::WidgetInfo::selected(
+                                    egui::WidgetType::Button,
+                                    true,
+                                    i == active,
+                                    name,
+                                )
+                            });
+                            if res
+                                .on_hover_ui(|ui| {
+                                    ui.strong(name);
+                                    ui.label(hint);
+                                })
+                                .clicked()
+                            {
                                 self.work.placing = None;
                                 self.studio.pick_stop = false;
                                 match i {
@@ -884,9 +924,59 @@ impl EditorApp {
                     });
             });
     }
-    pub(super) fn studio_windows(&mut self, ctx: &egui::Context) {
-        self.preferences(ctx);
-        self.object_windows(ctx);
+    pub(super) fn navigation(&mut self, ui: &mut egui::Ui) {
+        let l = self.locale;
+        let t = |en, zh| tr(l, en, zh);
+        let assets = self.work.palette || self.studio.objects.import;
+        let spline = self.studio.objects.spline;
+        let wide = assets || spline;
+        egui::Panel::left(if wide { "bve-tools" } else { "bve-outliner" })
+            .resizable(true)
+            .default_size(if wide { 364. } else { 275. })
+            .size_range(if wide { 300.0..=500.0 } else { 220.0..=420.0 })
+            .show(ui, |ui| {
+                let import = self.studio.objects.import;
+                ui.horizontal_wrapped(|ui| {
+                    if ui.selectable_label(!wide, t("Route", "路線")).clicked() && wide {
+                        self.workspace(0);
+                    }
+                    if ui
+                        .selectable_label(assets && !import, t("Assets", "物件庫"))
+                        .clicked()
+                        && (!assets || import)
+                    {
+                        self.workspace(5);
+                    }
+                    if ui.selectable_label(import, t("Import", "匯入")).clicked() && !import {
+                        self.workspace(5);
+                        self.studio.objects.import = true;
+                    }
+                    if spline {
+                        ui.selectable_label(true, t("Spline", "樣條"))
+                            .on_hover_text(t("Choose Route to finish", "選擇路線以結束"));
+                    }
+                });
+                ui.separator();
+                if self.work.palette || self.studio.objects.import || self.studio.objects.spline {
+                    egui::ScrollArea::vertical()
+                        .id_salt((
+                            "asset-page",
+                            self.studio.objects.import,
+                            self.studio.objects.spline,
+                        ))
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            self.object_panel(ui);
+                            if self.work.palette && !self.studio.objects.import {
+                                self.asset_palette(ui);
+                            }
+                        });
+                } else {
+                    self.object_panel(ui);
+                    self.draw_outliner(ui);
+                }
+            });
     }
     pub(super) fn apply(&mut self, ops: Vec<Patch>) {
         if let Err(e) = self.try_apply(&ops) {
@@ -975,4 +1065,50 @@ pub(super) fn typography(ctx: &egui::Context, scale: f32) {
 fn scale_native_dpi() {
     assert_eq!(effective_ppp(1.5, 1.25), 1.875);
     assert_eq!(effective_ppp(2., 3.), 4.);
+}
+
+/// Draw the chevrons directly so this works without an icon font.
+pub(super) fn shelf_toggle(ui: &mut egui::Ui, l: Locale, compact: &mut bool) {
+    let label = if *compact {
+        tr(l, "Show tool labels", "顯示工具名稱")
+    } else {
+        tr(l, "Icons only", "只顯示圖示")
+    };
+    let (rect, r) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 29.), egui::Sense::click());
+    let p = ui.painter();
+    let color = ui.visuals().text_color();
+    if r.hovered() {
+        p.rect_filled(rect, 4., ui.visuals().widgets.hovered.bg_fill);
+    }
+    let c = if *compact {
+        rect.center()
+    } else {
+        rect.left_center() + egui::vec2(16., 0.)
+    };
+    let dir = if *compact { 1. } else { -1. };
+    for dx in [-3., 3.] {
+        p.add(egui::Shape::line(
+            vec![
+                c + egui::vec2(dx - dir * 2., -5.),
+                c + egui::vec2(dx + dir * 2., 0.),
+                c + egui::vec2(dx - dir * 2., 5.),
+            ],
+            egui::Stroke::new(1.6, color),
+        ));
+    }
+    if !*compact {
+        p.text(
+            c + egui::vec2(17., 0.),
+            egui::Align2::LEFT_CENTER,
+            label,
+            egui::FontId::proportional(14.),
+            color,
+        );
+    }
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+    if r.on_hover_text(label).clicked() {
+        *compact = !*compact;
+    }
+    ui.separator();
 }

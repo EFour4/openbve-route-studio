@@ -51,46 +51,20 @@ use crate::scene::{
 const FRAME_HISTORY: usize = 120;
 const PICK_MAX_DISTANCE_M: f64 = 120_000.0;
 const NEARBY_DEFAULT_M: f64 = 250.0;
-const NEARBY_MAX_ROWS: usize = 350;
-const OUTLINER_MAX_ROWS: usize = 400;
 const UPLOAD_BUDGET_MS: f64 = 6.0;
 const DEFAULT_FLY_SPEED: f64 = 30.0;
 
-/// Outliner category tabs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum OutlinerTab {
-    Stations,
-    Sections,
-    Signals,
-    Beacons,
-    Nearby,
-}
-
-impl OutlinerTab {
-    const ALL: [Self; 5] = [
-        Self::Stations,
-        Self::Sections,
-        Self::Signals,
-        Self::Beacons,
-        Self::Nearby,
-    ];
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Stations => "Stations",
-            Self::Sections => "Sections",
-            Self::Signals => "Signals",
-            Self::Beacons => "Beacons",
-            Self::Nearby => "Nearby",
-        }
-    }
-}
+mod outliner;
+use outliner::OutlinerTab;
 
 mod alignment;
 #[cfg(test)]
 mod captures;
 mod commands;
 mod console;
+mod conversion;
+#[path = "legacy.rs"]
+mod legacy;
 mod local;
 #[path = "mcp.rs"]
 pub mod mcp;
@@ -125,7 +99,7 @@ struct OutlinerKey {
 }
 struct OutlinerRows {
     key: OutlinerKey,
-    rows: Vec<(EntityId, String, String)>,
+    rows: Vec<EntityId>,
 }
 struct HoverSample {
     ray: crate::geom::Ray,
@@ -1006,7 +980,7 @@ impl EditorApp {
                                     );
                                     ui.separator();
                                 } else if self.mode == CameraMode::FreeFly {
-                                    ui.label(format!("{} m/s", self.fly_speed));
+                                    ui.label(format!("{:.1} m/s", self.fly_speed));
                                 }
                                 if self.streaming || uploaded < *loaded {
                                     ui.spinner();
@@ -1147,232 +1121,6 @@ impl EditorApp {
             Layer::SignalsSections => self.settings.visibility.layers.signals_sections = visible,
             Layer::Stations => self.settings.visibility.layers.stations = visible,
         }
-    }
-
-    fn outliner_rows(&self) -> Vec<(EntityId, String, String)> {
-        let Some(route) = self.route.as_ref() else {
-            return Vec::new();
-        };
-        let needle = self.outliner_filter.trim().to_lowercase();
-        let matches = |entity: &Entity| -> bool {
-            if needle.is_empty() {
-                return true;
-            }
-            self.locale
-                .entity(&entity.label)
-                .to_lowercase()
-                .contains(&needle)
-                || entity.label.to_lowercase().contains(&needle)
-                || entity.provenance.raw.to_lowercase().contains(&needle)
-                || entity
-                    .asset
-                    .as_ref()
-                    .is_some_and(|asset| asset.display_path().to_lowercase().contains(&needle))
-        };
-        let tooltip = |entity: &Entity| -> String {
-            if entity.provenance.is_present() {
-                format!(
-                    "{}:{}\n{}",
-                    entity.provenance.file.display(),
-                    entity.provenance.line,
-                    entity.provenance.raw
-                )
-            } else {
-                entity.provenance.canonical.clone()
-            }
-        };
-        let mut rows: Vec<(EntityId, String, String, f64)> = Vec::new();
-        match self.outliner_tab {
-            OutlinerTab::Stations => {
-                for entity in route.scene.entities_of_kind(EntityKind::Station) {
-                    if matches(entity) {
-                        rows.push((
-                            entity.id,
-                            self.locale.entity(&entity.label),
-                            tooltip(entity),
-                            entity.track_pos,
-                        ));
-                    }
-                }
-            }
-            OutlinerTab::Sections => {
-                for entity in route.scene.entities_of_kind(EntityKind::Section) {
-                    if matches(entity) {
-                        rows.push((
-                            entity.id,
-                            self.locale.entity(&entity.label),
-                            tooltip(entity),
-                            entity.track_pos,
-                        ));
-                    }
-                }
-            }
-            OutlinerTab::Signals => {
-                for entity in route.scene.entities.iter().filter(|entity| {
-                    entity.kind == EntityKind::SigF || entity.kind == EntityKind::FunctionalSignal
-                }) {
-                    if matches(entity) {
-                        rows.push((
-                            entity.id,
-                            self.locale.entity(&entity.label),
-                            tooltip(entity),
-                            entity.track_pos,
-                        ));
-                    }
-                }
-            }
-            OutlinerTab::Beacons => {
-                for entity in route.scene.entities_of_kind(EntityKind::Beacon) {
-                    if matches(entity) {
-                        rows.push((
-                            entity.id,
-                            self.locale.entity(&entity.label),
-                            tooltip(entity),
-                            entity.track_pos,
-                        ));
-                    }
-                }
-            }
-            OutlinerTab::Nearby => {
-                let reference = self.reference_track_pos;
-                for entity in &route.scene.entities {
-                    if matches!(
-                        entity.kind,
-                        EntityKind::Station
-                            | EntityKind::Section
-                            | EntityKind::SigF
-                            | EntityKind::FunctionalSignal
-                            | EntityKind::Beacon
-                    ) {
-                        continue;
-                    }
-                    let distance = (entity.track_pos - reference).abs();
-                    if distance <= self.nearby_radius && matches(entity) {
-                        rows.push((
-                            entity.id,
-                            self.locale.entity(&entity.label),
-                            tooltip(entity),
-                            distance,
-                        ));
-                    }
-                }
-                rows.sort_by(|left, right| {
-                    left.3
-                        .total_cmp(&right.3)
-                        .then_with(|| left.0.cmp(&right.0))
-                });
-            }
-        }
-        rows.truncate(if self.outliner_tab == OutlinerTab::Nearby {
-            NEARBY_MAX_ROWS
-        } else {
-            OUTLINER_MAX_ROWS
-        });
-        rows.into_iter()
-            .map(|(id, label, tooltip, _)| (id, label, tooltip))
-            .collect()
-    }
-
-    fn draw_outliner(&mut self, ui: &mut egui::Ui) {
-        let lang = Locale::current(ui);
-        egui::Panel::left("bve-outliner")
-            .resizable(true)
-            .default_size(275.0)
-            .size_range(220.0..=420.0)
-            .show(ui, |ui| {
-                ui.add_space(4.0);
-                ui.heading(lang.tr("Route Outliner"));
-                self.dirty_label(ui);
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.outliner_filter)
-                        .hint_text(lang.tr("Filter label, raw command, asset path…"))
-                        .desired_width(f32::INFINITY),
-                );
-                ui.horizontal_wrapped(|ui| {
-                    for tab in OutlinerTab::ALL {
-                        ui.selectable_value(&mut self.outliner_tab, tab, lang.tr(tab.label()));
-                    }
-                });
-                if self.outliner_tab == OutlinerTab::Nearby {
-                    ui.horizontal(|ui| {
-                        ui.label(lang.tr("Radius"));
-                        if ui.small_button(lang.tr("Reset")).clicked() {
-                            self.nearby_radius = NEARBY_DEFAULT_M;
-                        }
-                        ui.add(
-                            egui::Slider::new(&mut self.nearby_radius, 25.0..=2000.0)
-                                .suffix(" m")
-                                .fixed_decimals(0),
-                        );
-                    });
-                    ui.small(local!(
-                        lang,
-                        "Around TrackPos {:.3} km (last Track-Follow position)",
-                        "里程 {:.3} km 附近（上次跟隨位置）",
-                        self.reference_track_pos / 1000.0
-                    ));
-                }
-                let key = OutlinerKey {
-                    tab: self.outliner_tab,
-                    locale: self.locale,
-                    filter: self.outliner_filter.clone(),
-                    nearby: (self.outliner_tab == OutlinerTab::Nearby)
-                        .then_some((self.reference_track_pos, self.nearby_radius)),
-                };
-                if self
-                    .panels
-                    .rows
-                    .as_ref()
-                    .is_none_or(|cached| cached.key != key)
-                {
-                    self.panels.rows = Some(OutlinerRows {
-                        key,
-                        rows: self.outliner_rows(),
-                    });
-                }
-                let Some(OutlinerRows { rows, .. }) = &self.panels.rows else {
-                    return;
-                };
-                ui.separator();
-                ui.small(local!(
-                    lang,
-                    "{} item(s) · click to select",
-                    "共 {} 項 · 按一下選取",
-                    rows.len()
-                ));
-                let mut clicked: Option<EntityId> = None;
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show_rows(ui, ui.spacing().interact_size.y, rows.len(), |ui, range| {
-                        for (id, label, tooltip) in &rows[range] {
-                            let selected = self.selected == Some(*id);
-                            let response = ui
-                                .push_id(*id, |ui| {
-                                    ui.add(
-                                        egui::Button::selectable(selected, label.as_str())
-                                            .truncate(),
-                                    )
-                                })
-                                .inner;
-                            if response.on_hover_text(tooltip.as_str()).clicked() {
-                                clicked = Some(*id)
-                            }
-                        }
-                    });
-                if let Some(id) = clicked {
-                    self.selected = Some(id);
-                    self.select_entity();
-                    self.selected_hit = None;
-                    let station_index = self.route.as_ref().and_then(|route| {
-                        route
-                            .scene
-                            .station_jumps
-                            .iter()
-                            .position(|station| station.entity == id)
-                    });
-                    self.selected_jump = station_index;
-                }
-            });
     }
 
     fn draw_inspector(&mut self, ui: &mut egui::Ui) {
@@ -1715,13 +1463,14 @@ impl EditorApp {
         self.history_keys(ui);
         let docked = self.route.is_some() && self.studio.table.open && !self.studio.table.floating;
         if docked {
+            self.right_dock(ui, false);
             egui::CentralPanel::default().show(ui, |ui| self.timetable(ui));
         } else {
             self.draw_toolbar(ui);
             self.edit_toolbar(ui);
             self.shelf(ui);
-            self.draw_outliner(ui);
-            self.draw_inspector(ui);
+            self.navigation(ui);
+            self.right_dock(ui, true);
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE)
                 .show(ui, |ui| {
@@ -1732,7 +1481,6 @@ impl EditorApp {
                 });
         }
         self.draw_open_dialog(&ctx);
-        self.studio_windows(&ctx);
         self.edit_dialogs(&ctx);
         // Continuous repaint for FPS, streaming progress and camera animation.
         ctx.request_repaint();

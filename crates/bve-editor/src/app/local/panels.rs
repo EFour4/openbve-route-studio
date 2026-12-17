@@ -41,13 +41,34 @@ fn modes(l: Locale) -> [(Mode, &'static str, &'static str); 3] {
     ]
 }
 fn button(ui: &mut Ui, action: Action, active: bool, label: &str, hint: &str) -> bool {
-    let r = ui.add(
-        egui::Button::new(format!("      {label}"))
-            .selected(active)
-            .min_size(vec2(0., 27.)),
-    );
+    tool_button(ui, action, active, label, hint, false)
+}
+fn tool_button(
+    ui: &mut Ui,
+    action: Action,
+    active: bool,
+    label: &str,
+    hint: &str,
+    compact: bool,
+) -> bool {
+    let r = if compact {
+        ui.add_sized(
+            [ui.available_width(), 36.],
+            egui::Button::new("").selected(active),
+        )
+    } else {
+        ui.add(
+            egui::Button::new(format!("      {label}"))
+                .selected(active)
+                .min_size(vec2(0., 27.)),
+        )
+    };
     let p = ui.painter();
-    let center = r.rect.left_center() + vec2(12., 0.);
+    let center = if compact {
+        r.rect.center()
+    } else {
+        r.rect.left_center() + vec2(12., 0.)
+    };
     let stroke = Stroke::new(1.5, Color32::from_rgb(133, 216, 249));
     let at = |x, y| center + vec2(x, y);
     let line = |v: &[(i8, i8)]| {
@@ -97,7 +118,12 @@ fn button(ui: &mut Ui, action: Action, active: bool, label: &str, hint: &str) ->
             line(&[(0, 0), (0, 7)]);
         }
     }
-    r.on_hover_text(hint).clicked()
+    r.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, active, label));
+    r.on_hover_ui(|ui| {
+        ui.strong(label);
+        ui.label(hint);
+    })
+    .clicked()
 }
 fn shortcuts(ctx: &egui::Context) -> Option<Action> {
     if ctx.text_edit_focused() {
@@ -208,10 +234,12 @@ impl Editor {
         l: Locale,
         replace: bool,
         protect: bool,
+        icon_only: &mut bool,
         action: &mut Option<Action>,
     ) {
         let t = |a, b| tr(l, a, b);
         let mesh = matches!(self.doc, Document::Mesh(_));
+        let compact = *icon_only;
         let commands = [
             (
                 Exit,
@@ -322,17 +350,25 @@ impl Editor {
                         ) {
                             *action = Some(Cancel);
                         }
+                        if compact {
+                            ui.checkbox(&mut self.grid, t("Local grid", "本地格線"));
+                            if mesh {
+                                ui.checkbox(&mut self.wire, t("Wireframe", "線框"));
+                            }
+                        }
                     });
                 });
         });
         egui::Panel::left("local-shelf")
-            .exact_size(158.)
+            .exact_size(if compact { 52. } else { 158. })
             .show(ui, |ui| {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        ui.add_space(8.);
-                        ui.heading(t("Transform", "變換"));
+                        studio::shelf_toggle(ui, l, icon_only);
+                        if !compact {
+                            ui.heading(t("Transform", "變換"));
+                        }
                         for (tool, name, hint) in [
                             (
                                 Tool::Translate,
@@ -356,15 +392,31 @@ impl Editor {
                             if !mesh && tool != Tool::Translate {
                                 continue;
                             }
-                            if button(ui, Transform(tool), self.tool == tool, name, hint) {
+                            if tool_button(
+                                ui,
+                                Transform(tool),
+                                self.tool == tool,
+                                name,
+                                hint,
+                                compact,
+                            ) {
                                 *action = Some(Transform(tool));
                             }
                         }
                         if mesh {
                             ui.separator();
-                            ui.heading(t("Selection", "選取"));
+                            if !compact {
+                                ui.heading(t("Selection", "選取"));
+                            }
                             for (mode, name, tip) in modes(l) {
-                                if button(ui, Select(mode), self.mode == mode, name, tip) {
+                                if tool_button(
+                                    ui,
+                                    Select(mode),
+                                    self.mode == mode,
+                                    name,
+                                    tip,
+                                    compact,
+                                ) {
                                     *action = Some(Select(mode));
                                 }
                             }
@@ -383,12 +435,15 @@ impl Editor {
                                     t("Alt+A · Clear selection", "Alt+A · 清除選取"),
                                 ),
                             ] {
-                                if button(ui, All(all), false, label, hint) {
+                                if tool_button(ui, All(all), false, label, hint, compact) {
                                     *action = Some(All(all));
                                 }
                             }
                         }
                         ui.separator();
+                        if compact {
+                            return;
+                        }
                         ui.heading(t("Overlays", "疊加層"));
                         ui.checkbox(&mut self.grid, t("Local grid", "本地格線"));
                         if mesh {
@@ -458,7 +513,14 @@ impl EditorApp {
                 });
             })
         });
-        ed.controls(ui, l, replace, self.studio.prefs.protect, &mut action);
+        ed.controls(
+            ui,
+            l,
+            replace,
+            self.studio.prefs.protect,
+            &mut self.studio.prefs.icon_only,
+            &mut action,
+        );
         if !modal {
             if let Some(a) = action {
                 if let Err(e) = ed.act(a, l) {

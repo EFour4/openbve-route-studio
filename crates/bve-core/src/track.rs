@@ -152,9 +152,17 @@ impl TrackSpline {
     /// so no step crosses a curvature jump. At equal event positions, the last
     /// authored event wins in both modes.
     pub fn integrate(alignment: &TrackAlignment, options: IntegrationOptions) -> Result<Self> {
+        Self::integrate_route(alignment, options, &[])
+    }
+
+    pub(crate) fn integrate_route(
+        alignment: &TrackAlignment,
+        options: IntegrationOptions,
+        turns: &[(TrackPos, AngleRadians)],
+    ) -> Result<Self> {
         validate_options(alignment, options)?;
         match options.mode {
-            IntegrationMode::OpenBveBlock => Self::integrate_block(alignment, options),
+            IntegrationMode::OpenBveBlock => Self::integrate_block(alignment, options, turns),
             IntegrationMode::SmoothPchip => Self::integrate_smooth_pchip(alignment, options),
         }
     }
@@ -379,7 +387,11 @@ impl TrackSpline {
         })
     }
 
-    fn integrate_block(alignment: &TrackAlignment, options: IntegrationOptions) -> Result<Self> {
+    fn integrate_block(
+        alignment: &TrackAlignment,
+        options: IntegrationOptions,
+        turns: &[(TrackPos, AngleRadians)],
+    ) -> Result<Self> {
         validate_block_events(alignment)?;
 
         let start = options.start.0;
@@ -396,7 +408,7 @@ impl TrackSpline {
         normalize_pairs(&mut height_pairs);
         let height = LinearProfile::from_pairs(&height_pairs)?;
 
-        let grid = BlockGrid::build(alignment, start, end, block_length)?;
+        let grid = BlockGrid::build(alignment, start, end, block_length, turns)?;
 
         // Sample breakpoints: block boundaries (so no step crosses a block
         // transition) plus `Track.Height` knots (which are piecewise linear).
@@ -817,6 +829,7 @@ impl TrackSpline {
 /// Official openBVE block state before the cant post-processing pass.
 #[derive(Clone, Copy, Debug, Default)]
 struct BlockState {
+    turn: f64,
     pitch: f64,
     radius: f64,
     cant: f64,
@@ -886,7 +899,13 @@ impl BlockGrid {
         primary.world_position + DVec3::new(cos * offset.x.0, offset.y.0, -sin * offset.x.0)
     }
 
-    fn build(alignment: &TrackAlignment, start: f64, end: f64, block_length: f64) -> Result<Self> {
+    fn build(
+        alignment: &TrackAlignment,
+        start: f64,
+        end: f64,
+        block_length: f64,
+        turns: &[(TrackPos, AngleRadians)],
+    ) -> Result<Self> {
         let end_ratio = (end / block_length).floor();
         if !end_ratio.is_finite() || end_ratio < 0.0 || end_ratio > 2_000_000.0 {
             return Err(invalid_spline(
@@ -934,6 +953,15 @@ impl BlockGrid {
             *state = current;
         }
 
+        // A turn is a single heading change, not an inherited curvature.
+        for &(at, angle) in turns {
+            if let Some(block) =
+                command_block_index(at.0, block_length).and_then(|i| states.get_mut(i))
+            {
+                block.turn = angle.0;
+            }
+        }
+
         // Official "convert block-based cant into point-based cant" pass,
         // walked backwards over the block array. `states[j - 1]` is still the
         // unprocessed value when `states[j]` is updated, exactly as in C#.
@@ -963,6 +991,10 @@ impl BlockGrid {
         let mut cos_yaw = 1.0_f64;
         let mut yaw = 0.0_f64;
         for (index, state) in states.iter().enumerate() {
+            if state.turn != 0.0 {
+                yaw += state.turn;
+                (sin_yaw, cos_yaw) = yaw.sin_cos();
+            }
             let cos_pitch = 1.0 / (1.0 + state.pitch * state.pitch).sqrt();
             blocks.push(BlockStart {
                 position,

@@ -183,7 +183,7 @@ impl EditorApp {
         ];
         let tabs = ["schedule", "pretrain", "services", "stops", "announcements"];
         let tools = ["select", "translate", "rotate", "slide"];
-        let lists = ["stations", "sections", "signals", "beacons", "nearby"];
+        let lists = OutlinerTab::ALL.map(OutlinerTab::key);
         let page = choice(a, "workspace", &pages)?;
         let tab = choice(a, "timetable_tab", &tabs)?;
         ensure!(
@@ -207,6 +207,7 @@ impl EditorApp {
             self.outliner_filter = q.into();
         }
         toggle(a, "console", &mut self.console.open);
+        toggle(a, "icon_only", &mut self.studio.prefs.icon_only);
         toggle(a, "floating", &mut self.studio.table.floating);
         let g = &mut self.work.gizmo;
         if let Some(i) = tool {
@@ -232,7 +233,7 @@ impl EditorApp {
         };
         Ok(
             json!({"workspace":pages.get(self.studio.page),"timetable_tab":tabs.get(self.studio.table.page),"floating":self.studio.table.floating,"console":self.console.open,
-            "tool":tools[mode],"local":g.local,"snap":g.snap,"step_m":g.step,"angle_deg":g.angle,"filter":self.outliner_filter,"outliner":self.outliner_tab.label().to_lowercase()}),
+            "tool":tools[mode],"local":g.local,"snap":g.snap,"step_m":g.step,"angle_deg":g.angle,"filter":self.outliner_filter,"icon_only":self.studio.prefs.icon_only,"outliner":self.outliner_tab.key()}),
         )
     }
 

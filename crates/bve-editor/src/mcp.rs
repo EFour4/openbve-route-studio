@@ -144,8 +144,8 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "configure_workspace",
-        description: "Session controls. workspace route/alignment/signals/timetable/spline/objects, timetable_tab schedule/pretrain/services/stops/announcements, tool select/translate/rotate/slide, outliner stations/sections/signals/beacons/nearby.",
-        args: &[("workspace","string?"),("timetable_tab","string?"),("floating","boolean?"),("console","boolean?"),("tool","string?"),("local","boolean?"),("snap","boolean?"),("step_m","number?"),("angle_deg","number?"),("filter","string?"),("outliner","string?")],
+        description: "Session controls. workspace route/alignment/signals/timetable/spline/objects, timetable_tab schedule/pretrain/services/stops/announcements, tool select/translate/rotate/slide, icon_only toggles shelf labels, outliner all/stations/sections/signals/beacons/nearby/objects/walls/poles/rails/dikes/forms/roofs/cracks/ground/limits/stops.",
+        args: &[("workspace","string?"),("timetable_tab","string?"),("floating","boolean?"),("console","boolean?"),("tool","string?"),("local","boolean?"),("snap","boolean?"),("step_m","number?"),("angle_deg","number?"),("filter","string?"),("outliner","string?"),("icon_only","boolean?")],
     },
     Tool {
         name: "preview_signal",
@@ -221,6 +221,11 @@ const TOOLS: &[Tool] = &[
         name: "register_object",
         description: "Register an existing relative Object library path as a FreeObj. Default dry_run=true.",
         args: &[("path","string"),("dry_run","boolean?")],
+    },
+    Tool {
+        name: "convert_legacy_route",
+        description: "Preview an on-disk legacy BVE RW route as openBVE CSV. Only output_path writes a new CSV outside UserData. No source or active-route changes.",
+        args: &[("path","string"),("output_path","string?")],
     },
     Tool {
         name: "convert_object_pack",

@@ -267,6 +267,9 @@ pub struct RouteIndex {
     pub stops: Vec<StationStop>,
     /// Station declarations.
     pub stations: Vec<Station>,
+    /// Discrete Track.Turn heading changes at block boundaries, in radians.
+    #[serde(default)]
+    pub turns: Vec<(TrackPos, crate::AngleRadians)>,
     /// Primary alignment constructed from curve/pitch/height commands.
     pub alignment: TrackAlignment,
     /// Secondary rail lifetimes and offset control points.
@@ -284,6 +287,7 @@ impl RouteIndex {
         self.commands
             .iter()
             .map(|command| command.track_pos)
+            .chain(self.turns.iter().map(|t| t.0))
             .chain(
                 self.traffic
                     .iter()
@@ -310,7 +314,7 @@ impl RouteIndex {
     /// optional smooth PCHIP mode.
     pub fn integrate(&self, options: IntegrationOptions) -> Result<TrackSpline> {
         let options = options.with_block_length(self.options.block_length);
-        let mut spline = self.alignment.integrate(options)?;
+        let mut spline = TrackSpline::integrate_route(&self.alignment, options, &self.turns)?;
         spline.attach_secondary_rails(self.secondary_rails.clone());
         Ok(spline)
     }
@@ -618,7 +622,22 @@ impl RouteDocument {
                 message: message.into(),
             });
         }
-        let index = builder.finish(&self.files);
+        let mut index = builder.finish(&self.files);
+        if self.files.get(&self.root).is_some_and(|f| f.rw)
+            && index
+                .alignment
+                .heights
+                .first()
+                .is_none_or(|h| h.track_pos.0 > 0.)
+        {
+            index.alignment.heights.insert(
+                0,
+                HeightEvent {
+                    track_pos: TrackPos(0.),
+                    height: Meters(crate::rw::RAIL_HEIGHT),
+                },
+            );
+        }
         self.index = index;
         Ok(())
     }
@@ -630,7 +649,7 @@ impl RouteDocument {
         builder: &mut IndexBuilder,
         stack: &mut Vec<FileId>,
     ) -> Result<()> {
-        let (path, lines) = {
+        let (path, lines, rw) = {
             let file = self
                 .files
                 .get(&file_id)
@@ -645,12 +664,14 @@ impl RouteDocument {
                         .collect::<Vec<_>>()
                 })
                 .collect::<Vec<_>>();
-            (file.path().to_path_buf(), snapshot)
+            (file.path().to_path_buf(), snapshot, file.rw)
         };
 
+        let mut section = crate::rw::Section::default();
         for (line_index, expressions) in lines.into_iter().enumerate() {
             let line_number = line_index.saturating_add(1);
             for (node, span, raw) in expressions {
+                let raw = if rw { section.expression(&raw) } else { raw };
                 let trimmed = raw.trim();
                 if trimmed.is_empty() || trimmed.starts_with(';') {
                     continue;
@@ -1097,8 +1118,11 @@ impl RouteDocument {
             // Legacy routes may rewind mileage after an include or
             // author a separate PreTrain pass. Edit bottom-up in physical
             // line order so earlier inserts cannot invalidate later anchors.
-            a.0.unwrap_or(usize::MAX)
-                .cmp(&b.0.unwrap_or(usize::MAX))
+            // Header inserts shift every subsequent line. Process them last
+            // (first in the ascending ordering, before rev()).
+            a.1.is_some()
+                .cmp(&b.1.is_some())
+                .then_with(|| a.0.unwrap_or(usize::MAX).cmp(&b.0.unwrap_or(usize::MAX)))
                 .then_with(|| {
                     a.1.map(|v| v.0)
                         .partial_cmp(&b.1.map(|v| v.0))
@@ -1133,7 +1157,13 @@ impl RouteDocument {
                     .files
                     .get_mut(&next.root)
                     .ok_or(CoreError::UnknownFile(next.root))?;
-                f.insert_line(0, s, f.dominant_terminator(), &mut next.allocator);
+                if f.rw {
+                    crate::rw::insert_global(f, &mut next.allocator, s).ok_or_else(|| {
+                        CoreError::syntax(f.path(), 1, "unsupported RW declaration")
+                    })?;
+                } else {
+                    f.insert_line(0, s, f.dominant_terminator(), &mut next.allocator);
+                }
             }
         }
         next.reindex()?;
@@ -1279,7 +1309,7 @@ impl RouteDocument {
             .iter()
             .map(|v| v.0.to_string())
             .collect::<Vec<_>>()
-            .join(";");
+            .join(if f.rw { "," } else { ";" });
         if let (Some(a), Some(b)) = (call.args_start, call.args_end) {
             raw.replace_range(a..b, &list);
         } else {
@@ -1337,6 +1367,16 @@ impl RouteDocument {
         if let Some(old) = self.marker_comment(node) {
             f.replace_expr_raw(old.id(), raw);
         } else {
+            if f.rw
+                && f.locate_expr(node).is_some_and(|(line, col)| {
+                    f.line(line).is_some_and(|l| col + 1 < l.exprs().len())
+                })
+            {
+                return Err(self.syntax_for_node(
+                    node,
+                    "RW pose annotation would hide the following command or comment",
+                ));
+            }
             f.insert_after(node, raw, &mut next.allocator);
         }
         next.reindex()?;
@@ -1377,7 +1417,16 @@ impl RouteDocument {
             matches!(kind, RouteCommandKind::Height(_))
         })?;
         self.require_finite_node(node, height.0, "height")?;
-        self.set_argument(node, 0, &format_number(height.0))
+        let native = if self
+            .files
+            .values()
+            .any(|f| f.rw && f.locate_expr(node).is_some())
+        {
+            height.0 - crate::rw::RAIL_HEIGHT
+        } else {
+            height.0
+        };
+        self.set_argument(node, 0, &format_number(native))
     }
 
     /// Changes the lateral and vertical offsets of a rail command as one
@@ -1824,12 +1873,18 @@ impl RouteDocument {
             .last()
             .copied()
             .unwrap_or(1.);
-        let content = format!("{}, {}", format_number(track_pos.0 / unit), command.trim());
+        let position = format_number(track_pos.0 / unit);
         let root_id = self.root;
         let root = self
             .files
             .get_mut(&root_id)
             .ok_or(CoreError::UnknownFile(root_id))?;
+        let content = if root.rw {
+            crate::rw::track_line(&position, command)
+                .ok_or_else(|| CoreError::syntax(root.path(), 1, "invalid RW track insertion"))?
+        } else {
+            format!("{position}, {}", command.trim())
+        };
         let default_terminator = root.dominant_terminator();
         let (index, terminator) = match target_line {
             Some(target) if target < root.line_count() => {
@@ -2052,6 +2107,7 @@ struct PendingTrack {
 }
 
 struct IndexBuilder {
+    turns: Vec<(TrackPos, crate::AngleRadians)>,
     ground_cycles: BTreeMap<StructureId, Vec<StructureId>>,
     rail_cycles: BTreeMap<StructureId, Vec<StructureId>>,
     warnings: Vec<RouteWarning>,
@@ -2094,6 +2150,7 @@ impl Default for IndexBuilder {
             rail_cycles: BTreeMap::new(),
             warnings: Vec::new(),
             pending: Vec::new(),
+            turns: Vec::new(),
             asset_roots: AssetRoots::default(),
             environment: Environment::default(),
             traffic: Vec::new(),
@@ -2391,6 +2448,14 @@ impl IndexBuilder {
                 )?);
                 self.environment.pitch = pitch;
                 self.environment.yaw = yaw;
+                return Ok(());
+            }
+            "track.turn" => {
+                let ratio = optional_f64(&invocation, expanded, 0, 0., "turn ratio", source)?;
+                self.turns.push((
+                    TrackPos(self.current_track_pos),
+                    crate::AngleRadians(ratio.atan()),
+                ));
                 return Ok(());
             }
             "track.back" => {
@@ -2986,7 +3051,9 @@ impl IndexBuilder {
         self.environment
             .backgrounds
             .sort_by(|a, b| a.0 .0.total_cmp(&b.0 .0));
+        self.turns.sort_by(|a, b| a.0 .0.total_cmp(&b.0 .0));
         let mut index = RouteIndex {
+            turns: self.turns,
             ground_cycles: self.ground_cycles,
             rail_cycles: self.rail_cycles,
             warnings: self.warnings,

@@ -514,6 +514,201 @@ impl EditorApp {
         }
     }
 
+    pub(super) fn asset_palette(&mut self, ui: &mut egui::Ui) {
+        let lang = self.locale;
+        let Some(r) = &mut self.route else {
+            ui.label(tr(
+                lang,
+                "Open a route to browse its assets.",
+                "開啟路線後即可瀏覽物件庫。",
+            ));
+            return;
+        };
+        if self.work.palette {
+            let mut choice = None;
+            let mut inspect = None;
+            ui.heading(lang.tr("Asset palette"));
+            ui.scope(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.work.filter)
+                        .hint_text(lang.tr("Filter label, raw command, asset path…")),
+                );
+                let b = &mut self.studio.objects;
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(tr(lang, "Browse Object…", "瀏覽物件庫…"))
+                        .clicked()
+                    {
+                        if let Some(p) = rfd::FileDialog::new()
+                            .set_directory(&b.root)
+                            .add_filter("openBVE", &["b3d", "csv", "x", "obj", "animated"])
+                            .pick_file()
+                        {
+                            // Native pickers can omit the Windows verbatim prefix.
+                            let chosen = p.canonicalize();
+                            let root = b.root.canonicalize();
+                            if let (Ok(file), Ok(folder)) = (&chosen, &root) {
+                                if let Ok(rel) = file.strip_prefix(folder) {
+                                    b.register = Some(b.root.join(rel));
+                                }
+                            }
+                            if b.register.is_some() {
+                                self.last_error = None;
+                            } else {
+                                self.last_error = Some(
+                                    tr(lang, "Choose a file under Object", "請選擇物件庫內的檔案")
+                                        .into(),
+                                )
+                            }
+                        }
+                    }
+                });
+                ui.collapsing(tr(lang, "Object folders", "物件庫資料夾"), |ui| {
+                    if b.browse != b.root && ui.button("↑ ..").clicked() {
+                        b.browse.pop();
+                    }
+                    ui.small(b.browse.display().to_string());
+                    egui::ScrollArea::vertical()
+                        .id_salt("folders")
+                        .max_height(180.)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            if let Ok(files) = b.browse.read_dir() {
+                                for item in files.flatten() {
+                                    let path = item.path();
+                                    if path.is_dir() {
+                                        if ui
+                                            .button(format!(
+                                                "▸ {}",
+                                                item.file_name().to_string_lossy()
+                                            ))
+                                            .clicked()
+                                        {
+                                            b.browse = path
+                                        }
+                                    } else if path.extension().is_some_and(|e| {
+                                        ["csv", "x", "b3d", "animated", "obj"]
+                                            .iter()
+                                            .any(|s| e.eq_ignore_ascii_case(s))
+                                    }) {
+                                        ui.horizontal(|ui| {
+                                            if ui
+                                                .button("+")
+                                                .on_hover_text(tr(
+                                                    lang,
+                                                    "Register and place",
+                                                    "登記並放置",
+                                                ))
+                                                .clicked()
+                                            {
+                                                b.register = Some(path.clone())
+                                            }
+                                            if ui
+                                                .selectable_label(
+                                                    false,
+                                                    item.file_name().to_string_lossy(),
+                                                )
+                                                .clicked()
+                                            {
+                                                inspect = Some(AssetKey::new(&path))
+                                            }
+                                        });
+                                    }
+                                }
+                            }
+                        });
+                });
+                let search = self.work.filter.to_lowercase();
+                let entries = r
+                    .history
+                    .doc
+                    .index()
+                    .assets
+                    .entries()
+                    .iter()
+                    .filter(|e| {
+                        e.kind == AssetKind::Structure(StructureKind::FreeObj)
+                            && (search.is_empty()
+                                || e.declared_path.to_lowercase().contains(&search)
+                                || e.index.to_string().contains(&search))
+                    })
+                    .collect::<Vec<_>>();
+                let mut groups = std::collections::BTreeMap::<String, Vec<_>>::new();
+                for e in entries {
+                    let path = e.declared_path.replace('\\', "/");
+                    let (dir, name) = path.rsplit_once('/').unwrap_or((".", path.as_str()));
+                    let ty = name.rsplit_once('.').map_or("", |p| p.1);
+                    groups.entry(format!("{dir}  ·  {ty}")).or_default().push(e);
+                }
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .id_salt("library-entries")
+                    .max_height(540.)
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        for (title, items) in groups {
+                            egui::CollapsingHeader::new(format!("{title}  ({})", items.len()))
+                                .default_open(!search.is_empty())
+                                .show(ui, |ui| {
+                                    for e in items {
+                                        let key = AssetKey::new(&e.resolved_path);
+                                        if ui
+                                            .small_button(tr(
+                                                lang,
+                                                "Enter mesh editing (Tab)",
+                                                "進入網格編輯 (Tab)",
+                                            ))
+                                            .on_hover_text(e.resolved_path.display().to_string())
+                                            .clicked()
+                                        {
+                                            self.edit_asset = Some(e.resolved_path.clone());
+                                        }
+                                        let stats = r.library.stats(&key).map_or_else(
+                                            || lang.tr("Load on placement").to_string(),
+                                            |s| format!("{} V  {} △", s.vertices, s.triangles),
+                                        );
+                                        if ui
+                                            .add_sized(
+                                                [ui.available_width(), 39.],
+                                                egui::Button::selectable(
+                                                    false,
+                                                    format!(
+                                                        "#{}  {}\n{stats}",
+                                                        e.index,
+                                                        e.resolved_path
+                                                            .file_name()
+                                                            .unwrap_or_default()
+                                                            .to_string_lossy()
+                                                    ),
+                                                ),
+                                            )
+                                            .clicked()
+                                        {
+                                            choice = Some(e.index)
+                                        }
+                                    }
+                                });
+                        }
+                    });
+            });
+            if let Some(key) = inspect {
+                self.studio.preview = Some(key.clone());
+                r.load_missing(vec![key]);
+            }
+            if let Some(id) = choice {
+                self.studio.align.phase = alignment::Step::Off;
+                self.studio.objects.spline = false;
+                self.work.placing = Some(id);
+                self.studio.preview = r
+                    .history
+                    .doc
+                    .index()
+                    .assets
+                    .get(AssetKind::Structure(StructureKind::FreeObj), id)
+                    .map(|e| AssetKey::new(&e.resolved_path));
+            }
+        }
+    }
     pub(super) fn edit_dialogs(&mut self, ctx: &egui::Context) {
         let lang = self.locale;
         let pending = self.pending_timetable_draft();
@@ -539,201 +734,6 @@ impl EditorApp {
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.work.closing = true;
-        }
-        if self.work.palette {
-            let mut choice = None;
-            let mut inspect = None;
-            egui::Window::new(lang.tr("Asset palette"))
-                .open(&mut self.work.palette)
-                .default_width(360.)
-                .show(ctx, |ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.work.filter)
-                            .hint_text(lang.tr("Filter label, raw command, asset path…")),
-                    );
-                    let b = &mut self.studio.objects;
-                    ui.horizontal(|ui| {
-                        if ui.button(tr(lang, "Import…", "匯入…")).clicked() {
-                            b.import = true;
-                        }
-                        if ui
-                            .button(tr(lang, "Browse Object…", "瀏覽物件庫…"))
-                            .clicked()
-                        {
-                            if let Some(p) = rfd::FileDialog::new()
-                                .set_directory(&b.root)
-                                .add_filter("openBVE", &["b3d", "csv", "x", "obj", "animated"])
-                                .pick_file()
-                            {
-                                // Native pickers can omit the Windows verbatim prefix.
-                                let chosen = p.canonicalize();
-                                let root = b.root.canonicalize();
-                                if let (Ok(file), Ok(folder)) = (&chosen, &root) {
-                                    if let Ok(rel) = file.strip_prefix(folder) {
-                                        b.register = Some(b.root.join(rel));
-                                    }
-                                }
-                                if b.register.is_some() {
-                                    self.last_error = None;
-                                } else {
-                                    self.last_error = Some(
-                                        tr(
-                                            lang,
-                                            "Choose a file under Object",
-                                            "請選擇物件庫內的檔案",
-                                        )
-                                        .into(),
-                                    )
-                                }
-                            }
-                        }
-                    });
-                    ui.collapsing(tr(lang, "Object folders", "物件庫資料夾"), |ui| {
-                        if b.browse != b.root && ui.button("↑ ..").clicked() {
-                            b.browse.pop();
-                        }
-                        ui.small(b.browse.display().to_string());
-                        egui::ScrollArea::vertical()
-                            .id_salt("folders")
-                            .max_height(180.)
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                if let Ok(files) = b.browse.read_dir() {
-                                    for item in files.flatten() {
-                                        let path = item.path();
-                                        if path.is_dir() {
-                                            if ui
-                                                .button(format!(
-                                                    "▸ {}",
-                                                    item.file_name().to_string_lossy()
-                                                ))
-                                                .clicked()
-                                            {
-                                                b.browse = path
-                                            }
-                                        } else if path.extension().is_some_and(|e| {
-                                            ["csv", "x", "b3d", "animated", "obj"]
-                                                .iter()
-                                                .any(|s| e.eq_ignore_ascii_case(s))
-                                        }) {
-                                            ui.horizontal(|ui| {
-                                                if ui
-                                                    .button("+")
-                                                    .on_hover_text(tr(
-                                                        lang,
-                                                        "Register and place",
-                                                        "登記並放置",
-                                                    ))
-                                                    .clicked()
-                                                {
-                                                    b.register = Some(path.clone())
-                                                }
-                                                if ui
-                                                    .selectable_label(
-                                                        false,
-                                                        item.file_name().to_string_lossy(),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    inspect = Some(AssetKey::new(&path))
-                                                }
-                                            });
-                                        }
-                                    }
-                                }
-                            });
-                    });
-                    let search = self.work.filter.to_lowercase();
-                    let entries = r
-                        .history
-                        .doc
-                        .index()
-                        .assets
-                        .entries()
-                        .iter()
-                        .filter(|e| {
-                            e.kind == AssetKind::Structure(StructureKind::FreeObj)
-                                && (search.is_empty()
-                                    || e.declared_path.to_lowercase().contains(&search)
-                                    || e.index.to_string().contains(&search))
-                        })
-                        .collect::<Vec<_>>();
-                    let mut groups = std::collections::BTreeMap::<String, Vec<_>>::new();
-                    for e in entries {
-                        let path = e.declared_path.replace('\\', "/");
-                        let (dir, name) = path.rsplit_once('/').unwrap_or((".", path.as_str()));
-                        let ty = name.rsplit_once('.').map_or("", |p| p.1);
-                        groups.entry(format!("{dir}  ·  {ty}")).or_default().push(e);
-                    }
-                    egui::ScrollArea::vertical()
-                        .auto_shrink([false, false])
-                        .max_height(390.)
-                        .show(ui, |ui| {
-                            ui.set_min_width(ui.available_width());
-                            for (title, items) in groups {
-                                egui::CollapsingHeader::new(format!("{title}  ({})", items.len()))
-                                    .default_open(!search.is_empty())
-                                    .show(ui, |ui| {
-                                        for e in items {
-                                            let key = AssetKey::new(&e.resolved_path);
-                                            if ui
-                                                .small_button(tr(
-                                                    lang,
-                                                    "Enter mesh editing (Tab)",
-                                                    "進入網格編輯 (Tab)",
-                                                ))
-                                                .on_hover_text(
-                                                    e.resolved_path.display().to_string(),
-                                                )
-                                                .clicked()
-                                            {
-                                                self.edit_asset = Some(e.resolved_path.clone());
-                                            }
-                                            let stats = r.library.stats(&key).map_or_else(
-                                                || lang.tr("Load on placement").to_string(),
-                                                |s| format!("{} V  {} △", s.vertices, s.triangles),
-                                            );
-                                            if ui
-                                                .add_sized(
-                                                    [ui.available_width(), 39.],
-                                                    egui::Button::selectable(
-                                                        false,
-                                                        format!(
-                                                            "#{}  {}\n{stats}",
-                                                            e.index,
-                                                            e.resolved_path
-                                                                .file_name()
-                                                                .unwrap_or_default()
-                                                                .to_string_lossy()
-                                                        ),
-                                                    ),
-                                                )
-                                                .clicked()
-                                            {
-                                                choice = Some(e.index)
-                                            }
-                                        }
-                                    });
-                            }
-                        });
-                });
-            if let Some(key) = inspect {
-                self.studio.preview = Some(key.clone());
-                r.load_missing(vec![key]);
-            }
-            if let Some(id) = choice {
-                self.studio.align.phase = alignment::Step::Off;
-                self.studio.objects.spline = false;
-                self.work.placing = Some(id);
-                self.studio.preview = r
-                    .history
-                    .doc
-                    .index()
-                    .assets
-                    .get(AssetKind::Structure(StructureKind::FreeObj), id)
-                    .map(|e| AssetKey::new(&e.resolved_path));
-                self.work.palette = false;
-            }
         }
         if let Some(diff) = &self.work.diff {
             let mut done = false;

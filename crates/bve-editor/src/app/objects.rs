@@ -234,9 +234,10 @@ fn output(ui: &mut egui::Ui, l: Locale, b: &mut BrowserState) {
                 b.root = p;
             }
         }
-        ui.label(b.root.display().to_string())
+        ui.add(egui::Label::new(b.root.display().to_string()).truncate())
+            .on_hover_text(b.root.display().to_string())
     });
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label(t("New pack", "新套件"));
         ui.add(egui::TextEdit::singleline(&mut b.pack).desired_width(122.));
         for (i, f) in OUTPUT.iter().enumerate() {
@@ -701,14 +702,15 @@ impl EditorApp {
             });
         }
     }
-    pub(super) fn object_windows(&mut self, ctx: &egui::Context) {
+    pub(super) fn object_panel(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
         let l = self.locale;
         let t = |a, b| tr(l, a, b);
         let vars = self.studio.vars();
         let protect = self.studio.prefs.protect;
         let b = &mut self.studio.objects;
         let mut ops = vec![];
-        let mut import = b.import;
+
         if b.root.as_os_str().is_empty() {
             b.root = if !self.studio.prefs.home.is_empty() {
                 self.studio.prefs.home.clone().into()
@@ -720,93 +722,90 @@ impl EditorApp {
             };
             b.browse = b.root.clone();
         }
-        if import {
-            egui::Window::new(t("Import / Convert 3D Object", "匯入／轉換 3D 物件"))
-                .default_width(500.)
-                .default_pos([180., 160.])
-                .open(&mut import)
-                .show(ctx, |ui| {
-                    let mut picked_o3d = false;
-                    let mut automatic_o3d = !b.manual_o3d;
-                    ui.checkbox(
-                        &mut automatic_o3d,
-                        t("Auto-convert O3D on Browse", "選取 O3D 時自動轉換"),
+        if b.import {
+            ui.heading(t("Import / Convert 3D Object", "匯入／轉換 3D 物件"));
+            ui.scope(|ui| {
+                let mut picked_o3d = false;
+                let mut automatic_o3d = !b.manual_o3d;
+                ui.checkbox(
+                    &mut automatic_o3d,
+                    t("Auto-convert O3D on Browse", "選取 O3D 時自動轉換"),
+                );
+                b.manual_o3d = !automatic_o3d;
+                let previous = (b.source.clone(), b.units, b.flip, b.bridge);
+                ui.heading(t("1   Source geometry", "1   來源模型"));
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut b.source)
+                            .desired_width((ui.available_width() - 96.).max(90.)),
                     );
-                    b.manual_o3d = !automatic_o3d;
-                    let previous = (b.source.clone(), b.units, b.flip, b.bridge);
-                    ui.heading(t("1   Source geometry", "1   來源模型"));
-                    ui.horizontal(|ui| {
-                        ui.add(egui::TextEdit::singleline(&mut b.source).desired_width(340.));
-                        if ui.button(t("Browse…", "瀏覽…")).clicked() {
-                            if let Some(p) = rfd::FileDialog::new()
-                                .add_filter(
-                                    "3D",
-                                    &[
-                                        "3ds", "fbx", "glb", "gltf", "usd", "usdz", "usda", "usdc",
-                                        "obj", "x", "o3d", "blend", "csv", "b3d",
-                                    ],
-                                )
-                                .pick_file()
-                            {
-                                picked_o3d = p
-                                    .extension()
-                                    .is_some_and(|ext| ext.eq_ignore_ascii_case("o3d"));
-                                if picked_o3d {
-                                    b.bridge = false;
-                                    if automatic_o3d && b.format > 1 {
-                                        b.format = 0;
-                                    }
+                    if ui.button(t("Browse…", "瀏覽…")).clicked() {
+                        if let Some(p) = rfd::FileDialog::new()
+                            .add_filter(
+                                "3D",
+                                &[
+                                    "3ds", "fbx", "glb", "gltf", "usd", "usdz", "usda", "usdc",
+                                    "obj", "x", "o3d", "blend", "csv", "b3d",
+                                ],
+                            )
+                            .pick_file()
+                        {
+                            picked_o3d = p
+                                .extension()
+                                .is_some_and(|ext| ext.eq_ignore_ascii_case("o3d"));
+                            if picked_o3d {
+                                b.bridge = false;
+                                if automatic_o3d && b.format > 1 {
+                                    b.format = 0;
                                 }
-                                b.source = p.display().to_string();
-                                b.loaded = None
                             }
-                        }
-                    });
-                    ui.small("DirectX · 3DS · FBX · glTF 2.0 / GLB · USD · OBJ / MTL · OMSI O3D");
-                    ui.horizontal(|ui| {
-                        for (i, u) in ["m", "cm", "mm"].iter().enumerate() {
-                            ui.selectable_value(&mut b.units, i, *u);
-                        }
-                        ui.checkbox(&mut b.flip, t("Flip Z (LH OBJ)", "反轉 Z（左手座標 OBJ）"));
-                        ui.checkbox(&mut b.bridge, "Blender CLI");
-                    });
-                    if previous != (b.source.clone(), b.units, b.flip, b.bridge) {
-                        b.loaded = None;
-                        self.studio.preview = None;
-                    }
-                    let automatic = automatic_o3d && picked_o3d;
-                    if ui.button(t("Load 3D preview", "載入三維預覽")).clicked() || automatic
-                    {
-                        match b.convert(&self.studio.prefs.blender) {
-                            Ok(k) => {
-                                self.studio.preview = Some(k);
-                                b.error.clear();
-                                if let Some(root) = user_object_root() {
-                                    b.root = root;
-                                }
-                                b.pack =
-                                    suggested_pack(Path::new(b.source.trim().trim_matches('"')));
-                                b.confirm_pack = true;
-                            }
-                            Err(e) => b.error = e.to_string(),
+                            b.source = p.display().to_string();
+                            b.loaded = None
                         }
                     }
-                    ui.separator();
-                    ui.heading(t("2   Route object pack", "2   路線物件套件"));
-                    output(ui, l, b);
-                    ui.checkbox(
-                        &mut b.register_after,
-                        t("Register and place", "登記並放置物件"),
-                    );
-                    if b.loaded.is_some() && ui.button(t("Export…", "匯出…")).clicked() {
-                        b.confirm_pack = true;
-                    }
-                    ui.label(&b.error);
                 });
+                ui.small("DirectX · 3DS · FBX · glTF 2.0 / GLB · USD · OBJ / MTL · OMSI O3D");
+                ui.horizontal_wrapped(|ui| {
+                    for (i, u) in ["m", "cm", "mm"].iter().enumerate() {
+                        ui.selectable_value(&mut b.units, i, *u);
+                    }
+                    ui.checkbox(&mut b.flip, t("Flip Z (LH OBJ)", "反轉 Z（左手座標 OBJ）"));
+                    ui.checkbox(&mut b.bridge, "Blender CLI");
+                });
+                if previous != (b.source.clone(), b.units, b.flip, b.bridge) {
+                    b.loaded = None;
+                    self.studio.preview = None;
+                }
+                let automatic = automatic_o3d && picked_o3d;
+                if ui.button(t("Load 3D preview", "載入三維預覽")).clicked() || automatic {
+                    match b.convert(&self.studio.prefs.blender) {
+                        Ok(k) => {
+                            self.studio.preview = Some(k);
+                            b.error.clear();
+                            if let Some(root) = user_object_root() {
+                                b.root = root;
+                            }
+                            b.pack = suggested_pack(Path::new(b.source.trim().trim_matches('"')));
+                            b.confirm_pack = true;
+                        }
+                        Err(e) => b.error = e.to_string(),
+                    }
+                }
+                ui.separator();
+                ui.heading(t("2   Route object pack", "2   路線物件套件"));
+                output(ui, l, b);
+                ui.checkbox(
+                    &mut b.register_after,
+                    t("Register and place", "登記並放置物件"),
+                );
+                if b.loaded.is_some() && ui.button(t("Export…", "匯出…")).clicked() {
+                    b.confirm_pack = true;
+                }
+                ui.label(&b.error);
+            });
             if b.confirm_pack {
-                ask_pack(ctx, b, l);
+                ask_pack(&ctx, b, l);
             }
-            b.import = import;
         }
         if let Some(r) = &mut self.route {
             if let Some(path) = b.register.take() {
@@ -818,14 +817,12 @@ impl EditorApp {
                 }
             }
             if b.spline {
-                let mut open = true;
-                egui::Window::new(t(
+                ui.heading(t(
                     "Continuous spline & profile loft",
                     "連續樣條放置與斷面放樣",
-                ))
-                .open(&mut open)
-                .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
+                ));
+                ui.scope(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         for (i, name) in
                             ["FreeObj", "Wall", "Dike", "Pole", "Rail", t("Loft", "放樣")]
                                 .iter()
@@ -838,7 +835,7 @@ impl EditorApp {
                         "Pick start and end on the track, or enter metres",
                         "在軌道上點選起終點，或輸入里程（米）",
                     ));
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(t("Rail", "軌道"));
                         ui.add(egui::DragValue::new(&mut b.rail));
                         ui.add(egui::DragValue::new(&mut b.a));
@@ -869,7 +866,7 @@ impl EditorApp {
                         }
                         output(ui, l, b);
                     } else {
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label("ID");
                             ui.add(egui::DragValue::new(&mut b.id));
                             if matches!(b.kind, 0 | 3) {
@@ -878,7 +875,7 @@ impl EditorApp {
                             }
                         });
                         if b.kind == 0 {
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 ui.label("X,Y → X,Y");
                                 for n in &mut b.offsets {
                                     ui.add(egui::DragValue::new(n).speed(0.01));
@@ -887,7 +884,7 @@ impl EditorApp {
                             ui.checkbox(&mut b.tangent, t("Tangent alignment", "切線對齊"));
                         }
                     }
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.toggle_value(&mut b.live_preview, t("Live preview", "即時預覽"));
                         let settings = b.run_settings();
                         if b.live_preview && b.previous.as_ref() != Some(&settings) {
@@ -935,7 +932,6 @@ impl EditorApp {
                     });
                     ui.label(&b.error);
                 });
-                b.spline = open;
             } else {
                 b.clear_preview(r, &mut self.renderer)
             }
@@ -959,76 +955,83 @@ impl EditorApp {
                 }
             }
             let mut open = true;
-            egui::Window::new(t("3D turntable", "三維轉盤預覽"))
-                .default_pos([745., 180.])
-                .open(&mut open)
-                .show(ctx, |ui| {
-                    let result = (|| -> Result<()> {
-                        if b.turntable.is_none() {
-                            b.turntable = Some(Preview::new(&self.wgpu_state)?)
-                        }
-                        let v = b.turntable.as_mut().context("GPU")?;
-                        v.live.prepare(&mut v.route, &key);
-                        self.studio.turn.ui(ui, l, &key, &v.live, vars);
-                        v.live.controls = self.studio.turn.values(&key, vars[0]);
-                        v.renderer.upload_all(&v.route.library);
-                        let asset = v.route.library.get(&key).context("Mesh / 模型")?;
-                        let bounds = asset.local_bounds();
-                        let size = bounds.size();
-                        let orbit = b.orbit.get_or_insert(OrbitState {
-                            target: bounds.center(),
-                            distance: (size.length() * 1.26).max(0.2),
-                            pitch: 0.32,
-                            yaw: 2.6,
-                        });
-                        let res = ui.add(
-                            egui::Image::new((v.texture, egui::vec2(432., 259.2)))
-                                .sense(egui::Sense::drag()),
-                        );
-                        if res.dragged() {
-                            let d = res.drag_delta();
-                            orbit.yaw += d.x as f64 * 0.01;
-                            orbit.pitch = (orbit.pitch + d.y as f64 * 0.01).clamp(-1.5, 1.5)
-                        }
-                        if res.hovered() {
-                            orbit.distance *=
-                                ui.input(|i| (-i.smooth_scroll_delta.y * 0.004).exp()) as f64
-                        }
-                        if b.rotation {
-                            orbit.yaw += self.last_dt as f64 * 0.55;
-                        }
-                        let pose = orbit_pose(orbit, 0.88, 0.01, 1e5).context("Camera")?;
-                        v.renderer.extras.clear();
-                        v.live
-                            .emit(&mut v.renderer, &key, DMat4::IDENTITY, vars, 1.);
-                        let _ = v.renderer.render(&FrameInput {
-                            scene: &v.route.scene,
-                            library: &v.route.library,
-                            pose: &pose,
-                            settings: &RenderSettings {
-                                sky: false,
-                                fullbright: true,
-                                alignment: false,
-                                draw_distance_m: 1e5,
-                                ..Default::default()
-                            },
-                            selected_entity: None,
-                        });
-                        ui.label(format!(
-                            "{:.2} × {:.2} × {:.2} m   •   {} V   {} △",
-                            size.x, size.y, size.z, asset.stats.vertices, asset.stats.triangles
-                        ));
-                        ui.horizontal(|ui| {
-                            ui.toggle_value(&mut b.rotation, t("Auto rotate", "自動旋轉"));
-                            ui.toggle_value(&mut self.studio.play, t("Play", "播放"));
-                            studio::clock_ui(ui, &mut self.studio.time);
-                        });
-                        Ok(())
-                    })();
-                    if let Err(e) = result {
-                        ui.label(e.to_string());
+            ui.separator();
+            ui.horizontal_wrapped(|ui| {
+                ui.heading(t("3D turntable", "三維轉盤預覽"));
+                if ui.button(t("Close", "關閉")).clicked() {
+                    open = false;
+                }
+            });
+            ui.scope(|ui| {
+                let result = (|| -> Result<()> {
+                    if b.turntable.is_none() {
+                        b.turntable = Some(Preview::new(&self.wgpu_state)?)
                     }
-                });
+                    let v = b.turntable.as_mut().context("GPU")?;
+                    v.live.prepare(&mut v.route, &key);
+                    self.studio.turn.ui(ui, l, &key, &v.live, vars);
+                    v.live.controls = self.studio.turn.values(&key, vars[0]);
+                    v.renderer.upload_all(&v.route.library);
+                    let asset = v.route.library.get(&key).context("Mesh / 模型")?;
+                    let bounds = asset.local_bounds();
+                    let size = bounds.size();
+                    let orbit = b.orbit.get_or_insert(OrbitState {
+                        target: bounds.center(),
+                        distance: (size.length() * 1.26).max(0.2),
+                        pitch: 0.32,
+                        yaw: 2.6,
+                    });
+                    let res = ui.add(
+                        egui::Image::new((
+                            v.texture,
+                            egui::vec2(1., 0.6) * ui.available_width().min(480.),
+                        ))
+                        .sense(egui::Sense::drag()),
+                    );
+                    if res.dragged() {
+                        let d = res.drag_delta();
+                        orbit.yaw += d.x as f64 * 0.01;
+                        orbit.pitch = (orbit.pitch + d.y as f64 * 0.01).clamp(-1.5, 1.5)
+                    }
+                    if res.hovered() {
+                        orbit.distance *=
+                            ui.input(|i| (-i.smooth_scroll_delta.y * 0.004).exp()) as f64
+                    }
+                    if b.rotation {
+                        orbit.yaw += self.last_dt as f64 * 0.55;
+                    }
+                    let pose = orbit_pose(orbit, 0.88, 0.01, 1e5).context("Camera")?;
+                    v.renderer.extras.clear();
+                    v.live
+                        .emit(&mut v.renderer, &key, DMat4::IDENTITY, vars, 1.);
+                    let _ = v.renderer.render(&FrameInput {
+                        scene: &v.route.scene,
+                        library: &v.route.library,
+                        pose: &pose,
+                        settings: &RenderSettings {
+                            sky: false,
+                            fullbright: true,
+                            alignment: false,
+                            draw_distance_m: 1e5,
+                            ..Default::default()
+                        },
+                        selected_entity: None,
+                    });
+                    ui.label(format!(
+                        "{:.2} × {:.2} × {:.2} m   •   {} V   {} △",
+                        size.x, size.y, size.z, asset.stats.vertices, asset.stats.triangles
+                    ));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.toggle_value(&mut b.rotation, t("Auto rotate", "自動旋轉"));
+                        ui.toggle_value(&mut self.studio.play, t("Play", "播放"));
+                        studio::clock_ui(ui, &mut self.studio.time);
+                    });
+                    Ok(())
+                })();
+                if let Err(e) = result {
+                    ui.label(e.to_string());
+                }
+            });
             if !open {
                 b.clear_remote_preview();
                 self.studio.preview = None;
@@ -1370,6 +1373,7 @@ impl EditorApp {
                 crate::edits::check_destination(&base)?;
                 let temp = tempfile::tempdir_in(base)?;
                 let key = BrowserState::preview_files(&temp, &data)?;
+                self.workspace(5);
                 self.studio.objects.clear_remote_preview();
                 self.studio.preview = Some(key.clone());
                 self.studio.objects.remote_preview = Some((temp, key));

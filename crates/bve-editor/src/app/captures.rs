@@ -592,3 +592,73 @@ fn capture_m5() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "Set BVE_KCR_RW to the KCR-EastRail-V2.5.rw route"]
+fn capture_legacy_workspace() -> Result<()> {
+    let path = PathBuf::from(std::env::var_os("BVE_KCR_RW").context("KCR RW")?);
+    let original = std::fs::read(&path)?;
+    let gpu = headless::create_gpu_context()?;
+    let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let (output, mut app, ctx) = setup_ui(&gpu);
+    app.load_route(&path, false)?;
+    app.workspace(0);
+    app.studio.shelf = true;
+    let start = Instant::now();
+    while app.streaming {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        app.poll_stream();
+        app.upload_pending();
+        ensure!(start.elapsed().as_secs() < 90, "streaming timeout");
+    }
+    let r = app.route.as_ref().context("route")?;
+    app.renderer.upload_all(&r.library);
+    let count = r.scene.entities.len();
+    ensure!(r.scene.station_jumps.len() == 12 && count > 400);
+    app.track_pos = 9700.;
+    app.mode = CameraMode::TrackFollow;
+    app.outliner_tab = OutlinerTab::All;
+    ensure!(app.outliner_rows().len() == count);
+    app.outliner_tab = OutlinerTab::Rails;
+    ensure!(app.outliner_rows().len() > 400);
+    app.outliner_tab = OutlinerTab::Objects;
+    ensure!(app.outliner_rows().len() == 169);
+    let paint = |app: &mut EditorApp, name: &str| -> Result<()> {
+        for _ in 0..4 {
+            draw_ui(&output, app, &ctx, vec![])?;
+        }
+        capture_named(&output, name)
+    };
+    app.studio.prefs.icon_only = true;
+    app.open_converter();
+    paint(&mut app, "legacy-route")?;
+    app.studio.converter = None;
+    app.workspace(5);
+    app.studio.objects.import = true;
+    app.studio.settings = true;
+    app.locale = Locale::En;
+    app.locale.select(&ctx);
+    app.studio.prefs.icon_only = false;
+    app.studio.prefs.english = true;
+    app.mode = CameraMode::FreeFly;
+    app.fly_speed = 99.6035217857833;
+    app.studio.preview = app
+        .route
+        .as_ref()
+        .and_then(|r| r.scene.placements.first())
+        .map(|p| p.asset.clone());
+    paint(&mut app, "workspace-docks")?;
+    app.workspace(4);
+    app.studio.settings = false;
+    paint(&mut app, "../target/spline-dock")?;
+    app.workspace(5);
+    paint(&mut app, "../target/asset-dock")?;
+    ensure!(!app.is_dirty());
+    ensure!(std::fs::read(&path)? == original);
+    gpu.device.poll(wgpu::PollType::wait_indefinitely())?;
+    ensure!(
+        pollster::block_on(scope.pop()).is_none(),
+        "validation error"
+    );
+    Ok(())
+}
