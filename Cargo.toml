@@ -5,6 +5,7 @@ members = [
     "crates/bve-formats",
     "crates/bve-mesh-ops",
     "crates/bve-editor",
+    "crates/bve-fidelity",
 ]
 
 [workspace.package]

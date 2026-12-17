@@ -203,7 +203,12 @@ with tempfile.TemporaryDirectory() as tmp:
         call("clear_selection")
         for m in ["free", "orbit"]:
             call("set_camera", mode=m, x=1, y=3, z=12, pitch_deg=5, yaw_deg=43)
-        assert call("configure_view", upscaling="fsr", quality="balanced", frame_gen=True)["graphics"]["generate"]
+        caps = call("configure_view", upscaling="fsr1", quality="balanced", frame_gen=False)
+        assert caps["graphics"]["upscale"] == "Spatial"
+        if caps["fsr31_available"]:
+            assert call("configure_view", upscaling="fsr", frame_gen=True)["graphics"]["generate"]
+            if caps["dlss_available"]:
+                assert call("configure_view", upscaling="dlss", frame_gen=True)["graphics"]["generate"]
         assert not call("configure_view", upscaling="native", frame_gen=False)["graphics"]["generate"]
         for m in ["cab", "chase"]:
             call("set_camera", mode=m)

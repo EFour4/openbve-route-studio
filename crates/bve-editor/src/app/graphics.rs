@@ -36,6 +36,7 @@ pub(super) enum Upscale {
     #[default]
     Native,
     Fsr,
+    Spatial,
     Dlss,
 }
 #[derive(Default, Copy, Clone, PartialEq, Eq, Serialize, Deserialize, Debug)]
@@ -159,12 +160,15 @@ impl Options {
         ui.horizontal_wrapped(|ui| {
             ui.label(t("Upscaling", "解像度提升"));
             ui.selectable_value(&mut self.upscale, Upscale::Native, t("Native", "原生"));
-            ui.selectable_value(&mut self.upscale, Upscale::Fsr, "AMD FSR 1.0");
+            ui.selectable_value(&mut self.upscale, Upscale::Spatial, "FSR 1.0");
+            ui.add_enabled_ui(supports_fsr(&state.device), |ui| {
+                ui.selectable_value(&mut self.upscale, Upscale::Fsr, "FSR 3.1");
+            });
             ui.add_enabled_ui(dlss, |ui| {
-                ui.selectable_value(&mut self.upscale, Upscale::Dlss, "NVIDIA DLSS SR")
+                ui.selectable_value(&mut self.upscale, Upscale::Dlss, dlss_label())
                     .on_hover_text(t(
-                        "Super Resolution · SDK 310.5.3 · automatic model selection",
-                        "超解像度 · SDK 310.5.3 · 自動選擇模型",
+                        "Super Resolution · the NVIDIA driver can override the requested model",
+                        "超解像度 · NVIDIA 驅動程式可能會覆寫所選模型",
                     ));
             });
         });
@@ -189,22 +193,34 @@ impl Options {
                 );
             });
         });
-        if self.upscale == Upscale::Dlss {
+        let available = supports_fsr(&state.device);
+        if !available {
             self.generate = false;
+            if self.upscale == Upscale::Fsr {
+                self.upscale = Upscale::Spatial;
+            }
         }
-        ui.add_enabled_ui(self.upscale != Upscale::Dlss, |ui| {
+        ui.add_enabled_ui(available, |ui| {
             ui.checkbox(
                 &mut self.generate,
                 t(
-                    "Frame Gen · camera reprojection (experimental)",
-                    "畫格生成 · 鏡頭重投影（實驗功能）",
+                    "FSR 3.1 Frame Generation (experimental)",
+                    "FSR 3.1 畫格生成（實驗功能）",
                 ),
             );
         });
-        ui.weak(t(
-            "Studio reprojects every other frame during small camera moves. Edges may smear. Disabled with DLSS.",
-            "鏡頭小幅移動時，工作室每隔一幀會以重投影生成畫面。邊緣或有拖影。使用 DLSS 時停用。",
-        ));
+        if available {
+            ui.weak(t("Optical flow inserts a frame between camera views. Adds latency and may ghost. Paused during editing, playback and loading.",
+                "使用光流在兩個鏡頭畫面之間插入一幀，會增加延遲，邊緣或有殘影。編輯、播放及載入期間暫停。"));
+        } else if info.backend == wgpu::Backend::Dx12 {
+            ui.weak(t("FSR 3.1 requires shader model 6 and DXC. Install DXC or switch to Vulkan and restart.",
+                "FSR 3.1 需要 Shader Model 6 和 DXC。請安裝 DXC，或切換至 Vulkan 並重新啟動。"));
+        } else {
+            ui.weak(t(
+                "FSR 3.1 needs GPU subgroup and texture support. Try Vulkan or FSR 1.0.",
+                "FSR 3.1 需要顯示卡支援子群組及紋理功能。請嘗試 Vulkan 或 FSR 1.0。",
+            ));
+        }
         if let Some(message) = &g.error {
             ui.colored_label(egui::Color32::YELLOW, message);
         }
@@ -279,7 +295,8 @@ fn texture(
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format,
-            usage: wgpu::TextureUsages::STORAGE_BINDING
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::STORAGE_BINDING
                 | wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::COPY_SRC
                 | wgpu::TextureUsages::COPY_DST,
@@ -297,7 +314,176 @@ fn transform(old: CameraPose, new: CameraPose, size: [u32; 2]) -> Mat4 {
         * render_view_projection(&new, aspect).inverse()
 }
 
+fn dlss_label() -> &'static str {
+    if option_env!("BVE_DLSS_PRESET") == Some("M") {
+        "DLSS 4.5 SR · M"
+    } else {
+        "NVIDIA DLSS SR"
+    }
+}
+
+pub(super) fn supports_fsr(device: &wgpu::Device) -> bool {
+    device
+        .features()
+        .contains(bve_fidelity::required_features())
+        && device.limits().max_storage_textures_per_shader_stage >= 12
+}
+
+struct Temporal {
+    color: wgpu::TextureView,
+    depth: wgpu::TextureView,
+    motion: wgpu::TextureView,
+    upscale: Option<(bve_fidelity::FsrUpscaler, wgpu::TextureView, Pass)>,
+    interpolate: Option<(bve_fidelity::FsrFrameGenerator, wgpu::TextureView)>,
+    frame: u64,
+    last: Instant,
+    origin: Option<DVec3>,
+}
+
+impl Temporal {
+    fn new(
+        state: &RenderState,
+        target: &OffscreenTarget,
+        options: Options,
+        size: [u32; 2],
+        shader: &wgpu::ShaderModule,
+        matrix: &wgpu::Buffer,
+        current: &wgpu::TextureView,
+    ) -> Result<(Self, Pass)> {
+        use wgpu::{BindingResource::TextureView as V, TextureFormat::*};
+        let d = &state.device;
+        let internal = [target.width(), target.height()];
+        anyhow::ensure!(
+            supports_fsr(d) && internal.into_iter().all(|n| n >= 64),
+            "FSR 3.1 unavailable for this device or viewport size"
+        );
+        let color = texture(d, internal, Rgba16Float);
+        let depth = texture(d, internal, R32Float);
+        let motion = texture(d, internal, Rg16Float);
+        let prepare = Pass::new(
+            d,
+            shader,
+            "prepare_fsr",
+            internal,
+            &[
+                (0, V(target.color_view())),
+                (2, V(&target.depth_view)),
+                (3, matrix.as_entire_binding()),
+                (5, V(&color)),
+                (6, V(&depth)),
+                (7, V(&motion)),
+            ],
+        );
+        let upscale = if options.upscale == Upscale::Fsr {
+            let sr = bve_fidelity::FsrUpscaler::new(d, internal, size)?;
+            let linear = texture(d, size, Rgba16Float);
+            let encode = Pass::new(
+                d,
+                shader,
+                "encode_sdr",
+                size,
+                &[(0, V(&linear)), (1, V(current))],
+            );
+            Some((sr, linear, encode))
+        } else {
+            None
+        };
+        let interpolate = if options.generate {
+            let fg = bve_fidelity::FsrFrameGenerator::new(d, internal, size, false)?;
+            Some((fg, texture(d, size, Rgba8Unorm)))
+        } else {
+            None
+        };
+        Ok((
+            Self {
+                color,
+                depth,
+                motion,
+                upscale,
+                interpolate,
+                frame: 0,
+                last: Instant::now(),
+                origin: None,
+            },
+            prepare,
+        ))
+    }
+
+    fn apply(
+        &mut self,
+        mut encoder: wgpu::CommandEncoder,
+        current: &wgpu::TextureView,
+        pose: CameraPose,
+        jitter: [f32; 2],
+        reset: bool,
+        generate: bool,
+    ) -> Result<wgpu::CommandEncoder> {
+        let delta_ms = (self.last.elapsed().as_secs_f32() * 1000.).clamp(0.1, 100.);
+        self.last = Instant::now();
+        if let Some((sr, out, encode)) = &mut self.upscale {
+            encoder = sr.record(
+                encoder,
+                &bve_fidelity::FsrUpscaleInputs {
+                    color: self.color.texture(),
+                    depth: self.depth.texture(),
+                    motion_vectors: self.motion.texture(),
+                    output: out.texture(),
+                    motion_vector_scale: [1.; 2],
+                    jitter,
+                    sharpness: 0.25,
+                    delta_ms,
+                    near: pose.near as f32,
+                    far: pose.far as f32,
+                    fov_y: pose.fov_y as f32,
+                    reset,
+                },
+            )?;
+            encode.run(&mut encoder);
+        }
+        if !generate {
+            self.origin = None;
+        } else if let Some((fg, out)) = &mut self.interpolate {
+            let reset = reset || self.origin.is_none();
+            if reset {
+                self.origin = Some(pose.position);
+            }
+            let right_handed =
+                |v: DVec3| glam::vec3(v.x as f32, v.y as f32, -v.z as f32).to_array();
+            encoder = fg.record(
+                encoder,
+                &bve_fidelity::FsrGenerateInputs {
+                    color: current.texture(),
+                    hudless: None,
+                    depth: self.depth.texture(),
+                    motion_vectors: self.motion.texture(),
+                    output: out.texture(),
+                    motion_vector_scale: [1.; 2],
+                    jitter,
+                    delta_ms,
+                    near: pose.near as f32,
+                    far: pose.far as f32,
+                    fov_y: pose.fov_y as f32,
+                    camera_position: right_handed(
+                        pose.position - self.origin.unwrap_or(pose.position),
+                    ),
+                    camera_axes: [pose.up, pose.right, pose.forward].map(right_handed),
+                    frame_id: self.frame,
+                    reset,
+                    debug_view: false,
+                },
+            )?;
+        }
+        self.frame = self.frame.wrapping_add(1);
+        Ok(encoder)
+    }
+}
+
 struct Chain {
+    options: Options,
+    current: wgpu::TextureView,
+    temporal: Option<Temporal>,
+    eligible: bool,
+    settle: u8,
     view: wgpu::TextureView,
     matrix: wgpu::Buffer,
     passes: Vec<Pass>,
@@ -314,7 +500,7 @@ struct Chain {
 pub(super) struct Viewport {
     chain: Option<Chain>,
     key: Option<(Options, [u32; 2], u64)>,
-    error: Option<String>,
+    pub(super) error: Option<String>,
     #[cfg(all(
         feature = "dlss",
         target_arch = "x86_64",
@@ -327,9 +513,22 @@ impl Viewport {
     pub(super) fn generated(&self) -> bool {
         self.chain.as_ref().is_some_and(|c| c.generated)
     }
-    #[cfg(test)]
     pub(super) fn active(&self) -> bool {
-        self.chain.is_some() && self.error.is_none()
+        self.chain.is_some()
+    }
+    // Keep the current textures while dragging a dock splitter. Rebuild
+    // temporal pipelines once on release instead of for each pixel moved.
+    pub(super) fn during_drag(&self, size: [u32; 2], dragging: bool) -> [u32; 2] {
+        match self.key {
+            Some((options, old, _))
+                if dragging
+                    && (options.generate
+                        || matches!(options.upscale, Upscale::Fsr | Upscale::Dlss)) =>
+            {
+                old
+            }
+            _ => size,
+        }
     }
     pub(super) fn reset(&mut self) {
         self.key = None;
@@ -366,6 +565,13 @@ impl Viewport {
         self.chain = None;
         self.key = Some((options, size, renderer.target_generation()));
         self.error = None;
+        if !supports_fsr(&state.device) && (options.upscale == Upscale::Fsr || options.generate) {
+            self.error = Some("FSR 3.1 unavailable · 請檢查圖形設定 / Check Graphics".into());
+            if options.upscale == Upscale::Fsr {
+                options.upscale = Upscale::Spatial;
+            }
+            options.generate = false;
+        }
         if options.upscale == Upscale::Dlss && !self.available() {
             self.error = Some("DLSS unavailable · 原生 / Native".into());
             options = Options::default();
@@ -425,23 +631,7 @@ impl Viewport {
         let mut view = gamma(target);
         use wgpu::BindingResource::TextureView as V;
         let image = |extent| texture(device, extent, wgpu::TextureFormat::Rgba8Unorm);
-        if options.generate && options.upscale != Upscale::Dlss {
-            let out = image(internal);
-            passes.push(Pass::new(
-                device,
-                &shader,
-                "warp",
-                internal,
-                &[
-                    (0, V(&view)),
-                    (1, V(&out)),
-                    (2, V(&target.depth_view)),
-                    (3, matrix.as_entire_binding()),
-                ],
-            ));
-            view = out;
-        }
-        if options.upscale == Upscale::Fsr {
+        if options.upscale == Upscale::Spatial {
             for entry in ["easu", "rcas"] {
                 let out = image(size);
                 passes.push(Pass::new(
@@ -473,8 +663,30 @@ impl Viewport {
                 ],
             ));
         }
+        if matches!(options.upscale, Upscale::Fsr | Upscale::Native) {
+            view = image(size);
+        }
+        let temporal = if options.upscale == Upscale::Fsr || options.generate {
+            match Temporal::new(state, target, options, size, &shader, &matrix, &view) {
+                Ok((temporal, prepare)) => {
+                    passes.push(prepare);
+                    Some(temporal)
+                }
+                Err(e) => {
+                    self.fallback(renderer, format!("FSR → Native · {e}"));
+                    return true;
+                }
+            }
+        } else {
+            None
+        };
         self.chain = Some(Chain {
-            view,
+            options,
+            current: view.clone(),
+            view: if options.generate { image(size) } else { view },
+            temporal,
+            eligible: false,
+            settle: 0,
             matrix,
             passes,
             previous: None,
@@ -488,6 +700,17 @@ impl Viewport {
         });
         true
     }
+    fn fallback(&mut self, renderer: &mut RouteRenderer, message: String) {
+        logging::record(Level::Warn, "gpu", &message);
+        self.error = Some(message);
+        self.chain = None;
+        if let Some((_, size, generation)) = &mut self.key {
+            renderer.ensure_target(size[0], size[1]);
+            renderer.invalidate_view();
+            *generation = renderer.target_generation();
+        }
+    }
+
     pub(super) fn view(&self, target: &OffscreenTarget) -> wgpu::TextureView {
         self.chain
             .as_ref()
@@ -512,71 +735,125 @@ impl Viewport {
         let Some(chain) = &mut self.chain else {
             return ordinary(renderer);
         };
-        let (options, _, _) = self.key?;
-        let target = renderer.target()?;
-        let size = [target.width(), target.height()];
-        let pose = *input.pose;
-        let old = chain.previous;
-        let generate = options.generate
-            && options.upscale != Upscale::Dlss
-            && can_generate
-            && !chain.generated
-            && old.is_some_and(|p| {
-                p != pose
-                    && p.position.distance(pose.position) < 0.6
-                    && p.forward.dot(pose.forward) > 0.999
-                    && p.up.dot(pose.up) > 0.999
-                    && p.fov_y == pose.fov_y
-            });
-        let mut matrix = Mat4::IDENTITY;
-        let stats = if generate {
-            matrix = transform(old?, pose, size);
-            renderer.invalidate_view();
-            None
-        } else {
-            #[cfg(all(
-                feature = "dlss",
-                target_arch = "x86_64",
-                any(target_os = "windows", target_os = "linux")
-            ))]
-            if let Some(session) = &mut chain.dlss {
-                matrix = transform(old.unwrap_or(pose), pose, size);
-                renderer.jitter = session.next_jitter();
+        match chain.render(state, renderer, input, continuous, can_generate) {
+            Ok(stats) => stats,
+            Err(e) => {
+                self.fallback(renderer, format!("GPU → Native · {e:#}"));
+                Some(renderer.render(input))
             }
-            let stats = ordinary(renderer);
-            renderer.jitter = [0.; 2];
-            stats.as_ref()?;
-            chain.previous = Some(pose);
-            stats
+        }
+    }
+}
+
+fn copy(encoder: &mut wgpu::CommandEncoder, src: &wgpu::Texture, dst: &wgpu::TextureView) {
+    encoder.copy_texture_to_texture(
+        src.as_image_copy(),
+        dst.texture().as_image_copy(),
+        src.size(),
+    );
+}
+
+impl Chain {
+    fn render(
+        &mut self,
+        state: &RenderState,
+        renderer: &mut RouteRenderer,
+        input: &FrameInput<'_>,
+        continuous: bool,
+        can_generate: bool,
+    ) -> Result<Option<FrameStats>> {
+        let options = self.options;
+        let pose = *input.pose;
+        let old = self.previous;
+        let cut = old.is_none_or(|p| {
+            p.position.distance(pose.position) > 10.
+                || p.forward.dot(pose.forward) < 0.9
+                || p.up.dot(pose.up) < 0.9
+                || p.near != pose.near
+                || p.far != pose.far
+                || p.fov_y != pose.fov_y
+        });
+        // Present the second real frame on the repaint following its midpoint.
+        // Never hold back a camera cut, edit, or streaming update.
+        if std::mem::take(&mut self.generated) && can_generate && !cut {
+            let mut encoder = state.device.create_command_encoder(&Default::default());
+            copy(&mut encoder, self.current.texture(), &self.view);
+            state.queue.submit([encoder.finish()]);
+            return Ok(None);
+        }
+        let jitter = self
+            .temporal
+            .as_ref()
+            .and_then(|t| t.upscale.as_ref().map(|(s, _, _)| s.jitter(t.frame)))
+            .unwrap_or_default();
+        #[cfg(all(
+            feature = "dlss",
+            target_arch = "x86_64",
+            any(target_os = "windows", target_os = "linux")
+        ))]
+        let jitter = self.dlss.as_mut().map_or(jitter, ngx::Session::next_jitter);
+        // A paused view still needs a short sequence of real samples to
+        // resolve thin wires. Stop accumulating once the view has settled.
+        if old != Some(pose) && matches!(options.upscale, Upscale::Dlss | Upscale::Fsr) {
+            self.settle = 8;
+        } else if self.settle > 0 && !continuous {
+            self.settle -= 1;
+            renderer.invalidate_view();
+        }
+        renderer.jitter = jitter;
+        let stats = if continuous {
+            Some(renderer.render(input))
+        } else {
+            renderer.paused_frame(input)
         };
-        chain.generated = generate;
+        renderer.jitter = [0.; 2];
+        if stats.is_none() {
+            return Ok(None);
+        }
+        let target = renderer.target().context("missing frame target")?;
+        let size = [target.width(), target.height()];
+        let matrix = transform(old.unwrap_or(pose), pose, size);
         state.queue.write_buffer(
-            &chain.matrix,
+            &self.matrix,
             0,
             bytemuck::cast_slice(&matrix.to_cols_array()),
         );
         let mut encoder = state.device.create_command_encoder(&Default::default());
-        for pass in &chain.passes {
+        for pass in &self.passes {
             pass.run(&mut encoder);
+        }
+        if options.upscale == Upscale::Native {
+            copy(&mut encoder, target.color_texture(), &self.current);
         }
         #[cfg(all(
             feature = "dlss",
             target_arch = "x86_64",
             any(target_os = "windows", target_os = "linux")
         ))]
-        if let Some(session) = &mut chain.dlss {
-            let reset = old.is_none_or(|p| {
-                p.position.distance(pose.position) > 10. || p.forward.dot(pose.forward) < 0.9
-            });
-            if let Err(e) = session.render(state, encoder, renderer.target()?, &chain.view, reset) {
-                self.error = Some(format!("DLSS → Native · {e}"));
-                self.sdk = None;
-                self.reset();
+        if let Some(session) = &mut self.dlss {
+            session.render(state, encoder, target, &self.current, cut)?;
+            if !options.generate {
+                self.previous = Some(pose);
+                return Ok(stats);
             }
-            return stats;
+            encoder = state.device.create_command_encoder(&Default::default());
+        }
+        if let Some(t) = &mut self.temporal {
+            encoder = t.apply(encoder, &self.current, pose, jitter, cut, can_generate)?;
+            if let Some((_, midpoint)) = &t.interpolate {
+                self.generated = can_generate && self.eligible && !cut && old != Some(pose);
+                let from = if self.generated {
+                    midpoint
+                } else {
+                    &self.current
+                };
+                copy(&mut encoder, from.texture(), &self.view);
+            }
         }
         state.queue.submit([encoder.finish()]);
-        stats
+        self.previous = Some(pose);
+        self.eligible = can_generate;
+        Ok(stats)
     }
 }
 
@@ -592,6 +869,24 @@ fn gamma(target: &OffscreenTarget) -> wgpu::TextureView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn temporal_resize_is_deferred_until_release() {
+        let mut viewport = Viewport::default();
+        for upscale in [Upscale::Fsr, Upscale::Dlss] {
+            viewport.key = Some((
+                Options {
+                    upscale,
+                    ..Default::default()
+                },
+                [1911, 1236],
+                1,
+            ));
+            assert_eq!(viewport.during_drag([800, 600], true), [1911, 1236]);
+            assert_eq!(viewport.during_drag([800, 600], false), [800, 600]);
+        }
+        viewport.reset();
+        assert_eq!(viewport.during_drag([800, 600], true), [800, 600]);
+    }
     #[test]
     fn quality_rounding_and_legacy_defaults() -> Result<()> {
         let mut p: Options = serde_json::from_str("{}")?;

@@ -1,0 +1,19 @@
+[package]
+name = "bve-fidelity"
+version.workspace = true
+publish = false
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+description = "Single-threaded FidelityFX viewport backend for wgpu 29"
+
+[dependencies]
+bytemuck.workspace = true
+thiserror.workspace = true
+sp-fidelity = { version = "=0.3.3", features = ["frame-generation"] }
+wgpu = { version = "=29.0.4", features = ["std","wgsl"], default-features = false }
+naga = { version = "=29.0.4", features = ["wgsl-in"] }
+wgpu-naga-bridge = "=29.0.4"
+
+[lints]
+workspace = true

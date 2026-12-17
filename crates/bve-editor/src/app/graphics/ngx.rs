@@ -20,6 +20,7 @@ pub(in crate::app) fn setup(create: &WgpuSetupCreateNew) -> Result<(WgpuSetupExi
     }))?;
     anyhow::ensure!(adapter.get_info().vendor == 0x10de, "DLSS requires NVIDIA");
     let mut desc = (create.device_descriptor)(&adapter);
+    bve_fidelity::configure(&adapter, &mut desc);
     desc.required_limits.max_texture_dimension_2d = adapter.limits().max_texture_dimension_2d;
     let (device, queue) = dlss::request_device(PROJECT, &adapter, &desc, &mut support, None)?;
     anyhow::ensure!(
@@ -39,6 +40,7 @@ pub(in crate::app) fn setup(create: &WgpuSetupCreateNew) -> Result<(WgpuSetupExi
 }
 pub(super) struct Session {
     sr: Sr,
+    internal: [u32; 2],
     color: wgpu::TextureView,
     pub(super) motion: wgpu::TextureView,
     frame: u32,
@@ -64,18 +66,24 @@ impl Session {
             &state.device,
             &state.queue,
         )?;
-        anyhow::ensure!(!sr.render_resolution().contains(&0), "invalid DLSS size");
-        let motion = texture(
-            &state.device,
-            sr.render_resolution(),
-            wgpu::TextureFormat::Rg32Float,
-        );
+        // dlss_wgpu 4 returns the *minimum* dynamic size for render_resolution().
+        // Use Studio's actual preset ratio within NGX's per-axis size bounds.
+        let bounds = sr.render_resolution_range();
+        let mut internal = Options {
+            upscale: Upscale::Dlss,
+            quality,
+            ..Default::default()
+        }
+        .size(size);
+        for (i, axis) in internal.iter_mut().enumerate() {
+            let (min, max) = (bounds.start()[i], bounds.end()[i]);
+            anyhow::ensure!(min > 0 && min <= max, "invalid DLSS range {bounds:?}");
+            *axis = (*axis).clamp(min, max);
+        }
+        let motion = texture(&state.device, internal, wgpu::TextureFormat::Rg32Float);
         Ok(Self {
-            color: texture(
-                &state.device,
-                sr.render_resolution(),
-                wgpu::TextureFormat::Rgba8Unorm,
-            ),
+            color: texture(&state.device, internal, wgpu::TextureFormat::Rgba8Unorm),
+            internal,
             sr,
             motion,
             frame: 0,
@@ -83,7 +91,7 @@ impl Session {
         })
     }
     pub(super) fn size(&self) -> [u32; 2] {
-        self.sr.render_resolution()
+        self.internal
     }
     pub(super) fn next_jitter(&mut self) -> [f32; 2] {
         self.jitter = self.sr.suggested_jitter(self.frame, self.size());
@@ -104,6 +112,24 @@ impl Session {
             self.color.texture().as_image_copy(),
             target.color_texture().size(),
         );
+        // NGX writes through Vulkan outside wgpu's initialization tracking.
+        // Without a tracked write, sampling clears the first frame and the
+        // paused-frame cache keeps presenting black until the camera moves.
+        if self.frame == 0 {
+            drop(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Initialize NGX output"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: out,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            }));
+        }
         let params = Params {
             color: &self.color,
             depth: &target.depth_view,

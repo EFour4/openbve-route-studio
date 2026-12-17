@@ -1246,12 +1246,13 @@ impl EditorApp {
         } else {
             self.studio.prefs.graphics
         };
-        let recreated = self.graphics.prepare(
-            &self.wgpu_state,
-            &mut self.renderer,
-            options,
+        let extent = self.graphics.during_drag(
             [width, height],
+            self.local.is_none() && ui.input(|i| i.pointer.primary_down()),
         );
+        let recreated =
+            self.graphics
+                .prepare(&self.wgpu_state, &mut self.renderer, options, extent);
         if recreated
             || self.texture_id.is_none()
             || self.registered_generation != self.renderer.target_generation()
@@ -1365,6 +1366,7 @@ impl EditorApp {
             && !captured
             && self.work.placing.is_none()
             && !ui.input(|i| i.pointer.primary_down());
+        let was_active = self.graphics.active();
         if let Some(stats) = self.graphics.draw(
             &self.wgpu_state,
             &mut self.renderer,
@@ -1375,6 +1377,21 @@ impl EditorApp {
             self.last_stats = stats;
         }
 
+        if was_active && !self.graphics.active() {
+            // A failed dispatch switched back to native after texture registration.
+            self.registered_generation = 0;
+            if let (Some(id), Some(target)) = (self.texture_id, self.renderer.target()) {
+                self.wgpu_state
+                    .renderer
+                    .write()
+                    .update_egui_texture_from_wgpu_texture(
+                        &self.wgpu_state.device,
+                        &self.graphics.view(target),
+                        wgpu::FilterMode::Linear,
+                        id,
+                    );
+            }
+        }
         if let Some(texture_id) = self.texture_id {
             let painter = ui.painter_at(rect);
             painter.image(
@@ -2063,6 +2080,7 @@ pub fn run_gui(route: Option<PathBuf>) -> Result<()> {
         let original = setup.device_descriptor.clone();
         setup.device_descriptor = std::sync::Arc::new(move |adapter| {
             let mut desc = original(adapter);
+            bve_fidelity::configure(adapter, &mut desc);
             desc.required_limits.max_texture_dimension_2d =
                 adapter.limits().max_texture_dimension_2d;
             desc

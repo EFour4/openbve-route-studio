@@ -818,6 +818,7 @@ fn capture_graphics() -> Result<()> {
     app.workspace(0);
     app.studio.shelf = true;
     app.track_pos = 9700.;
+    app.studio.prefs.graphics = Default::default();
     let start = Instant::now();
     while app.streaming {
         std::thread::sleep(std::time::Duration::from_millis(10));
@@ -827,6 +828,14 @@ fn capture_graphics() -> Result<()> {
     }
     let route = app.route.as_ref().context("route")?;
     app.renderer.upload_all(&route.library);
+    if let Ok(start) = std::env::var("BVE_GRAPHICS_BENCH_M") {
+        benchmark_viewport(&mut app, start.parse()?)?;
+        ensure!(original == std::fs::read(path)?);
+        if let Some(e) = pollster::block_on(scope.pop()) {
+            anyhow::bail!("GPU validation: {e}");
+        }
+        return Ok(());
+    }
     let draw = |app: &mut EditorApp| draw_ui(&output, app, &ctx, vec![]);
     let paint = |app: &mut EditorApp, name: &str| -> Result<()> {
         for _ in 0..4 {
@@ -867,10 +876,14 @@ fn capture_graphics() -> Result<()> {
     app.studio.prefs.graphics.generate = true;
     paint(&mut app, "fsr14")?;
     check_gamma()?;
-    ensure!(app.graphics.active() && app.last_stats.width < native);
+    ensure!(
+        app.graphics.active() && app.last_stats.width < native,
+        "{:?}",
+        app.graphics.error
+    );
     app.track_pos += 0.2;
     draw(&mut app)?;
-    ensure!(app.graphics.generated(), "camera reprojection");
+    ensure!(app.graphics.generated(), "optical flow interpolation");
     capture_named(&output, "../target/generated14")?;
     check_gamma()?;
     draw(&mut app)?;
@@ -921,8 +934,33 @@ fn capture_graphics() -> Result<()> {
         any(target_os = "windows", target_os = "linux")
     ))]
     {
+        // The English inspector can have a different width. Measure the
+        // native viewport again before switching without moving the camera.
+        app.studio.prefs.graphics = Default::default();
+        draw(&mut app)?;
+        draw(&mut app)?;
+        let native = app.last_stats.width;
         app.studio.prefs.graphics.upscale = Upscale::Dlss;
-        app.studio.prefs.graphics.generate = false;
+        draw(&mut app)?;
+        capture_named(&output, "../target/dlss-first")?;
+        ensure!(
+            app.last_stats.width.abs_diff(native * 2 / 3) < 3,
+            "DLSS Quality input width"
+        );
+        check_gamma()?;
+        draw(&mut app)?;
+        check_gamma()?;
+        for quality in [
+            graphics::Quality::Performance,
+            graphics::Quality::Balanced,
+            graphics::Quality::High,
+        ] {
+            app.studio.prefs.graphics.quality = quality;
+            draw(&mut app)?;
+            check_gamma()?;
+            ensure!(app.graphics.active(), "{:?}", app.graphics.error);
+        }
+        check_gamma()?;
         for _ in 0..12 {
             app.track_pos += 0.05;
             draw(&mut app)?;
@@ -945,6 +983,147 @@ fn capture_graphics() -> Result<()> {
     ensure!(original == std::fs::read(path)?);
     if let Some(e) = pollster::block_on(scope.pop()) {
         anyhow::bail!("GPU validation: {e}");
+    }
+    Ok(())
+}
+
+// Reproducible offscreen throughput, including scene submission and post-processing.
+// A sample is one output frame. Interpolation renders the even endpoints only.
+// Synchronize at batch boundaries, with no file I/O or readbacks in the timer.
+fn benchmark_viewport(app: &mut EditorApp, start: f64) -> Result<()> {
+    use graphics::Upscale::*;
+    let route = app.route.as_ref().context("route")?;
+    let state = &app.wgpu_state;
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+    let sync = || -> Result<()> {
+        state.device.poll(wgpu::PollType::wait_indefinitely())?;
+        Ok(())
+    };
+    let size = [1911, 1236];
+    let pose_at = |n: i32| {
+        track_follow_pose(
+            &route.scene.spline,
+            &TrackCameraState {
+                track_pos: start + 0.15 * n as f64,
+                rail: RailIndex(0),
+                view: TrackView::Cab,
+            },
+            DEFAULT_FOV_Y_RAD,
+            DEFAULT_NEAR,
+            DEFAULT_FAR,
+        )
+        .context("track")
+    };
+    let render =
+        |graphics: &mut graphics::Viewport, renderer: &mut RouteRenderer, n: i32| -> Result<bool> {
+            let pose = pose_at(n)?;
+            let input = FrameInput {
+                scene: &route.scene,
+                library: &route.library,
+                settings: &app.settings,
+                pose: &pose,
+                selected_entity: None,
+            };
+            let real = graphics
+                .draw(state, renderer, &input, false, true)
+                .is_some();
+            ensure!(graphics.error.is_none(), "{:?}", graphics.error);
+            Ok(real)
+        };
+    let snapshot =
+        |graphics: &graphics::Viewport, renderer: &RouteRenderer, name: &str| -> Result<Vec<u8>> {
+            let view = graphics.view(renderer.target().context("target")?);
+            let data = renderer
+                .read_rgba(view.texture())
+                .map_err(anyhow::Error::msg)?;
+            let t = view.texture();
+            image::save_buffer(
+                base.join(format!("compare-{name}.png")),
+                &data,
+                t.width(),
+                t.height(),
+                image::ColorType::Rgba8,
+            )?;
+            ensure!(
+                data.chunks_exact(4).any(|p| p[1] > 64),
+                "black frame {name}"
+            );
+            Ok(data)
+        };
+    let g = &mut app.graphics;
+    let r = &mut app.renderer;
+    let mut options = graphics::Options::default();
+    g.prepare(state, r, options, size.map(|n| 2 * n));
+    for n in [0, 1] {
+        render(g, r, n)?;
+        snapshot(g, r, &format!("reference-{n}"))?;
+    }
+    for (mode, fg, name) in [
+        (Native, false, "native"),
+        (Spatial, false, "fsr1"),
+        (Fsr, false, "fsr31"),
+        (Dlss, false, "dlss"),
+        (Native, true, "native-fg"),
+        (Fsr, true, "fsr31-fg"),
+        (Dlss, true, "dlss-fg"),
+    ] {
+        if mode == Dlss && !g.available() {
+            continue;
+        }
+        options.upscale = mode;
+        options.generate = fg;
+        g.prepare(state, r, options, size);
+        ensure!(g.error.is_none(), "{name} {:?}", g.error);
+        for n in (-40..=0).step_by(if fg { 2 } else { 1 }) {
+            ensure!(render(g, r, n)?);
+            if g.generated() {
+                ensure!(!render(g, r, n)?);
+            }
+        }
+        let first = snapshot(g, r, name)?;
+        if fg {
+            ensure!(render(g, r, 2)? && g.generated());
+            let mid = snapshot(g, r, &format!("{name}-mid"))?;
+            ensure!(!render(g, r, 2)? && !g.generated());
+            let last = snapshot(g, r, &format!("{name}-end"))?;
+            ensure!(mid != first && mid != last, "duplicate frame {name}");
+        }
+        let t = r.target().context("target")?;
+        eprintln!(
+            "{name} input {}x{} → {}x{}",
+            t.width(),
+            t.height(),
+            size[0],
+            size[1]
+        );
+        for _ in 0..3 {
+            for n in [-4, -2, 0] {
+                render(g, r, n)?;
+                if g.generated() {
+                    render(g, r, n)?;
+                }
+            }
+            sync()?;
+            let mut real = 0;
+            let mut midpoints = 0;
+            let begin = Instant::now();
+            for n in 1..=120 {
+                let at = if fg { n + n % 2 } else { n };
+                real += usize::from(render(g, r, at)?);
+                midpoints += usize::from(g.generated());
+            }
+            sync()?;
+            let elapsed = begin.elapsed().as_secs_f64();
+            ensure!(
+                real + midpoints == 120 && midpoints == if fg { 60 } else { 0 },
+                "{name}: {real}+{midpoints}"
+            );
+            eprintln!(
+                "BENCH {name} {:.2} rendered/s {:.2} output/s",
+                real as f64 / elapsed,
+                120. / elapsed
+            );
+        }
     }
     Ok(())
 }

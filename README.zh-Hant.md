@@ -70,17 +70,23 @@
 
 ![Windows 支援 DLSS 版本的圖形設定](docs/graphics-zh.png)
 
-預設使用原生解像度。選用 [AMD FSR 1.0](https://github.com/GPUOpen-Effects/FidelityFX-FSR) 或 **NVIDIA DLSS 超解像度** 後，可選「高畫質」、「平衡」或「高效能」。FSR 使用空間放大及銳化。DLSS 由驅動程式選擇模型，只採用鏡頭移動向量，移動物件或會出現拖影。網格編輯及 PNG 匯出維持原生解像度。
+預設使用原生解像度。啟用解像度提升後，可選「高畫質」、「平衡」或「高效能」。編輯本地網格及匯出 PNG 時維持原生解像度。
 
-「**畫格生成**」是工作室的實驗功能。鏡頭小幅移動時，每隔一幀會利用深度資料重投影，邊緣或有拖影。播放、載入物件或使用 DLSS 時會停用。現時未提供 FSR 3 或 NVIDIA 多畫格生成。
+- **FSR 1.0** 會放大及銳化單一畫面。**FSR 3.1** 使用 [sp-fidelity 的 Rust／WGSL 移植版本](https://github.com/stevepryde/sp-fidelity)，結合前後畫格的資料重建影像。顯示卡須支援子群組運算及相應的紋理格式。DirectX 12 亦需要 Shader Model 6 和 DXC。如未能啟用，可改用 Vulkan 或 FSR 1.0。
+- **DLSS 4.5 SR · M** 需要下方的特別編譯版本。三種畫質設定均會要求使用 NVIDIA 預設模型 M，驅動程式可能會覆寫此選擇。兩種時序解像度提升技術均使用鏡頭移動向量，移動中的物件或會留下殘影。
+- **FSR 3.1 畫格生成** 是實驗功能，預設關閉。鏡頭移動時，程式會利用光流在兩個實際繪製的畫面之間插入一幀，介面會獨立繪製。此功能可配合原生解像度及各種放大模式使用，但會增加延遲，邊緣亦可能模糊。編輯、播放、載入或鏡頭跳轉時會暫停。現時未支援 NVIDIA 多畫格生成。
+
+[RTX 5070 Ti 畫質及效能比較與測試步驟](docs/graphics-benchmark.md) · 在沙田站，原生解像度最快，DLSS 高畫質則最接近超取樣參考圖。兩個場景啟用畫格生成後，每秒輸出的畫格均減少。
 
 <details>
 <summary>於 x86-64 Windows 或 Linux 編譯支援 DLSS 的版本</summary>
 
 需要相容的 RTX 顯示卡及 Vulkan。安裝 [NVIDIA SDK 310.5.3](https://github.com/NVIDIA/DLSS/tree/v310.5.3)、Vulkan SDK 及 libclang，設定 `DLSS_SDK` 與 `VULKAN_SDK` 至各自的根目錄。請參閱[編譯及發佈說明](https://docs.rs/crate/dlss_wgpu/4.0.0)及 NVIDIA 授權條款。
 
+請使用 Python 3 執行以下指令。腳本會在 `target/ngx-preset-m` 準備 SDK 標頭檔及連結庫。若直接使用 Cargo 加上 `--features dlss` 編譯，則由驅動程式選擇預設模型。
+
 ```sh
-cargo build --locked --release -p bve-editor --features dlss
+python tools/dlss45.py build --locked --release -p bve-editor --features dlss
 ```
 
 將 SDK 內的 `lib/Windows_x86_64/rel/nvngx_dlss.dll` 或 `lib/Linux_x86_64/rel/libnvidia-ngx-dlss.so.310.5.3` 放在執行檔旁。程式庫沒有附帶 NVIDIA 二進制檔案。這次只在 Windows 實測。
@@ -339,7 +345,7 @@ tool_timeout_sec = 240
 | `inspect_block_entities` | 傳入 `start_m` 及 `end_m`，列出該範圍內的場景物件和來源指令，範圍包括兩端。 |
 | `select_entity`、`clear_selection`、`pick_viewport` | 用 `id` 選取場景物件、取消選取，或以 `x`、`y`、`width` 和 `height` 指定視口像素。點選空白處會取消選取。 |
 | `set_camera` | `mode` 支援 `free`、`orbit`、`cab`、`chase`、`focus`（聚焦選取項目）或 `station`（按站名定位）。自由飛行及環繞模式採用原生左手座標系，位置以米計，角度以度計。 |
-| `configure_view`、`configure_workspace` | 調整 `upscaling`（native、fsr、dlss）、`quality`（quality、balanced、performance）、`frame_gen`、繪製距離、曝光、疊加層及圖層，或切換工作區、時間表頁籤、主控台、吸附及路線大綱設定。變更只套用至本次工作階段。 |
+| `configure_view`、`configure_workspace` | 調整 `upscaling`（native、fsr（3.1）、fsr1、dlss）、`quality`（quality、balanced、performance）、`frame_gen`、繪製距離、曝光、疊加層及圖層，或切換工作區、時間表頁籤、主控台、吸附及路線大綱設定。變更只套用至本次工作階段。 |
 | `set_playback`、`animation_bench`、`preview_signal` | 設定時間、播放狀態、速度或車門，調整所選動畫的輸入值，或在指定 `section` 預覽信號燈號 `aspect`。閉塞區間編號由零起算，燈號設為零可重設預覽。 |
 | `get_timetable`、`edit_timetable` | 查看時間表、停車位置、列車指令及班次。`edits` 陣列內的修改可一次套用和復原。 |
 | `edit_train_service` | 新增、更新或複製 TFO 班次。`remove_reference` 會移除整項 XML 引用，連同該引用下的所有班次。 |
@@ -469,6 +475,7 @@ Windows 可能會阻止 Cargo 取代正在執行的檔案，重新編譯前請�
 | --- | --- |
 | [bve-core](crates/bve-core/) | 保留原文的具體語法樹（CST）、編碼、物件表、軌道幾何和區塊積分 |
 | [bve-formats](crates/bve-formats/) | MeshBuilder CSV、B3D、OBJ/MTL、動畫組件及公式、透明色處理 |
+| [bve-fidelity](crates/bve-fidelity/) | FSR 3.1 時序解像度提升及光流畫格生成 |
 | [bve-mesh-ops](crates/bve-mesh-ops/) | 網格變換、法線、UV、截面及沿軌放樣 |
 | [bve-editor](crates/bve-editor/) | eframe/egui 工作區、wgpu 視口、背景載入、CPU 點選、復原記錄、日誌及 MCP |
 
@@ -476,7 +483,7 @@ Windows 可能會阻止 Cargo 取代正在執行的檔案，重新編譯前請�
 
 ## 驗證
 
-**主分支 · 2026 年 12 月 17 日**。Windows 工作區測試通過 533 項，預設略過八項。另透過標準輸入輸出及圖形介面橋接分別發出 228 及 227 個 MCP 請求，涵蓋全部 48 個工具及六項資源。使用 RTX 5070 Ti 載入九廣東鐵 v2.5 的全部 181 個物件檔，沒有 wgpu 驗證錯誤。工作室在 9.7 及 32.6 公里處分別比較 RW 原檔與匯出 CSV，兩者軌道位置、方向及 1280 × 720 PNG 截圖均完全相同。發佈路線前請另在 openBVE 實測。
+**主分支 · 2026 年 12 月 17 日**。Windows 工作區測試通過 537 項，預設略過八項。另透過標準輸入輸出及圖形介面橋接分別發出 229 及 228 個 MCP 請求，涵蓋全部 48 個工具及六項資源。使用 RTX 5070 Ti 載入九廣東鐵 v2.5 的全部 181 個物件檔，沒有 wgpu 驗證錯誤。工作室在 9.7 及 32.6 公里處分別比較 RW 原檔與匯出 CSV，兩者軌道位置、方向及 1280 × 720 PNG 截圖均完全相同。發佈路線前請另在 openBVE 實測。
 
 **里程碑 5** 在 Windows 使用 RTX 5070 Ti 及 Vulkan 驗證。工作區有 498 項測試通過，預設略過五項測試或範例。另行執行的 MCP 測試透過標準輸入輸出及圖形介面橋接分別發出 160 個請求，涵蓋全部 44 個工具及六項資源。外置 Studio 指令及兩張沙田站截圖測試亦已通過。
 

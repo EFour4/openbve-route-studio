@@ -100,16 +100,24 @@ fn motion(@builtin(global_invocation_id) id:vec3u) {
     let uv=(vec2f(id.xy)+0.5)/size;
     textureStore(velocities,id.xy,vec4f((reproject(uv,uv)-uv)*size,0,1));
 }
+// Linear scene inputs for FSR 3.1. Motion is current-to-previous in render pixels.
+@group(0) @binding(5) var linear_color: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(6) var raw_depth: texture_storage_2d<r32float, write>;
+@group(0) @binding(7) var flow: texture_storage_2d<rg16float, write>;
 @compute @workgroup_size(8,8)
-fn warp(@builtin(global_invocation_id) id:vec3u) {
+fn prepare_fsr(@builtin(global_invocation_id) id:vec3u) {
+    if any(id.xy>=textureDimensions(depth)) {return;}
+    let size=vec2f(textureDimensions(depth));
+    let uv=(vec2f(id.xy)+0.5)/size;
+    textureStore(linear_color,id.xy,textureLoad(input_image,id.xy,0));
+    textureStore(raw_depth,id.xy,vec4f(textureLoad(depth,id.xy,0)));
+    textureStore(flow,id.xy,vec4f(clamp((reproject(uv,uv)-uv)*size,vec2f(-32000),vec2f(32000)),0,1));
+}
+
+@compute @workgroup_size(8,8)
+fn encode_sdr(@builtin(global_invocation_id) id:vec3u) {
     if any(id.xy>=textureDimensions(output_image)) {return;}
-    let sz=vec2f(textureDimensions(output_image));
-    let uv=(vec2f(id.xy)+0.5)/sz;
-    let v=reproject(uv,uv);
-    let pos=reproject(uv,v)*sz-0.5;
-    let p=vec2i(floor(pos));
-    let w=fract(pos);
-    let color=mix(mix(pixel(p),pixel(p+vec2i(1,0)),w.x),
-                  mix(pixel(p+vec2i(0,1)),pixel(p+vec2i(1,1)),w.x),w.y);
-    textureStore(output_image,id.xy,vec4f(color,1.0));
+    let c=clamp(textureLoad(input_image,id.xy,0).rgb,vec3f(0),vec3f(1));
+    let srgb=select(1.055*pow(c,vec3f(1.0/2.4))-0.055,12.92*c,c<=vec3f(0.0031308));
+    textureStore(output_image,id.xy,vec4f(srgb,1));
 }

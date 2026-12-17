@@ -74,7 +74,7 @@ pub fn create_gpu_context() -> Result<GpuContext> {
         anyhow!("no usable wgpu adapter found for headless rendering: {last_error}")
     })?;
     let info = adapter.get_info();
-    let device_descriptor = wgpu::DeviceDescriptor {
+    let mut device_descriptor = wgpu::DeviceDescriptor {
         label: Some("bve-headless-device"),
         required_features: wgpu::Features::empty(),
         required_limits: wgpu::Limits {
@@ -83,6 +83,7 @@ pub fn create_gpu_context() -> Result<GpuContext> {
         },
         ..wgpu::DeviceDescriptor::default()
     };
+    bve_fidelity::configure(&adapter, &mut device_descriptor);
     let (device, queue) = pollster::block_on(adapter.request_device(&device_descriptor))
         .map_err(|error| anyhow!("failed to create headless wgpu device: {error}"))?;
     let is_fallback = info.device_type == wgpu::DeviceType::Cpu;

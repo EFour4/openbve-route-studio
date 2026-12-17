@@ -139,7 +139,7 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "configure_view",
-        description: "Read or change render distance (500–15000 m), exposure (0.5–2.5), overlays and layers, GUI upscaling (native/fsr/dlss), quality (quality/balanced/performance) and frame_gen. PNG capture stays native.",
+        description: "Read or change render distance (500–15000 m), exposure (0.5–2.5), overlays and layers, GUI upscaling (native/fsr for FSR 3.1/fsr1/dlss), quality (quality/balanced/performance) and FSR optical-flow frame_gen. PNG capture stays native.",
         args: &[("draw_distance_m","number?"),("exposure","number?"),("grid","boolean?"),("rail_overlay","boolean?"),("fullbright","boolean?"),("sky","boolean?"),("gradient_only","boolean?"),("alignment","boolean?"),("smooth_straight","boolean?"),("rails","boolean?"),("free_objects","boolean?"),("scenery","boolean?"),("beacons","boolean?"),("signals_sections","boolean?"),("stations","boolean?"),("compass","boolean?"),("upscaling","string?"),("quality","string?"),("frame_gen","boolean?")],
     },
     Tool {

@@ -7,6 +7,7 @@ rust-version.workspace = true
 description = "openBVE 3D route viewport: eframe/wgpu renderer, RTE camera, streaming assets, BVH picking, and reversible route editing"
 
 [dependencies]
+bve-fidelity = { path = "../bve-fidelity" }
 bve-mesh-ops = { path = "../bve-mesh-ops" }
 anyhow.workspace = true
 bve-core = { path = "../bve-core" }

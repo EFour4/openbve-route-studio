@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Route Studio · Viewport comparison</title>
+<style>
+:root{color-scheme:dark;background:#101418;color:#edf2f7;font:16px system-ui,sans-serif}
+body{max-width:1911px;margin:auto;padding:1.1rem 2vw}
+h1{font-size:1.3rem;margin:0} header,nav{display:flex;gap:1rem;align-items:center;flex-wrap:wrap}
+header{justify-content:space-between}nav{margin:1rem 0}
+a{color:#80dfff}label{display:flex;gap:.6rem;align-items:center}
+button,select{font:inherit;border:1px solid #455766;background:#19242d;border-radius:5px;padding:.4rem}
+button{cursor:pointer}#split{flex:1;min-width:10rem;accent-color:#80dfff}
+main{overflow:auto}figure{position:relative;aspect-ratio:1911/1236;width:100%;margin:0;cursor:ew-resize;touch-action:pan-y;--line:50%}
+img{width:100%;height:100%;position:absolute;user-select:none;pointer-events:none}
+#left{clip-path:inset(0 calc(100% - var(--line)) 0 0)}
+figure::after{content:"";position:absolute;top:0;bottom:0;left:var(--line);width:2px;background:#80dfff}
+p{color:#b4c0c9;margin:.6rem 0;line-height:1.5}
+</style>
+<header><h1>Route Studio · Viewport comparison</h1><a href="../docs/graphics-benchmark.md">Benchmark notes</a></header>
+<nav>
+<label>Left <select id="a"></select></label>
+<button id="swap">Swap</button>
+<label>Right <select id="b"></select></label>
+<input type="range" id="split" min="0" max="100" value="50" aria-label="Split position">
+<label><input type="checkbox" id="mid">Generated midpoint</label>
+<label><input type="checkbox" id="zoom">Actual pixels</label>
+</nav>
+<p id="note"></p>
+<main><figure id="stage">
+<img id="right" alt="Right sample"><img id="left" alt="Left sample">
+</figure></main>
+<script>
+const el=id=>document.getElementById(id);
+const a=el('a'), b=el('b'), split=el('split'), stage=el('stage');
+const real={'native':'Native','fsr1':'FSR 1.0','fsr31':'FSR 3.1','dlss':'DLSS SR','reference-0':'2× reference'};
+const generated={'native-fg-mid':'Native + FG','fsr31-fg-mid':'FSR 3.1 + FG','dlss-fg-mid':'DLSS + FG','reference-1':'2× reference'};
+function update(){
+  el('note').textContent='Drag the divider to compare matching poses. '+(el('mid').checked ?
+    'The reference is rendered at the halfway position.' : 'Both samples show the start position.')+
+    ' Reference images use twice the width and height, scaled by your browser.';
+  for(const [img,control] of [[el('left'),a],[el('right'),b]]){
+    img.onerror=()=>{el('note').textContent='Missing local capture. Run the DLSS viewport benchmark from the benchmark notes first.';};
+    img.src='../target/compare-'+control.value+'.png';
+  }
+}
+function populate(){
+  const active=el('mid').checked;
+  for(const c of [a,b]){
+    c.replaceChildren();
+    for(const [key,title] of Object.entries(active?generated:real)) c.add(new Option(title,key));
+  }
+  a.value=active?'reference-1':'native'; b.value=active?'dlss-fg-mid':'dlss'; update();
+}
+el('mid').onchange=populate;
+a.onchange=b.onchange=update;
+el('swap').onclick=()=>{[a.value,b.value]=[b.value,a.value];update();};
+el('zoom').onchange=()=>stage.style.width=el('zoom').checked?'1911px':'100%';
+split.oninput=()=>stage.style.setProperty('--line',split.value+'%');
+function drag(e){
+  const rect=stage.getBoundingClientRect();
+  split.value=100*(e.clientX-rect.left)/rect.width; split.oninput();
+}
+stage.onpointerdown=e=>{stage.setPointerCapture(e.pointerId);drag(e);};
+stage.onpointermove=e=>{if(stage.hasPointerCapture(e.pointerId))drag(e);};
+populate();
+</script>
+</html>

@@ -1933,8 +1933,12 @@ impl RouteRenderer {
         let Some(target) = self.target.as_ref() else {
             return Err("no offscreen target".to_owned());
         };
-        let width = target.width;
-        let height = target.height;
+        self.read_rgba(target.color_texture())
+    }
+
+    pub(crate) fn read_rgba(&self, texture: &wgpu::Texture) -> Result<Vec<u8>, String> {
+        let width = texture.width();
+        let height = texture.height();
         let unpadded = width as usize * 4;
         let bytes_per_row = unpadded.div_ceil(256) * 256;
         let size = bytes_per_row as u64 * u64::from(height);
@@ -1951,7 +1955,7 @@ impl RouteRenderer {
             });
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
-                texture: &target.color_texture,
+                texture,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,

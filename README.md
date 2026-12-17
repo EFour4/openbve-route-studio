@@ -114,17 +114,23 @@ In **Edit → Preferences → Graphics**, check the active GPU and API. Save and
 
 ![Graphics preferences on Windows with the optional DLSS build](docs/graphics-en.png)
 
-**Native** is the default. Try **Quality**, **Balanced** or **Performance** with [AMD FSR 1.0](https://github.com/GPUOpen-Effects/FidelityFX-FSR) or optional **NVIDIA DLSS Super Resolution**. The FSR shader uses spatial upscaling and sharpening. DLSS uses camera motion vectors and can ghost on moving objects. The driver selects the model. Local mesh editing and PNG exports use native resolution.
+**Native** is the default. Choose Quality, Balanced or Performance for each upscaler. Editing a local mesh and exporting PNGs use native resolution.
 
-**Frame Gen** is Studio’s experimental depth-based camera reprojection. During small camera movements it alternates full renders with reprojected frames. Edges can smear. It turns off during playback, streaming and DLSS. Studio does not implement FSR 3 or NVIDIA Multi Frame Generation.
+- **FSR 1.0** scales and sharpens a single frame. **FSR 3.1** combines samples from successive frames using the [sp-fidelity Rust/WGSL port](https://github.com/stevepryde/sp-fidelity). It requires GPU subgroup operations and compatible texture formats. DirectX 12 also needs Shader Model 6 and DXC. If unavailable, try Vulkan or FSR 1.0.
+- **DLSS 4.5 SR · M** requires the optional build below. It requests NVIDIA Preset M for all three quality settings. The driver can override that request. Both temporal upscalers use camera motion vectors, so moving objects can leave trails.
+- **FSR 3.1 Frame Generation** is experimental and off by default. It uses optical flow to insert one intermediate frame between two rendered camera views, with any upscaler or Native. It adds latency and can smear edges. It pauses during editing, playback, loading and camera cuts. The editor draws its UI separately. NVIDIA Multi Frame Generation is unavailable.
+
+[RTX 5070 Ti comparison and reproduction steps](docs/graphics-benchmark.md) · At Sha Tin, Native was fastest and DLSS Quality came closest to the supersampled reference. Frame generation reduced throughput in both test scenes.
 
 <details>
 <summary>Build with DLSS Super Resolution on x86-64 Windows or Linux</summary>
 
 Use a supported RTX GPU and Vulkan. Install [NVIDIA SDK 310.5.3](https://github.com/NVIDIA/DLSS/tree/v310.5.3), the Vulkan SDK and libclang. Set `DLSS_SDK` and `VULKAN_SDK` to their SDK roots. Follow the [binding build and distribution instructions](https://docs.rs/crate/dlss_wgpu/4.0.0) and NVIDIA licence.
 
+Use Python 3 to run the wrapper below. It stages SDK headers and link libraries under `target/ngx-preset-m`. A plain Cargo build with `--features dlss` uses the driver's default model selection.
+
 ```sh
-cargo build --locked --release -p bve-editor --features dlss
+python tools/dlss45.py build --locked --release -p bve-editor --features dlss
 ```
 
 Place `lib/Windows_x86_64/rel/nvngx_dlss.dll` or `lib/Linux_x86_64/rel/libnvidia-ngx-dlss.so.310.5.3` from the SDK beside the executable. The repository contains no NVIDIA binaries. Only the Windows build was tested locally.
@@ -143,7 +149,7 @@ MCP `convert_legacy_route` previews a `path`. Supply `output_path` only to creat
 
 **Architecture** — `bve-core` maintains the lossless route syntax tree and
 track geometry. `bve-formats` reads meshes, materials and animation formulas.
-`bve-mesh-ops` builds profiles and lofts. `bve-editor` connects editing tools,
+`bve-mesh-ops` builds profiles and lofts. `bve-fidelity` handles temporal FSR upscaling and frame generation. `bve-editor` connects editing tools,
 CPU picking and a camera-relative wgpu renderer through eframe.
 
 ## Milestone 5 — Local asset editing
@@ -408,7 +414,7 @@ the GUI. MCP clients can inspect them with `inspect_asset_mesh`.
 | `select_entity`, `clear_selection`, `pick_viewport` | Select by scene entity `id`, clear the Inspector, or pick a pixel using `x`, `y`, `width` and `height`. A miss clears the selection. |
 | `set_camera` | Choose `mode` from `free`, `orbit`, `cab`, `chase`, `focus` (selection) or `station` (name). Free and orbit positions use native left-handed metres and angles in degrees. |
 | `convert_legacy_route` | Preview an RW file with `path` or write a new openBVE CSV with `output_path`. |
-| `configure_view`, `configure_workspace` | Adjust `upscaling` (native, fsr, dlss), `quality` (quality, balanced, performance), `frame_gen`, draw distance, exposure, overlays or layers. Switch workspace, timetable tab, console, snapping or Outliner settings. Changes apply to this session. |
+| `configure_view`, `configure_workspace` | Adjust `upscaling` (native, fsr (3.1), fsr1, dlss), `quality` (quality, balanced, performance), `frame_gen`, draw distance, exposure, overlays or layers. Switch workspace, timetable tab, console, snapping or Outliner settings. Changes apply to this session. |
 | `set_playback`, `animation_bench`, `preview_signal` | Set time, play state, speed or doors. Override a selected animation's inputs. Preview an `aspect` on a zero-based `section`, using 0 to reset the aspect. |
 | `get_timetable`, `edit_timetable` | Inspect schedules, stop points, train directives and services. Apply an array of `edits` as one transaction. |
 | `edit_train_service` | Insert, update or duplicate a TrackFollowingObject (TFO) service. `remove_reference` removes the route's entire XML reference, including all services using that reference. |
@@ -557,7 +563,7 @@ objects is not implemented. The draw distance stays unchanged during playback.
 
 ### Verification
 
-**Main branch · 17 December 2026.** On Windows the workspace suite passed 533 tests with eight skipped by default. Separate MCP runs covered all 48 tools and six resources over stdio and the GUI bridge (228 and 227 requests respectively). On an RTX 5070 Ti, KCR East Rail v2.5 loaded all 181 assets with zero wgpu validation errors. Studio produced identical track frames and 1280 × 720 PNGs from the original RW and the exported CSV at 9.7 and 32.6 km. These checks cover Studio playback geometry only. Verify the converted route in openBVE before distributing it.
+**Main branch · 17 December 2026.** On Windows the workspace suite passed 537 tests with eight skipped by default. Separate MCP runs covered all 48 tools and six resources over stdio and the GUI bridge (229 and 228 requests respectively). On an RTX 5070 Ti, KCR East Rail v2.5 loaded all 181 assets with zero wgpu validation errors. Studio produced identical track frames and 1280 × 720 PNGs from the original RW and the exported CSV at 9.7 and 32.6 km. These checks cover Studio playback geometry only. Verify the converted route in openBVE before distributing it.
 
 **Milestone 5** was checked on Windows with an RTX 5070 Ti using Vulkan.
 The workspace suite passed 498 tests with five opt-in tests or examples skipped.
@@ -712,6 +718,7 @@ It measures UI compositing speed while the viewport image stays unchanged.
 - `crates/bve-formats/` — openBVE MeshBuilder `.csv`, `.b3d`, Wavefront `.obj`/`.mtl`,
   `.animated` documents/expressions, and colour-key texture processing.
 - `crates/bve-mesh-ops/` — in-editor mesh operations and track-spline lofting.
+- `crates/bve-fidelity/` — FSR 3.1 upscaling and optical flow interpolation for wgpu.
 - `crates/bve-editor/` — native `eframe`/`egui` workspace with an offscreen `wgpu`
   route viewport, `f64` camera-relative-origin rendering, background asset streaming,
   CPU BVH picking, editing panels, logging, Studio commands, MCP and GPU checks.

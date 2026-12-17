@@ -136,14 +136,18 @@ impl EditorApp {
     fn configure_view(&mut self, a: &Value) -> Result<Value> {
         use graphics::{Quality, Upscale};
         let mut graphics = self.studio.prefs.graphics;
-        if let Some(i) = choice(a, "upscaling", &["native", "fsr", "dlss"])? {
-            graphics.upscale = [Upscale::Native, Upscale::Fsr, Upscale::Dlss][i];
+        if let Some(i) = choice(a, "upscaling", &["native", "fsr", "dlss", "fsr1"])? {
+            graphics.upscale = [
+                Upscale::Native,
+                Upscale::Fsr,
+                Upscale::Dlss,
+                Upscale::Spatial,
+            ][i];
             if graphics.upscale == Upscale::Dlss {
                 ensure!(
                     self.graphics.available(),
                     "DLSS requires Vulkan and the RTX build"
                 );
-                graphics.generate = false;
             }
         }
         if let Some(i) = choice(a, "quality", &["quality", "balanced", "performance"])? {
@@ -151,8 +155,9 @@ impl EditorApp {
         }
         toggle(a, "frame_gen", &mut graphics.generate);
         ensure!(
-            !graphics.generate || graphics.upscale != Upscale::Dlss,
-            "Frame Gen unavailable with DLSS"
+            !(graphics.generate || graphics.upscale == Upscale::Fsr)
+                || graphics::supports_fsr(&self.wgpu_state.device),
+            "FSR 3.1 requires subgroup and texture support"
         );
         let r = &mut self.settings;
         let distance = bounded(
@@ -185,7 +190,7 @@ impl EditorApp {
         toggle(a, "signals_sections", &mut l.signals_sections);
         toggle(a, "stations", &mut l.stations);
         Ok(
-            json!({"graphics":graphics,"backend":format!("{:?}",self.wgpu_state.adapter.get_info().backend),"dlss_available":self.graphics.available(),"draw_distance_m":distance,"exposure":r.exposure,"grid":r.visibility.show_grid,
+            json!({"graphics":graphics,"backend":format!("{:?}",self.wgpu_state.adapter.get_info().backend),"dlss_available":self.graphics.available(),"fsr31_available":graphics::supports_fsr(&self.wgpu_state.device),"graphics_error":self.graphics.error,"draw_distance_m":distance,"exposure":r.exposure,"grid":r.visibility.show_grid,
             "rail_overlay":r.visibility.procedural_rails_overlay,"sky":r.sky,"fullbright":r.fullbright,"gradient_only":r.gradient_only,
             "alignment":r.alignment,"smooth_straight":r.smooth_straight,"compass":self.studio.prefs.compass,
             "rails":l.rails,"free_objects":l.free_objects,"scenery":l.scenery,"beacons":l.beacons,"signals_sections":l.signals_sections,"stations":l.stations}),
